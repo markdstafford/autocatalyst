@@ -8,7 +8,7 @@ import { StaleDispatchError, type CommitDispatchResult } from './dispatch-result
 import { convergenceCheckpointSchema } from '@autocatalyst/api-contract';
 import { randomUUID } from 'node:crypto';
 import { findCurrentRepair, type RepairDecision, type RepairMove, type RepairRepository } from './pr-ci-repair.js';
-import { executeRepair, recoverRepairAttempt, repairTerminalMove, type RepairWorkerDependencies } from './pr-repair-worker.js';
+import { executeRepair, recoverRepairAttempt, type RepairWorkerDependencies } from './pr-repair-worker.js';
 import { readPullRequest } from './pr-lifecycle.js';
 import type { Feedback } from '@autocatalyst/api-contract';
 import { eligibleSpecFinding, publicSpecCheckpoint, type SpecQuestionPause } from './spec-convergence.js';
@@ -1807,8 +1807,7 @@ export class DefaultOrchestrator implements Orchestrator {
         ...repair,
         wake: (run: Run) => this.#wakeRepair(run),
         diagnostic: (event: string, fields: Record<string, unknown>) => this.#logger?.warn('CI repair observation.', { event, ...fields }),
-        onTerminal: async (attempt: RepairDecision, state: 'merged' | 'closed') =>
-          await this.#moveRepair(repairTerminalMove(attempt, state, this.#repairClock())) !== null,
+        move: input => this.#moveRepair(input),
         onDecision: async (run: Run, decision: RepairDecision, transition?: OrchestratedRunResult) => {
           this.#logger?.warn('CI repair admission decision.', {
             event: decision.stopCode ?? 'repair_queued', runId: run.id, pullRequestId: decision.pullRequestId,

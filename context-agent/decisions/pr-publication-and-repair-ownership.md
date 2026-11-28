@@ -9,5 +9,8 @@ superseded_by: null
 - A reviewed tree and a verified push receipt prove different things; neither a provider head nor publish intent establishes host provenance.
 - Repairs can survive retries and restarts without replaying a claimed segment or reusing its original gate.
 - A writer of unknown status holds only that run's workspace; terminal PR observations remain independent.
-**Constraints:** Git, GitHub and SQLite cannot share a transaction. Use exact identities and repeated reads, and fail closed on unknown result or ownership.
+**Constraints:**
+- Git, GitHub and SQLite cannot share a transaction. Save the verified Git push receipt before reading the PR again.
+- The receipt keeps the same attempt publishing while the PR reports the old head or provides incomplete evidence. Startup and batch reconciliation can confirm it without replaying work or admitting another repair.
+- Promote provenance and open one fresh gate in the same SQLite transaction, only after an exact PR observation and a recheck of the receipt, publishing claim and old marker. A verified terminal outcome takes precedence over head confirmation.
 **Rejected:** Automatically relaunching a stale claim — it can compete with a previously started writer or resend a push.

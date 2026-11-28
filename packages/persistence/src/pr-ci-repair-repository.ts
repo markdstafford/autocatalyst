@@ -1,6 +1,6 @@
 import { and, asc, eq, inArray, isNull, or } from 'drizzle-orm';
 import { requiredCheckEvidenceSchema, type JsonValue, type PullRequest, type RunStep } from '@autocatalyst/api-contract';
-import { activeRepairStates, buildEntryRunStep, fullGitSha, getRunStepDefinition,
+import { activeRepairStates, buildEntryRunStep, fullGitSha, getRunStepDefinition, matchesRepairReceipt,
   type RepairDecision, type RepairMove, type RepairRepository, type RepairState } from '@autocatalyst/core';
 import { buildRunStepInsideTransaction, DrizzleRunRepository } from './domain-repositories.js';
 import { conversations, projects, prCiRepairHeads as repairs, pullRequests, runs, runSteps, runWorkspaceMetadata, topics } from './schema.js';
@@ -149,12 +149,20 @@ export class DrizzleRepairRepository implements RepairRepository {
           (source.step !== 'pr.finalize' || pr.autocatalystHeadSha !== row.headSha || !fullGitSha.safeParse(input.publishHeadSha).success)) return null;
       if (input.incrementRefresh && (row.refreshCount >= 2 || source.step !== 'pr.finalize')) return null;
       if (input.candidateSha !== undefined && !fullGitSha.safeParse(input.candidateSha).success) return null;
-      if (input.pushReceipt !== undefined && (input.pushReceipt.runId !== pr.runId || input.pushReceipt.branch !== pr.branch ||
-          input.pushReceipt.headSha !== row.publishHeadSha || !fullGitSha.safeParse(input.pushReceipt.headSha).success)) return null;
-      if (input.state === 'pushed') {
-        const receipt = row.pushReceiptJson === null ? null : JSON.parse(row.pushReceiptJson);
-        if (receipt === null || receipt.headSha !== row.publishHeadSha || pr.autocatalystHeadSha !== row.headSha) return null;
-        tx.update(pullRequests).set({ autocatalystHeadSha: receipt.headSha, updatedAt: input.now }).where(eq(pullRequests.id, pr.id)).run();
+      if (input.pushReceipt !== undefined && (from.state !== 'publishing' || input.state !== 'publishing' ||
+          source.step !== 'pr.finalize' || pr.autocatalystHeadSha !== row.headSha ||
+          !matchesRepairReceipt(input.pushReceipt, pr, row.publishHeadSha))) return null;
+      if (input.observedPr !== undefined || input.state === 'pushed') {
+        const receipt: RepairDecision['pushReceipt'] = row.pushReceiptJson === null ? null : JSON.parse(row.pushReceiptJson);
+        if (from.state !== 'publishing' || source.step !== 'pr.finalize' ||
+            (input.observedPr !== undefined && (input.observedPr.id !== pr.id || !hasSamePr(pr, input.observedPr))) ||
+            pr.autocatalystHeadSha !== row.headSha ||
+            !matchesRepairReceipt(receipt, pr, row.publishHeadSha) ||
+            !matchesRepairReceipt(from.pushReceipt, pr, row.publishHeadSha) ||
+            receipt.repository !== from.pushReceipt.repository) return null;
+        if (input.state === 'pushed') {
+          tx.update(pullRequests).set({ autocatalystHeadSha: receipt.headSha, updatedAt: input.now }).where(eq(pullRequests.id, pr.id)).run();
+        }
       }
       if (input.prTerminal !== undefined) {
         tx.update(pullRequests).set({ state: input.prTerminal, updatedAt: input.now }).where(eq(pullRequests.id, pr.id)).run();

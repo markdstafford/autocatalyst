@@ -1,4 +1,5 @@
-import { exactRepairBinding, type RepairDecision, type RepairRepository } from './pr-ci-repair.js';
+import { exactRepairBinding, findCurrentRepair, repairPublicationMove, repairTerminalMove,
+  type RepairDecision, type RepairRepository } from './pr-ci-repair.js';
 import { fullGitSha } from './pr-publication.js';
 import { pullRequestStateSchema, type PullRequest, type PullRequestCheckFailureReason, type Run } from '@autocatalyst/api-contract';
 import { z } from 'zod';
@@ -66,7 +67,8 @@ export interface PullRequestLifecycleDependencies {
     readonly repository: RepairRepository;
     readonly limit: number;
     readonly onDecision: (run: Run, decision: RepairDecision, transition?: OrchestratedRunResult) => Promise<void>;
-    readonly onTerminal: (decision: RepairDecision, state: 'merged' | 'closed') => Promise<boolean>;
+    /** Called inside the run mutation lock. */
+    readonly move: RepairRepository['move'];
     readonly wake: (run: Run) => void;
     readonly diagnostic?: (event: string, data: Record<string, unknown>) => void;
   };
@@ -226,11 +228,26 @@ async function reconcileSinglePullRequest(
   const repair = deps.repair;
   const gate = repair !== undefined && admitCiRepair && run.currentStep === 'pr.human_review'
     ? await deps.runs.findLatestOpenRunStep?.({ runId: run.id, step: 'pr.human_review' }) : undefined;
+  // An open observation can only settle the publishing occurrence we saw before provider I/O.
+  const publishing = repair !== undefined && run.currentStep === 'pr.finalize'
+    ? findCurrentRepair(await repair.repository.listByRun(run.id, run.tenant)) : undefined;
   const observation = await readPullRequest(run, pr, deps, repair !== undefined, deadlineMs, gate != null);
   if (observation.kind !== 'observed') return observation;
   const { facts, failures, repository } = observation;
   const { state } = facts;
   if (state === 'open') {
+    if (repair !== undefined && publishing?.state === 'publishing') {
+      const now = deps.now ?? Date.now;
+      const confirm = async () => {
+        if (now() >= deadlineMs) return;
+        const move = repairPublicationMove(publishing, pr, observation, (deps.clock ?? systemClock)());
+        if (move !== null) await repair.move(move);
+      };
+      if (deps.withRunMutation) await deps.withRunMutation(pr, confirm);
+      else await confirm();
+      // The new gate must use a later observation and its own exact-head check evidence.
+      return { kind: 'open' };
+    }
     if (repair !== undefined && admitCiRepair) {
       if (gate != null && failures === null) repair.diagnostic?.('repair_ci_unknown', { runId: run.id, pullRequestId: pr.id });
       if (gate != null && failures !== null && failures.length > 0 && exactRepairBinding(facts, pr, repository) &&
@@ -258,7 +275,10 @@ async function reconcileSinglePullRequest(
       const attempts = await repair.repository.listByRun(run.id, run.tenant);
       const active = attempts.find(row => row.currentStepId !== null);
       if (active !== undefined) {
-        if (!exactRepairBinding(facts, pr, repository) || !await repair.onTerminal(active, state)) return { kind: 'internal_failure' };
+        if (active.pullRequestId !== pr.id || !exactRepairBinding(facts, pr, repository) ||
+            await repair.move(repairTerminalMove(active, state, (deps.clock ?? systemClock)())) === null) {
+          return { kind: 'internal_failure' };
+        }
         return { kind: state };
       }
       const current = await deps.runs.findById(run.id);
