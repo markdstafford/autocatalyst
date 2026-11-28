@@ -298,9 +298,13 @@ export function codexSessionLaunch(binary: string): CodexSessionLaunch {
         }) }
       };
       const resumeId = retention?.resumeId;
+      // App Server can return the same MCP configuration in a different key order.
       const fingerprint = memory ? createHash('sha256').update(JSON.stringify([
         request, codexProcessEnvironment(options.env), binary, options.auth.mode, accountFingerprint
-      ])).digest('hex') : '';
+      ], (_key, value: unknown) => {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+        return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : left === right ? 0 : 1));
+      })).digest('hex') : '';
       if (previous && previous.fingerprint !== fingerprint) throw new NativeResumeRefused('launch_changed', false);
       const response = previous?.thread ?? (resumeId ? await client.rpc('thread/resume', {
         ...request, threadId: resumeId, excludeTurns: true
