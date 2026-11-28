@@ -130,8 +130,10 @@ Last updated: 2026-11-28 (Acceptance tab, #165).
   Next item (`Shift+J`), and keyless implementation Approve / Request changes. Acceptance Expand is
   button-only; `x` stays Spec-only. The Runs route publishes reactive counts to the shell's shortcuts
   overlay even when the detail pane is closed.
-- Verify with `pnpm nx test web` and `pnpm nx e2e web`. The connected fake-mode loop and navigation
-  exercises are in `apps/web/e2e/acceptance.spec.ts`. See [Acceptance lifetime](../decisions/web-acceptance-lifetime.md).
+- Verify with `pnpm nx test web` and `pnpm nx e2e web`. `runs/run-detail-acceptance.spec.tsx`
+  checks decision counts with non-open feedback and uses a stream refresh to test popover reset
+  without an outside click. The connected fake-mode loop and navigation exercises are in
+  `apps/web/e2e/acceptance.spec.ts`. See [Acceptance lifetime](../decisions/web-acceptance-lifetime.md).
 
 ## Web run actions (#157)
 

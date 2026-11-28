@@ -1,4 +1,4 @@
-import type { Run, TestingGuide, TestingGuideResults } from '@autocatalyst/api-contract';
+import type { FeedbackResponse, Run, TestingGuide, TestingGuideResults } from '@autocatalyst/api-contract';
 import { ControlPlaneClientError } from '@autocatalyst/sdk';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -21,16 +21,35 @@ const button = () => screen.getByTestId('implementation-gate-decision');
 const group = (item: string, mark: string) => screen.getByRole('group', { name: `${item} — result: ${mark}` });
 const openAcceptance = () => userEvent.click(screen.getByRole('tab', { name: 'Acceptance' }));
 
+function implementationFeedback(status: FeedbackResponse['status']): FeedbackResponse {
+  const author = { id: 'user-1', kind: 'human' as const, tenantId: 'tenant-1' };
+  const body = 'Check the setup instructions.';
+  return {
+    id: `fb-${status}`,
+    runId: run.id,
+    owner: author,
+    tenant: author.tenantId,
+    target: 'implementation',
+    status,
+    title: `Setup feedback (${status})`,
+    body,
+    thread: [{ id: `comment-${status}`, author, body, createdAt: run.createdAt }],
+    createdAt: run.createdAt,
+    updatedAt: run.createdAt
+  };
+}
+
 function Footer() {
   const { content } = useRunDetailFooter();
   return <footer>{content?.kind === 'acceptance' ? <AcceptanceNavigation {...content} /> : null}</footer>;
 }
 
-function setup(selected = run, pass: TestingGuideResults | null = working) {
+function setup(selected = run, pass: TestingGuideResults | null = working, feedback: readonly FeedbackResponse[] = []) {
   const scripted = createScriptedDetailClient({ run: selected });
   scripted.setGuide(guide);
   scripted.setSpec('ready');
   scripted.setTestResults(pass ?? undefined);
+  scripted.setFeedback(feedback);
   const save = vi.spyOn(scripted.client, 'saveTestingGuideResults').mockImplementation(async (_id, patch) => {
     const items = patch.items.map(({ id, outcome, note }) => ({
       id, ...(outcome ? { outcome } : {}), ...(note === null ? {} : { note })
@@ -112,6 +131,51 @@ it('preserves loaded content during a refresh, shows read errors and loads the n
   expect(await panel.findByRole('group', { name: 'Close settings — result: Pass' })).toBeDefined();
   expect(panel.queryByText('Open settings', { exact: true })).toBeNull();
   expect(read).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  { label: 'Approve', failed: false, open: false },
+  { label: 'Request changes (1)', failed: false, open: true },
+  { label: 'Request changes (2)', failed: true, open: true }
+])('shows $label with non-open feedback present (failed=$failed, open=$open)', async ({ label, failed, open }) => {
+  const feedback = [implementationFeedback('addressed'), implementationFeedback('resolved'), implementationFeedback('wont_fix')];
+  if (open) feedback.push(implementationFeedback('open'));
+  const pass = failed ? { ...working, items: [{ id: 'a', outcome: 'failed' as const }] } : working;
+  setup(run, pass, feedback);
+
+  const decision = await screen.findByTestId('implementation-gate-decision');
+  expect(decision.textContent).toBe(label);
+  await userEvent.click(decision);
+  const popover = within(await screen.findByTestId('implementation-gate-decision-popover'));
+  if (open) {
+    expect(popover.getByText(failed
+      ? '1 failed item; 1 open implementation feedback record.'
+      : '0 failed items; 1 open implementation feedback record.')).toBeDefined();
+  } else {
+    expect(popover.getByText('Approving also confirms 1 of your addressed comments')).toBeDefined();
+  }
+});
+
+it('closes an error-free confirmation when a refreshed failure changes the Request changes count', async () => {
+  const user = userEvent.setup();
+  const scripted = setup(run, working, [implementationFeedback('open')]);
+  const decision = await screen.findByTestId('implementation-gate-decision');
+  expect(decision.textContent).toBe('Request changes (1)');
+  await user.click(decision);
+  const popover = await screen.findByTestId('implementation-gate-decision-popover');
+  expect(within(popover).queryByRole('alert')).toBeNull();
+
+  // A refresh changes the count without an outside click dismissing the popover.
+  scripted.setTestResults({ ...working, items: [{ id: 'a', outcome: 'failed' }] });
+  await act(async () => scripted.latestStream()?.pushTransition({ id: 'result-changed' }));
+  await waitFor(() => expect(button().textContent).toBe('Request changes (2)'));
+  await waitFor(() => expect(screen.queryByTestId('implementation-gate-decision-popover')).toBeNull());
+  expect(scripted.replyCalls).toEqual([]);
+
+  await user.click(button());
+  const next = within(await screen.findByTestId('implementation-gate-decision-popover'));
+  expect(next.getByText('1 failed item; 1 open implementation feedback record.')).toBeDefined();
+  expect(next.getByRole('button', { name: 'Request changes' })).toHaveProperty('disabled', false);
 });
 
 it.each(['failed_test_items', 'feedback_gate_blocked'])('keeps a rejected %s confirmation open with a stale Confirm disabled', async code => {
