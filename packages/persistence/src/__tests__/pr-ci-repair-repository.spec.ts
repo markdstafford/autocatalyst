@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyRunDirective, startRunLifecycle } from '@autocatalyst/core';
+import { applyRunDirective, startRunLifecycle, type RepairMove } from '@autocatalyst/core';
 import {
   DrizzleRepairRepository, asInternalSqliteDatabase, createDrizzleDomainRepositories, createSqliteDatabase,
   migrateSqliteDatabase, withTempDatabasePath
@@ -125,4 +125,42 @@ describe('durable CI repair ownership in SQLite', () => {
     expect((await f.repos.runSteps.listByRun(f.runId)).filter(step => step.step === 'pr.human_review')).toHaveLength(1);
     expect(await f.second.move({ from: pause!.decision, state: 'queued', nextStep: 'implementation.build', now: f.clock() })).toBeNull();
   }));
+
+  it.each(['confirmed', 'merged', 'canceled'] as const)(
+    'fences confirmation against the exact receipt, PR binding and old marker across connections (%s)', async outcome => fixture(async f => {
+      f.setPublishedHead(headSha);
+      const queued = await f.first.admit(f.admission);
+      const running = await f.first.move({ from: queued!.decision, state: 'running', now: f.clock(), ownerEpoch: 'first' });
+      const finalizing = await f.first.move({ from: running!.decision, state: 'running', now: f.clock(), nextStep: 'pr.finalize' });
+      const intendedSha = 'b'.repeat(40);
+      const intent = await f.first.move({ from: finalizing!.decision, state: 'publishing', now: f.clock(), publishHeadSha: intendedSha });
+      const write = {
+        from: intent!.decision, state: 'publishing', now: f.clock(), pushReceipt: {
+          kind: 'publication_push_receipt', repository: 'test/repo', runId: f.runId, branch: f.admission.pr.branch, headSha: intendedSha
+        }
+      } satisfies RepairMove;
+      expect(await f.first.move({ ...write, pushReceipt: { ...write.pushReceipt, repository: 'other/repo' } })).toBeNull();
+      const receipt = await f.first.move(write);
+      const confirm = {
+        from: receipt!.decision, observedPr: f.admission.pr, state: 'pushed', nextStep: 'pr.human_review', now: f.clock()
+      } satisfies RepairMove;
+      expect(await f.second.move({ ...confirm, from: intent!.decision })).toBeNull();
+      expect(await f.second.move({ ...confirm, observedPr: { ...confirm.observedPr, branch: 'other' } })).toBeNull();
+      f.setPublishedHead('c'.repeat(40));
+      expect(await f.second.move(confirm)).toBeNull();
+      f.setPublishedHead(headSha);
+      if (outcome !== 'confirmed') {
+        const terminal = await f.first.move({
+          from: receipt!.decision, state: 'superseded', now: f.clock(), hold: true,
+          ...(outcome === 'merged' ? { nextStep: 'done', prTerminal: 'merged' } : { nextStep: 'canceled' })
+        });
+        expect(terminal?.decision.workspaceHold).toBe(true);
+        expect(await f.second.move(confirm)).toBeNull();
+        expect((await f.repos.runSteps.listByRun(f.runId)).filter(step => step.step === 'pr.human_review')).toHaveLength(1);
+        return;
+      }
+      const results = await Promise.all([f.first.move(confirm), f.second.move(confirm)]);
+      expect(results.filter(Boolean)).toHaveLength(1);
+      expect((await f.repos.runSteps.listByRun(f.runId)).filter(step => step.step === 'pr.human_review')).toHaveLength(2);
+    }));
 });

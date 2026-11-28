@@ -26,6 +26,8 @@ const publishing: RepairDecision = {
   ordinal: 1, limitAtDecision: 2, admittedCount: 0, refreshCount: 0, stopCode: null, workspaceHold: false,
   createdAt: now, updatedAt: now, failures: []
 };
+const receipt = { kind: 'publication_push_receipt' as const, runId: run.id, repository, branch, headSha: publishHead };
+const verifiedAttempt = { ...publishing, pushReceipt: receipt };
 
 function dependencies(state: PullRequest['state'], headSha: string | undefined) {
   const observation: PullRequestReadOutcome = {
@@ -57,23 +59,133 @@ describe('repair ownership recovery', () => {
 
   it('finishes an already verified push without writing to the remote again', async () => {
     const deps = dependencies('open', publishHead);
-    const attempt = { ...publishing, pushReceipt: {
-      kind: 'publication_push_receipt' as const, runId: run.id, repository, branch, headSha: publishHead
-    } };
-    await recoverRepairAttempt(run, attempt, deps);
-    expect(deps.transition).toHaveBeenCalledExactlyOnceWith({ from: attempt, state: 'pushed', nextStep: 'pr.human_review', now });
-    expect(deps.git.pushCandidate).not.toHaveBeenCalled();
-  });
-
-  it('gives independently verified terminal state precedence over an uncertain push', async () => {
-    const deps = dependencies('merged', undefined);
-    await recoverRepairAttempt(run, publishing, deps);
+    await recoverRepairAttempt(run, verifiedAttempt, deps);
     expect(deps.transition).toHaveBeenCalledExactlyOnceWith({
-      from: publishing, state: 'superseded', nextStep: 'done', prTerminal: 'merged', stopCode: 'repair_pr_merged',
-      now, hold: true
+      from: verifiedAttempt, observedPr: pr, state: 'pushed', nextStep: 'pr.human_review', now
     });
     expect(deps.git.pushCandidate).not.toHaveBeenCalled();
   });
+
+  it.each(['old head', 'missing head', 'unavailable', 'wrong PR', 'incomplete changed binding'])(
+    'leaves the verified attempt active on inconclusive provider evidence (%s)', async evidence => {
+      const deps = dependencies('open', evidence === 'old head' ? priorHead : undefined);
+      const observation = await deps.observe();
+      if (observation.kind !== 'observed') throw new Error('Expected a PR observation.');
+      if (evidence === 'unavailable') deps.observe.mockRejectedValue(new Error('provider offline'));
+      if (evidence === 'wrong PR') deps.observe.mockResolvedValue({
+        ...observation, facts: { ...observation.facts, number: 13, headSha: publishHead }
+      });
+      if (evidence === 'incomplete changed binding') deps.observe.mockResolvedValue({
+        ...observation, facts: { ...observation.facts, branch: 'other', headSha: publishHead, baseBranch: '' }
+      });
+      await recoverRepairAttempt(run, verifiedAttempt, deps);
+      expect(deps.transition).not.toHaveBeenCalled();
+      expect(deps.workspace).not.toHaveBeenCalled();
+      expect(deps.git.pushCandidate).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    { headSha: 'c'.repeat(40) }, { baseBranch: 'other' }, { branch: 'other' }, { headRepository: 'other/repo' }
+  ])('stops on positively changed open evidence (%j)', async change => {
+    const deps = dependencies('open', priorHead);
+    const observation = await deps.observe();
+    if (observation.kind !== 'observed') throw new Error('Expected a PR observation.');
+    deps.observe.mockResolvedValue({ ...observation, facts: { ...observation.facts, ...change } });
+    await recoverRepairAttempt(run, verifiedAttempt, deps);
+    expect(deps.transition).toHaveBeenCalledExactlyOnceWith({
+      from: verifiedAttempt, observedPr: pr, state: 'stopped', nextStep: 'pr.human_review',
+      stopCode: 'repair_remote_changed', now, hold: true
+    });
+  });
+
+  it.each([
+    { state: 'merged', nextStep: 'done', attempt: publishing },
+    { state: 'closed', nextStep: 'failed', attempt: verifiedAttempt }
+  ] as const)('gives independently verified terminal state precedence ($state)', async ({ state, nextStep, attempt }) => {
+    const deps = dependencies(state, undefined);
+    await recoverRepairAttempt(run, attempt, deps);
+    expect(deps.transition).toHaveBeenCalledExactlyOnceWith({
+      from: attempt, state: 'superseded', nextStep, prTerminal: state, stopCode: `repair_pr_${state}`, now, hold: true
+    });
+    expect(deps.git.pushCandidate).not.toHaveBeenCalled();
+  });
+
+  it.each([{ runId: 'other' }, { repository: 'other/repo' }, { branch: 'other' }, { headSha: priorHead }])(
+    'cannot confirm the provider head on a mismatched receipt (%j)', async mismatch => {
+      const deps = dependencies('open', publishHead);
+      const attempt = { ...publishing, pushReceipt: { ...receipt, ...mismatch } };
+      await recoverRepairAttempt(run, attempt, deps);
+      expect(deps.transition).toHaveBeenCalledExactlyOnceWith({
+        from: attempt, state: 'stopped', nextStep: 'pr.human_review', stopCode: 'repair_push_unverified', now, hold: true
+      });
+    }
+  );
+});
+
+describe('repair push receipt', () => {
+  it.each(['pushed', 'already_present', 'unverified', 'provider unavailable', 'lost ownership'] as const)(
+    'records host proof before reading the PR, only while the publishing claim still owns it (%s)', async outcome => {
+      const start = {
+        run: { ...run, currentStep: 'implementation.build' },
+        runStep: { id: 'build', runId: run.id, step: 'implementation.build' } as RunStep
+      };
+      const attempt: RepairDecision = {
+        ...publishing, state: 'queued', currentStepId: start.runStep.id, ownerEpoch: null, publishHeadSha: null
+      };
+      const deps = dependencies('open', priorHead);
+      const initial = await deps.observe();
+      if (initial.kind !== 'observed') throw new Error('Expected a PR observation.');
+      const verifiedPush = outcome === 'pushed' || outcome === 'provider unavailable';
+      let pushed = false;
+      let active = attempt;
+      const observedReceipts: RepairDecision['pushReceipt'][] = [];
+      deps.observe.mockImplementation(async () => {
+        if (!pushed) return { ...initial, failures: [{ id: 'check', name: 'test', kind: 'check_run', conclusion: 'failure' }] };
+        observedReceipts.push(active.pushReceipt);
+        if (outcome === 'provider unavailable') throw new Error('provider offline');
+        return { ...initial, facts: { ...initial.facts, headSha: publishHead } };
+      });
+      deps.transition.mockImplementation(async move => {
+        if (outcome === 'lost ownership' && move.pushReceipt !== undefined) return null;
+        active = {
+          ...active, state: move.state, ownerEpoch: move.ownerEpoch ?? active.ownerEpoch,
+          publishHeadSha: move.publishHeadSha ?? active.publishHeadSha, pushReceipt: move.pushReceipt ?? active.pushReceipt,
+          currentStepId: move.nextStep === 'pr.finalize' ? publishing.currentStepId : active.currentStepId
+        };
+        return { decision: active, ...(move.nextStep === 'pr.finalize' ? {
+          transition: { run, runStep: { ...start.runStep, id: active.currentStepId!, step: 'pr.finalize' } }
+        } : {}) };
+      });
+      deps.repository.listByRun.mockImplementation(async () => [active]);
+      deps.workspace.mockResolvedValue({ workspaceRepoRoot: '/fixture', base: 'main', remote: 'origin', token: 'fixture', repository, branch });
+      deps.git.readCandidate.mockResolvedValueOnce(priorHead).mockResolvedValue(publishHead);
+      deps.diff.getChangedFiles.mockResolvedValue([]);
+      deps.build.mockResolvedValue({
+        workResult: { directive: 'advance' },
+        checkpointResult: {
+          kind: 'convergence_review', step: 'implementation.build', maxRounds: 1, routing: { distinct: true },
+          rounds: [], outcome: 'converged', openFeedbackIds: [], lastPositions: {}
+        }
+      });
+      deps.git.integrate.mockResolvedValue({ kind: 'integrated', sourceSha: priorHead, targetSha: priorHead, headSha: publishHead });
+      deps.git.sameTree.mockResolvedValue(false);
+      deps.git.readTarget.mockResolvedValue(priorHead);
+      deps.review.mockResolvedValue({ directive: 'advance', result: { directive: 'advance', findings: [] } });
+      deps.git.pushCandidate.mockImplementation(async () => {
+        pushed = true;
+        return outcome === 'unverified' || outcome === 'already_present' ? outcome : 'pushed';
+      });
+
+      await executeRepair(start, attempt, deps);
+      expect(deps.git.pushCandidate).toHaveBeenCalledTimes(1);
+      expect(active.pushReceipt).toEqual(verifiedPush ? receipt : null);
+      expect(active.state).toBe(outcome === 'pushed' ? 'pushed' : outcome === 'already_present' || outcome === 'unverified' ? 'stopped' : 'publishing');
+      if (outcome === 'lost ownership') expect(observedReceipts).toEqual([]);
+      else if (verifiedPush) expect(observedReceipts).toEqual([receipt]);
+      else expect(observedReceipts).toEqual([null, null]);
+    }
+  );
 });
 
 describe('repair conversation binding', () => {

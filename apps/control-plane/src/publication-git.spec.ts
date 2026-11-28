@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import { DefaultOrchestrator, InMemoryRunEventBus, RunDispatchQueue, applyRunDirective, createCodeHostRegistry,
   createPrActivityReader, startRunLifecycle } from '@autocatalyst/core';
-import { DrizzleConversationIngressRepository, DrizzleRepairRepository, createDrizzleDomainRepositories,
+import { asInternalSqliteDatabase, DrizzleConversationIngressRepository, DrizzleRepairRepository, createDrizzleDomainRepositories,
   createSqliteDatabase, migrateSqliteDatabase } from '@autocatalyst/persistence';
 import { createPublicationGit, materializePublicationReviewSnapshot } from './publication-git.js';
 import { createRunWorkspaceGitPort } from './run-workspace-git-port.js';
@@ -44,7 +44,7 @@ async function setup(root: string) {
     await git(cwd, 'commit', '-m', path);
     return git(cwd, 'rev-parse', 'HEAD');
   };
-  return { gitPort: createPublicationGit(workspaceRoot), input, remote, target, work, commit };
+  return { gitPort: createPublicationGit(workspaceRoot), input, root, remote, target, work, commit };
 }
 
 describe('publication Git', () => {
@@ -133,14 +133,16 @@ describe('publication Git', () => {
 
 describe('guarded publication and repair through the run orchestrator', () => {
   it.each(['target-only repair', 'repair guidance after restart', 'conflict after source push',
-    'repair with the same tree', 'repair blocked by review'] as const)('%s', async scenario => fixture(async f => {
+    'repair with the same tree', 'repair blocked by review', 'PR head catches up after restart'] as const)('%s', async scenario => fixture(async f => {
     const needsGuidance = scenario === 'repair guidance after restart';
     const conflictAfterPush = scenario === 'conflict after source push';
-    const database = createSqliteDatabase({ path: ':memory:' });
+    const lagging = scenario === 'PR head catches up after restart';
+    const path = lagging ? join(f.root, 'repair.sqlite') : ':memory:';
+    let database = createSqliteDatabase({ path });
     try {
       await migrateSqliteDatabase(database);
-      const repos = createDrizzleDomainRepositories(database);
-      const repairs = new DrizzleRepairRepository(database);
+      let repos = createDrizzleDomainRepositories(database);
+      let repairs = new DrizzleRepairRepository(database);
       const owner = { kind: 'human' as const, tenantId: 'test-tenant', id: 'test-human' };
       const project = await repos.projects.create({
         owner, tenant: owner.tenantId, displayName: 'Publication fixture', repoUrl: `file://${f.remote}`,
@@ -172,11 +174,17 @@ describe('guarded publication and repair through the run orchestrator', () => {
       await git(f.target, 'push', 'origin', 'main');
       let created = 0;
       let merged = false;
+      let providerHead: string | undefined;
+      let providerUnavailable = false;
+      let repairPushes = 0;
       const head = async () => (await git(f.target, 'ls-remote', f.remote, `refs/heads/${branch}`)).split('\t')[0]!;
-      const facts = async () => ({
-        number: 42, provider: 'github', state: merged ? 'merged' as const : 'open' as const, branch,
-        url: 'https://github.com/test/repo/pull/42', headRepository: 'test/repo', baseBranch: 'main', headSha: await head()
-      });
+      const facts = async () => {
+        if (providerUnavailable) throw new Error('PR read unavailable');
+        return {
+          number: 42, provider: 'github', state: merged ? 'merged' as const : 'open' as const, branch,
+          url: 'https://github.com/test/repo/pull/42', headRepository: 'test/repo', baseBranch: 'main', headSha: providerHead ?? await head()
+        };
+      };
       const codeHosts = createCodeHostRegistry([{ provider: 'github', create: () => ({
         create: async input => {
           expect(input.branchAlreadyPushed).toBe(true);
@@ -193,10 +201,11 @@ describe('guarded publication and repair through the run orchestrator', () => {
       }) }]);
       let builds = 0;
       const reviewed: string[] = [];
-      const createOrchestrator = () => new DefaultOrchestrator({
+      const queue = new RunDispatchQueue({ maxConcurrent: 1 });
+      const createOrchestrator = (limit = 1, dispatchQueue = queue) => new DefaultOrchestrator({
         runs: repos.runs, runSteps: repos.runSteps, runWorkspaceMetadata: repos.runWorkspaceMetadata,
         conversationIngress: new DrizzleConversationIngressRepository(database),
-        events: new InMemoryRunEventBus(), dispatchQueue: new RunDispatchQueue({ maxConcurrent: 1 }), clock,
+        events: new InMemoryRunEventBus(), dispatchQueue, clock,
         autoDispatch: { enabled: false },
         resolveWorkspaceContext: async () => ({ workspaceRepoRoot: f.work, workspaceHandle: branch }),
         unitOfWork: { run: async input => {
@@ -240,8 +249,14 @@ describe('guarded publication and repair through the run orchestrator', () => {
               await git(f.target, 'push', 'origin', 'main');
               return pushed;
             }
+          } : lagging ? {
+            ...f.gitPort,
+            async pushCandidate(...args) {
+              if (args[2] !== undefined) repairPushes++;
+              return f.gitPort.pushCandidate(...args);
+            }
           } : f.gitPort,
-          runWorkspaceGit: createRunWorkspaceGitPort({ workspacesRoot: join(f.work, '..') }), repair: { repository: repairs, limit: 1 }
+          runWorkspaceGit: createRunWorkspaceGitPort({ workspacesRoot: join(f.work, '..') }), repair: { repository: repairs, limit }
         }
       });
       const scope = { runId, tenant: owner.tenantId };
@@ -249,7 +264,9 @@ describe('guarded publication and repair through the run orchestrator', () => {
       expect((await orchestrator.dispatch(scope)).run.currentStep).toBe('pr.open');
       expect(reviewed[0]).not.toBe(source);
       expect(await git(f.work, 'merge-base', reviewed[0]!, prior)).toBe(prior);
-      const reader = createPrActivityReader({ repairs, pullRequests: repos.pullRequests, coverage: async () => 'ticker_disabled' });
+      const readActivity = async () => createPrActivityReader({
+        repairs, pullRequests: repos.pullRequests, coverage: async () => 'ticker_disabled'
+      })((await repos.runs.findById(runId))!, await repos.runSteps.listByRun(runId));
       if (conflictAfterPush) {
         expect((await orchestrator.dispatch(scope)).run.currentStep).toBe('pr.finalize');
         const failed = await orchestrator.dispatch(scope);
@@ -257,7 +274,7 @@ describe('guarded publication and repair through the run orchestrator', () => {
         expect(await head()).toBe(reviewed[0]);
         expect(await f.gitPort.readCandidate(f.input)).toBe(reviewed[0]);
         expect(created).toBe(0);
-        const history = await reader(failed.run, await repos.runSteps.listByRun(runId));
+        const history = await readActivity();
         const finalizations = history.filter(row => row.step === 'pr.finalize');
         expect(finalizations).toHaveLength(2);
         expect(finalizations[1]?.systemActivity).toEqual([expect.objectContaining({
@@ -269,7 +286,8 @@ describe('guarded publication and repair through the run orchestrator', () => {
       expect((await orchestrator.dispatch(scope)).run.currentStep).toBe('pr.human_review');
       const failedHead = await head();
       expect(failedHead).toBe(reviewed[0]);
-      expect((await reader((await repos.runs.findById(runId))!, await repos.runSteps.listByRun(runId))).at(-1)).toMatchObject({ prCiCoverage: 'ticker_disabled' });
+      if (lagging) providerHead = failedHead;
+      expect((await readActivity()).at(-1)).toMatchObject({ prCiCoverage: 'ticker_disabled' });
       await orchestrator.detectMerges(owner.tenantId); // Non-authorized ingress only reconciles terminal state.
       expect(await repairs.listByRun(runId, owner.tenantId)).toHaveLength(0);
       if (scenario === 'repair with the same tree') await git(f.target, 'commit', '--allow-empty', '-m', 'no tree change');
@@ -283,7 +301,7 @@ describe('guarded publication and repair through the run orchestrator', () => {
         expect(builds).toBe(1);
         const [paused] = await repairs.listByRun(runId, owner.tenantId);
         expect(paused).toMatchObject({ ordinal: 1, candidateSha: failedHead, ownerEpoch: null });
-        const pause = (await reader((await repos.runs.findById(runId))!, await repos.runSteps.listByRun(runId))).at(-1);
+        const pause = (await readActivity()).at(-1);
         expect(pause).toMatchObject({
           id: paused?.currentStepId, checkpointResult: { pause: { question: 'Should repair use the correction on main?' } },
           systemActivity: [{ code: 'repair_needs_guidance', ordinal: 1 }]
@@ -301,13 +319,64 @@ describe('guarded publication and repair through the run orchestrator', () => {
         expect(await head()).toBe(failedHead);
         expect(await f.gitPort.readCandidate(f.input)).not.toBe(failedHead);
         expect(created).toBe(1);
-        const history = await reader((await repos.runs.findById(runId))!, await repos.runSteps.listByRun(runId));
+        const history = await readActivity();
         expect(history.slice(-4).map(row => row.step)).toEqual(['pr.human_review', 'implementation.build', 'pr.finalize', 'pr.human_review']);
         expect(history.at(-2)?.systemActivity).toEqual([expect.objectContaining({
           code: stopCode, ...(scenario === 'repair blocked by review'
             ? { findings: [{ severity: 'blocker', summary: 'The candidate breaks test isolation.' }] } : {})
         })]);
         return;
+      }
+      if (lagging) {
+        await vi.waitFor(async () => {
+          expect((await repairs.listByRun(runId, owner.tenantId))[0]?.pushReceipt).toEqual(expect.objectContaining({
+            kind: 'publication_push_receipt'
+          }));
+          expect(queue.hasWorkForRun(runId)).toBe(false);
+        }, { timeout: 5000 });
+        const [pending] = await repairs.listByRun(runId, owner.tenantId);
+        const repairedHead = await head();
+        const marker = () => asInternalSqliteDatabase(database).client
+          .prepare('SELECT autocatalyst_head_sha FROM pull_requests WHERE run_id = ?').pluck().get(runId);
+        expect(providerHead).toBe(failedHead);
+        expect(repairedHead).not.toBe(failedHead);
+        expect(pending).toMatchObject({
+          state: 'publishing', ordinal: 1, refreshCount: 0, workspaceHold: false, headSha: failedHead,
+          publishHeadSha: repairedHead, pushReceipt: {
+            kind: 'publication_push_receipt', runId, repository: 'test/repo', branch, headSha: repairedHead
+          }
+        });
+        const pendingHistory = await readActivity();
+        expect(pendingHistory.filter(row => row.step === 'pr.human_review').map(row => row.id)).toEqual([pending?.gateStepId]);
+        expect(pendingHistory.at(-1)).toMatchObject({
+          id: pending?.currentStepId, checkpointResult: { attestation: { publishSha: repairedHead } }
+        });
+        expect(pendingHistory.flatMap(row => row.systemActivity ?? []).map(row => row.code)).not.toContain('repair_pushed');
+        expect(marker()).toBe(failedHead);
+
+        database.close();
+        database = createSqliteDatabase({ path });
+        repos = createDrizzleDomainRepositories(database);
+        repairs = new DrizzleRepairRepository(database);
+        orchestrator = createOrchestrator(0, new RunDispatchQueue({ maxConcurrent: 1 }));
+        await orchestrator.restoreRepairs();
+        expect(await orchestrator.refreshRunPullRequest(scope)).toMatchObject({ kind: 'conflict' });
+        providerUnavailable = true;
+        expect((await orchestrator.detectMerges(owner.tenantId)).failed).toBe(1);
+        expect(await repairs.listByRun(runId, owner.tenantId)).toEqual([pending]);
+        expect(marker()).toBe(failedHead);
+
+        providerHead = undefined;
+        providerUnavailable = false;
+        await Promise.all([orchestrator.detectMerges(owner.tenantId), orchestrator.detectMerges(owner.tenantId, true)]);
+        expect(await repairs.listByRun(runId, owner.tenantId)).toEqual([
+          expect.objectContaining({ state: 'pushed', ordinal: 1, gateStepId: pending?.gateStepId, outcomeStepId: pending?.currentStepId })
+        ]);
+        expect(marker()).toBe(repairedHead);
+        expect((await readActivity()).filter(row => row.step === 'pr.human_review')).toHaveLength(2);
+        expect(repairPushes).toBe(1);
+        expect(reviewed).toHaveLength(2); // Initial final review plus one repair final review.
+        orchestrator = createOrchestrator();
       }
       await vi.waitFor(async () => expect((await repairs.listByRun(runId, owner.tenantId))[0]?.state).toBe('pushed'), { timeout: 5000 });
       expect(await head()).not.toBe(failedHead);
@@ -319,8 +388,7 @@ describe('guarded publication and repair through the run orchestrator', () => {
       const decisions = await repairs.listByRun(runId, owner.tenantId);
       expect(decisions.map(row => row.state)).toEqual(['pushed', 'exhausted']);
       expect(decisions[1]?.headSha).toBe(await head());
-      const finalRun = (await repos.runs.findById(runId))!;
-      const history = await reader(finalRun, await repos.runSteps.listByRun(runId));
+      const history = await readActivity();
       expect(history.flatMap(row => row.systemActivity ?? []).find(row => row.code === 'repair_pushed')).toMatchObject({
         findings: [{ severity: 'warning', summary: 'Follow up on test coverage.' }]
       });

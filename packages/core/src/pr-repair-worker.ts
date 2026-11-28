@@ -5,7 +5,8 @@ import { buildConvergenceEscalationPause } from './convergence-checkpoint.js';
 import { buildPullRequestFinalizeCheckpoint, type PublicationReviewSnapshot } from './pr-finalize.js';
 import { validatePullRequestFinalizeResult } from './pr-finalize-result-validation.js';
 import type { OrchestratedRunResult, RunWorkResult } from './orchestrator.js';
-import { exactRepairBinding, findCurrentRepair, type RepairDecision, type RepairMove, type RepairRepository } from './pr-ci-repair.js';
+import { exactRepairBinding, findCurrentRepair, matchesRepairReceipt, repairPublicationMove, repairTerminalMove,
+  type RepairDecision, type RepairMove, type RepairRepository } from './pr-ci-repair.js';
 import type { PullRequestReadOutcome } from './pr-lifecycle.js';
 import { safePublicationText, publicationRefreshLimit, type PublicationGitPort, type PublicationWorkspace } from './pr-publication.js';
 import type { RunWorkspaceGitPort } from './run-workspace-git.js';
@@ -26,14 +27,6 @@ export interface RepairWorkerDependencies {
   readonly onWorkspaceDrained?: (run: Run) => Promise<void>;
 }
 
-export function repairTerminalMove(attempt: RepairDecision, state: 'merged' | 'closed', now: string): RepairMove {
-  return {
-    from: attempt, state: 'superseded', now, prTerminal: state,
-    nextStep: state === 'merged' ? 'done' : 'failed', stopCode: state === 'merged' ? 'repair_pr_merged' : 'repair_pr_closed',
-    ...(attempt.state === 'running' || attempt.state === 'publishing' ? { hold: true } : {})
-  };
-}
-
 function inspect(observation: PullRequestReadOutcome, pr: PullRequest, attempt: RepairDecision, expectedHead: string) {
   if (observation.kind !== 'observed') return { kind: 'unknown' } as const;
   const { facts, repository } = observation;
@@ -49,16 +42,15 @@ export async function recoverRepairAttempt(run: Run, attempt: RepairDecision, de
   if (attempt.state !== 'running' && attempt.state !== 'publishing') return;
   const pr = await deps.pullRequest(run);
   const observation = pr === null ? null : await deps.observe(run, pr, false).catch(() => null);
+  if (attempt.state === 'publishing' && pr !== null && matchesRepairReceipt(attempt.pushReceipt, pr, attempt.publishHeadSha)) {
+    const next = observation === null ? null : repairPublicationMove(attempt, pr, observation, deps.clock());
+    if (next !== null) await deps.transition(next);
+    return;
+  }
   const expected = attempt.publishHeadSha ?? attempt.headSha;
   const match = observation !== null && pr !== null ? inspect(observation, pr, attempt, expected) : { kind: 'unknown' } as const;
   if (match.kind === 'terminal') {
     await deps.transition(repairTerminalMove(attempt, match.state, deps.clock()));
-    return;
-  }
-  if (attempt.state === 'publishing' && match.kind === 'open' && pr !== null &&
-      attempt.pushReceipt?.headSha === expected && attempt.pushReceipt.branch === pr.branch &&
-      attempt.pushReceipt.repository === match.repository && attempt.pushReceipt.runId === run.id) {
-    await deps.transition({ from: attempt, state: 'pushed', now: deps.clock(), nextStep: 'pr.human_review' });
     return;
   }
   const prior = observation !== null && pr !== null ? inspect(observation, pr, attempt, attempt.headSha) : { kind: 'unknown' } as const;
@@ -95,16 +87,16 @@ export async function executeRepair(
   if (pr === null || pr.id !== attempt.pullRequestId || pr.state !== 'open') return result;
   const observe = async (ci: boolean, head = attempt.headSha) =>
     inspect(await deps.observe(result.run, pr, ci), pr, attempt, head);
-  const terminal = async (state: 'merged' | 'closed') => {
-    const { from: _from, now: _now, ...next } = repairTerminalMove(active, state, deps.clock());
+  const finish = async ({ from: _from, now: _now, ...next }: RepairMove) => {
     const previous = active;
     const didMove = await move(next);
-    if (didMove && owned) {
+    if (didMove && owned && next.hold) {
       await deps.repository.clearDrainedHold(previous);
       await deps.onWorkspaceDrained?.(result.run);
     }
     return result;
   };
+  const terminal = (state: 'merged' | 'closed') => finish(repairTerminalMove(active, state, deps.clock()));
   const initial = await observe(true);
   if (initial.kind === 'terminal') return terminal(initial.state);
   if (initial.kind === 'changed') return stop('repair_remote_changed');
@@ -206,23 +198,26 @@ export async function executeRepair(
       if (!await move({ state: 'publishing', publishHeadSha: head, checkpoint: attestedCheckpoint }) ||
           !await stillOwns()) return result;
       const pushed = await deps.git.pushCandidate(workspace, head, attempt.headSha, stillOwns);
+      if (pushed === 'pushed') {
+        if (!await move({ state: 'publishing', pushReceipt: {
+          kind: 'publication_push_receipt', runId: result.run.id, repository: workspace.repository, branch: pr.branch, headSha: head
+        } })) return result;
+        const observation = await deps.observe(result.run, pr, false);
+        const next = repairPublicationMove(active, pr, observation, deps.clock());
+        return next === null ? result : await finish(next);
+      }
       const verified = await observe(false, head);
       if (verified.kind === 'terminal') return await terminal(verified.state);
       if (!await stillOwns()) return result;
-      if (pushed !== 'pushed' || verified.kind !== 'open') {
-        const unchanged = await observe(false);
-        if (unchanged.kind === 'terminal') return await terminal(unchanged.state);
-        if (unchanged.kind === 'changed' && verified.kind === 'changed') return await stop('repair_remote_changed');
-        return await stop('repair_push_unverified', undefined, pushed === 'unverified');
-      }
-      if (!await move({ state: 'publishing', pushReceipt: {
-        kind: 'publication_push_receipt', runId: result.run.id, repository: workspace.repository, branch: pr.branch, headSha: head
-      } })) return result;
-      await move({ state: 'pushed', nextStep: 'pr.human_review' });
-      return result;
+      const unchanged = await observe(false);
+      if (unchanged.kind === 'terminal') return await terminal(unchanged.state);
+      if (unchanged.kind === 'changed' && verified.kind === 'changed') return await stop('repair_remote_changed');
+      return await stop('repair_push_unverified', undefined, pushed === 'unverified');
     }
   } catch (cause) {
     if (cause instanceof StaleDispatchError) throw cause;
+    // The durable receipt lets reconciliation retry a failed observation or confirmation.
+    if (active.state === 'publishing' && active.pushReceipt !== null) return result;
     if (await stillOwns()) {
       const publishing = active.state === 'publishing';
       return await stop(publishing ? 'repair_push_unverified' : 'repair_execution_failed', undefined, publishing);
