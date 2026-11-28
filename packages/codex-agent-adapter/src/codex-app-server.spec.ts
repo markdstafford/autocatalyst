@@ -33,10 +33,20 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       accountReads > 1 && process.env.AC_MODE==='account-change' ? 'changed@example.test' : 'fixture@example.test',
     planType:process.env.AC_PLAN || (process.env.AC_MODE==='plan'?'free':'enterprise_cbp_usage_based')}});
  }
- else if (p.method === 'config/read') respond({config:{mcp_servers:{personal:{command:'must-not-run'}}}});
+ else if (p.method === 'config/read') {
+  const personal = {command:'must-not-run'};
+  const extra = {command:'also-must-not-run'};
+  const mode = process.env.AC_MODE;
+  const repeated = accountReads > 1;
+  const servers = mode === 'config-key-order'
+    ? (repeated ? {extra, personal} : {personal, extra})
+    : mode === 'config-change' && repeated ? {personal, extra} : {personal};
+  respond({config:{mcp_servers:servers}});
+ }
  else if (p.method === 'thread/start') {
   if (fs.realpathSync(v.cwd) !== fs.realpathSync(process.cwd()) || v.approvalPolicy !== 'never' || v.allowProviderModelFallback !== false) process.exit(9);
   if (v.config['mcp_servers.personal.enabled'] !== false) process.exit(10);
+  if (process.env.AC_MODE === 'config-key-order' && v.config['mcp_servers.extra.enabled'] !== false) process.exit(10);
   if (v.ephemeral !== (process.env.AC_MODE !== 'retained')) process.exit(12);
   selected=v.permissions;
   sandbox=v.sandbox || 'read-only';
@@ -138,8 +148,9 @@ describe('Codex app-server wire boundary', () => {
   it.each([
     ['workspace', 'workspace_unverified'], ['closed', 'transport_closed'], ['pre-submit-close', 'transport_closed'],
     ['pre-submit-error', 'transport_error'], ['pre-submit-timeout', 'pre_submit_timeout'], ['account-change', 'account_changed'],
-    ['instructions-change', 'launch_changed'], ['post-submit-timeout', undefined]
-  ] as const)('diagnoses %s without writing a second prompt before a preflight refusal', async (mode, decision) => {
+    ['instructions-change', 'launch_changed'], ['config-change', 'launch_changed'],
+    ['config-key-order', undefined], ['post-submit-timeout', undefined]
+  ] as const)('handles %s before sending a second prompt', async (mode, decision) => {
     await withCli(async (binary, cwd) => {
       const launch = codexSessionLaunch(binary);
       let resource: NativeConversationResource | undefined;
@@ -161,7 +172,9 @@ describe('Codex app-server wire boundary', () => {
           })) void event;
         };
         if (decision) await expect(attempt()).rejects.toMatchObject({ name: 'NativeResumeRefused', decision, launched: false });
-        else await expect(attempt()).rejects.toMatchObject({ name: 'ProviderConnectionError', code: 'timeout' });
+        else if (mode === 'post-submit-timeout') {
+          await expect(attempt()).rejects.toMatchObject({ name: 'ProviderConnectionError', code: 'timeout' });
+        } else await attempt();
         expect(submissions).toBe(decision ? 1 : 2);
       } finally { resource?.close(); }
     });
