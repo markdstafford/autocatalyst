@@ -9,10 +9,10 @@
  * or while the hover overlay is shown.
  *
  * Contents switch with the settings frame. Project links live between Runs and
- * Settings. In settings, Connection and Projects sit below the Back button.
+ * Settings. In settings, General, Appearance, Connection and Projects sit below the Back button.
  */
 import type { Project } from '@autocatalyst/api-contract';
-import { ArrowLeft, FolderGit2, ListChecks, Plus, PlugZap, Settings as SettingsIcon } from 'lucide-react';
+import { ArrowLeft, FolderGit2, ListChecks, Palette, Plus, PlugZap, SlidersHorizontal, Settings as SettingsIcon } from 'lucide-react';
 import { forwardRef, type ReactNode } from 'react';
 import { Link, NavLink, useLocation } from 'react-router-dom';
 
@@ -21,7 +21,7 @@ import { Button } from '../ui/button.js';
 import { Tooltip } from '../ui/tooltip.js';
 import { actionTooltipKey } from './action-registry.js';
 import { isMacPlatform } from './key-utils.js';
-import { CONNECTION_PATH, PROJECTS_PATH, RUNS_PATH, isArchivedRunsSearch, isRunsPath, projectRunsPath } from './navigation.js';
+import { APPEARANCE_SETTINGS_PATH, CONNECTION_PATH, GENERAL_SETTINGS_PATH, PROJECTS_PATH, RUNS_PATH, isArchivedRunsSearch, isRunsPath, projectRunsPath } from './navigation.js';
 
 export type SidebarMode = 'docked' | 'overlay' | 'hidden';
 
@@ -107,7 +107,7 @@ function PrimaryNav({ projects, views, activeViewId, activateView, onStartRun }:
             ))}
           </div>
         ) : null}
-        <NavLink to={CONNECTION_PATH} className={rowClass}>
+        <NavLink to={GENERAL_SETTINGS_PATH} className={rowClass}>
           <SettingsIcon aria-hidden size={14} />
           <span>Settings</span>
         </NavLink>
@@ -151,21 +151,28 @@ function SettingsNav({
         <span className={TITLE_TEXT_CLASSES}>Settings</span>
       </div>
       <div className={LIST_CLASSES}>
-        <NavLink to={CONNECTION_PATH} className={rowClass}>
-          <PlugZap aria-hidden size={14} />
-          <span>Connection</span>
-        </NavLink>
-        <NavLink
-          to={PROJECTS_PATH}
-          className={(state) => `${rowClass(state)} aria-disabled:cursor-not-allowed aria-disabled:opacity-60`}
-          aria-disabled={checkPending || undefined}
-          onClick={(event) => {
-            if (!(canLeaveConnection?.() ?? !checkPending)) event.preventDefault();
-          }}
-        >
-          <FolderGit2 aria-hidden size={14} />
-          <span>Projects</span>
-        </NavLink>
+        {[
+          { to: GENERAL_SETTINGS_PATH, label: 'General', Icon: SlidersHorizontal },
+          { to: APPEARANCE_SETTINGS_PATH, label: 'Appearance', Icon: Palette },
+          { to: CONNECTION_PATH, label: 'Connection', Icon: PlugZap },
+          { to: PROJECTS_PATH, label: 'Projects', Icon: FolderGit2 }
+        ].map(({ to, label, Icon }) => {
+          const blocked = to !== CONNECTION_PATH && checkPending;
+          return (
+            <NavLink
+              key={to}
+              to={to}
+              className={(state) => `${rowClass(state)} aria-disabled:cursor-not-allowed aria-disabled:opacity-60`}
+              aria-disabled={blocked || undefined}
+              onClick={(event) => {
+                if (to !== CONNECTION_PATH && !(canLeaveConnection?.() ?? !checkPending)) event.preventDefault();
+              }}
+            >
+              <Icon aria-hidden size={14} />
+              <span>{label}</span>
+            </NavLink>
+          );
+        })}
       </div>
     </>
   );

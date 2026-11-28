@@ -39,7 +39,7 @@ import { ConnectionStateProvider, useConnectionState } from './connection-state.
 import { Footer } from './footer.js';
 import { Header } from './header.js';
 import { actionApplies, getAction } from './action-registry.js';
-import { ARCHIVED_RUNS_PATH, CONNECTION_PATH, RUNS_PATH, isArchivedRunsSearch, isRunsPath, isSettingsPath, projectIdFromSearch } from './navigation.js';
+import { ARCHIVED_RUNS_PATH, GENERAL_SETTINGS_PATH, RUNS_PATH, isArchivedRunsSearch, isRunsPath, isSettingsPath, projectIdFromSearch } from './navigation.js';
 import { ShortcutsOverlay } from './shortcuts-overlay.js';
 import { Sidebar, type SidebarMode } from './sidebar.js';
 import { RunViewChips, RunViewDialog, RunViewSettings, useRunViewControls } from './run-view-controls.js';
@@ -144,7 +144,7 @@ function ShellLayoutInner({ views }: { readonly views: RunViewsState }): ReactNo
   );
 
   const openSettings = useCallback((): void => {
-    navigate(CONNECTION_PATH);
+    navigate(GENERAL_SETTINGS_PATH);
   }, [navigate]);
 
   const closeSettings = useCallback((): void => {

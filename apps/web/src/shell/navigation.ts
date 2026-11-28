@@ -10,6 +10,8 @@ export function isArchivedRunsSearch(search: string): boolean {
   return new URLSearchParams(search).get('archived') === 'only';
 }
 export const SETTINGS_PATH = '/settings';
+export const GENERAL_SETTINGS_PATH = '/settings/general';
+export const APPEARANCE_SETTINGS_PATH = '/settings/appearance';
 export const CONNECTION_PATH = '/settings/connection';
 export const PROJECTS_PATH = '/settings/projects';
 export const NEW_PROJECT_PATH = `${PROJECTS_PATH}/new`;
@@ -60,8 +62,13 @@ export interface ProjectBreadcrumb {
 /** Project scope is a breadcrumb, never the name of the view. */
 export function headerContentForPath(pathname: string, viewTitle: string, project?: ProjectBreadcrumb): HeaderContent {
   if (isSettingsPath(pathname)) {
-    const projects = pathname === PROJECTS_PATH || pathname.startsWith(`${PROJECTS_PATH}/`);
-    return { breadcrumb: 'Settings', title: projects ? 'Projects' : 'Connection' };
+    const path = pathname.replace(/\/+$/, '');
+    const projects = path === PROJECTS_PATH || path.startsWith(`${PROJECTS_PATH}/`);
+    const title = projects ? 'Projects'
+      : path === CONNECTION_PATH ? 'Connection'
+      : path === APPEARANCE_SETTINGS_PATH ? 'Appearance'
+      : 'General';
+    return { breadcrumb: 'Settings', title };
   }
   if (project === undefined) return { title: viewTitle };
   return {

@@ -138,9 +138,9 @@ export function isTextEntryTarget(target: EventTarget | null): boolean {
   return attr !== null && attr !== 'false' && attr !== 'inherit';
 }
 
-/** Whether a menu or dialog is currently open (blocks single-key shortcuts). */
+/** Whether a select popup, menu or dialog is currently open (blocks single-key shortcuts). */
 export function isOverlayLayerOpen(doc: Document = document): boolean {
-  return doc.querySelector('[role="dialog"], [role="menu"], [role="alertdialog"]') !== null;
+  return doc.querySelector('[role="dialog"], [role="menu"], [role="alertdialog"], [role="listbox"][data-open]') !== null;
 }
 
 function hasAltGraph(event: ShellKeyEvent): boolean {

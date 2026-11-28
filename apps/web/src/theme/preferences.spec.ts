@@ -28,7 +28,7 @@ describe('validatePreferences', () => {
       primaryAccent: 'mauve',
       secondaryAccent: 'nope',
       bodyFont: 'inter',
-      monoFont: 'bogus'
+      monoFont: 'a;b'
     });
     expect(result.themeMode).toBe('dark');
     expect(result.lightTheme).toBe(DEFAULT_PREFERENCES.lightTheme);
@@ -63,7 +63,7 @@ describe('readPreferences', () => {
   });
 
   it('returns defaults when storage access throws (blocked storage)', () => {
-    vi.spyOn(window.localStorage, 'getItem').mockImplementation(() => {
+    vi.spyOn(Object.getPrototypeOf(window.localStorage), 'getItem').mockImplementation(() => {
       throw new Error('blocked');
     });
     expect(readPreferences()).toEqual(DEFAULT_PREFERENCES);
@@ -77,12 +77,30 @@ describe('readPreferences', () => {
 });
 
 describe('patchPreferences', () => {
-  it('does not throw when storage is blocked', () => {
-    vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => {
+  it('reports a failed write without throwing', () => {
+    vi.spyOn(Object.getPrototypeOf(window.localStorage), 'setItem').mockImplementation(() => {
       throw new Error('quota');
     });
-    expect(() => patchPreferences(DEFAULT_PREFERENCES)).not.toThrow();
+    expect(patchPreferences({ bodyFont: 'Georgia' })).toBe('failed');
   });
+
+  it('does not write if the latest record cannot be read', () => {
+    const storage = Object.getPrototypeOf(window.localStorage);
+    vi.spyOn(storage, 'getItem').mockImplementationOnce(() => { throw new Error('blocked'); });
+    const write = vi.spyOn(storage, 'setItem');
+    expect(patchPreferences({ bodyFont: 'Georgia' })).toBe('failed');
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('preserves unsupported views and unknown raw fields when patching a single preference', () => {
+    const record = { runViews: { version: 42, density: 'future' }, extra: ['x'], monoFont: 42 };
+    window.localStorage.setItem(PREFERENCES_STORAGE_KEY, JSON.stringify(record));
+    expect(patchPreferences({ bodyFont: 'Georgia' })).toBe('written');
+    expect(JSON.parse(window.localStorage.getItem(PREFERENCES_STORAGE_KEY) ?? '{}')).toEqual({
+      ...record, bodyFont: 'Georgia'
+    });
+  });
+
 });
 
 describe('resolveTheme', () => {

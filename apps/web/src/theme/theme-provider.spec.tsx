@@ -129,3 +129,53 @@ describe('ThemeProvider', () => {
     expect(stored.secondaryAccent).toBe('green');
   });
 });
+
+function storageEvent(key: string = PREFERENCES_STORAGE_KEY, storageArea: Storage = window.localStorage): void {
+  act(() => {
+    window.dispatchEvent(new StorageEvent('storage', { key, storageArea, newValue: null }));
+  });
+}
+
+it('synchronizes only the feature fields from matching storage events, without write-back', () => {
+  render(<ThemeProvider><Probe /></ThemeProvider>);
+  const setItem = vi.spyOn(Object.getPrototypeOf(window.localStorage), 'setItem');
+  window.localStorage.setItem(PREFERENCES_STORAGE_KEY, JSON.stringify({
+    themeMode: 'dark', darkTheme: 'dracula', primaryAccent: 'mauve', secondaryAccent: 'pink',
+    bodyFont: 'Georgia', monoFont: 'Courier New', sidebarOpen: false, detailPaneVisible: false,
+    sidePaneWidthPx: 600, runViews: { version: 99 }
+  }));
+  setItem.mockClear();
+
+  storageEvent('autocatalyst.bearerToken');
+  storageEvent(PREFERENCES_STORAGE_KEY, window.sessionStorage);
+  const read = vi.spyOn(Object.getPrototypeOf(window.localStorage), 'getItem')
+    .mockImplementationOnce(() => { throw new Error('blocked'); });
+  storageEvent();
+  expect(attrs().theme).toBe('catppuccin-latte');
+  read.mockRestore();
+
+  storageEvent();
+  expect(attrs()).toEqual({ theme: 'dracula', mode: 'dark', primary: 'mauve', secondary: 'pink' });
+  const rootStyles = () => getComputedStyle(document.documentElement);
+  expect(rootStyles().getPropertyValue('--font-sans')).toBe('"Georgia", "Inter Variable", ui-sans-serif, system-ui, sans-serif');
+  expect(rootStyles().getPropertyValue('--font-mono')).toBe('"Courier New", "Fira Code", ui-monospace, monospace');
+  expect(captured?.preferences).toMatchObject({ sidebarOpen: true, detailPaneVisible: true, sidePaneWidthPx: 440 });
+
+  window.localStorage.removeItem(PREFERENCES_STORAGE_KEY);
+  storageEvent();
+  expect(attrs()).toEqual({ theme: 'catppuccin-latte', mode: 'light', primary: 'sapphire', secondary: 'teal' });
+  expect(rootStyles().getPropertyValue('--font-sans')).toBe('"Inter Variable", ui-sans-serif, system-ui, sans-serif');
+  expect(rootStyles().getPropertyValue('--font-mono')).toBe('"Fira Code", ui-monospace, monospace');
+  expect(setItem).not.toHaveBeenCalled();
+});
+
+it('installs one storage listener across preference changes and removes it on unmount', () => {
+  const add = vi.spyOn(window, 'addEventListener');
+  const remove = vi.spyOn(window, 'removeEventListener');
+  const { unmount } = render(<ThemeProvider><Probe /></ThemeProvider>);
+  act(() => captured?.setDarkTheme('dracula'));
+  const registrations = add.mock.calls.filter(([type]) => type === 'storage');
+  expect(registrations).toHaveLength(1);
+  unmount();
+  expect(remove).toHaveBeenCalledWith('storage', registrations[0]?.[1]);
+});

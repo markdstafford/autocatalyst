@@ -155,6 +155,11 @@ function dispatch(event: ShellKeyEvent, ctx: ActionContext, dom: KeyboardEvent):
 }
 
 function onWindowKeyDown(dom: KeyboardEvent): void {
+  // A UI primitive (such as a Select popup) gets first refusal on Escape.
+  if (dom.key === 'Escape' && dom.defaultPrevented) {
+    clearPending();
+    return;
+  }
   const state = Object.assign({}, ...[...owners].map((owner) => owner.getState())) as ActionState;
   const ctx: ActionContext = {
     ...state,

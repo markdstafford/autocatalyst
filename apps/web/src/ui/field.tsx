@@ -34,6 +34,10 @@ export interface FieldProps {
   readonly error?: string;
   /** When set, forward a busy/read-only loading state to the nested control. */
   readonly loading?: boolean;
+  /** Opt into two-column Settings rows instead of the default vertical field. */
+  readonly layout?: 'row';
+  /** Additional description shown below the control in a Settings row. */
+  readonly note?: string;
   /** The form control, typically the `Input` wrapper. */
   readonly children: ReactNode;
   /** Extra utility classes merged onto the field container. */
@@ -50,10 +54,14 @@ export function Field({
   hint,
   error,
   loading,
+  layout,
+  note,
   children,
   className
 }: FieldProps): ReactNode {
-  const rootClassName = [ROOT_CLASSES, className]
+  const rootClassName = [layout === 'row'
+    ? 'grid grid-cols-[repeat(auto-fit,minmax(min(100%,8rem),1fr))] items-start gap-3 border-b border-border py-3'
+    : ROOT_CLASSES, className]
     .filter((part): part is string => typeof part === 'string' && part.length > 0)
     .join(' ');
 
@@ -66,18 +74,22 @@ export function Field({
       ? cloneElement(children as ReactElement<{ loading?: boolean }>, { loading: true })
       : children;
 
+  const title = <BaseField.Label className={LABEL_CLASSES}>{label}</BaseField.Label>;
+  const description = hint ? <BaseField.Description className={HINT_CLASSES}>{hint}</BaseField.Description> : null;
+  const message = hasError ? <BaseField.Error className={ERROR_CLASSES} match>{error}</BaseField.Error> : null;
+
   return (
     <BaseField.Root className={rootClassName} invalid={hasError}>
-      <BaseField.Label className={LABEL_CLASSES}>{label}</BaseField.Label>
-      {control}
-      {hint !== undefined && hint.length > 0 ? (
-        <BaseField.Description className={HINT_CLASSES}>{hint}</BaseField.Description>
-      ) : null}
-      {hasError ? (
-        <BaseField.Error className={ERROR_CLASSES} match>
-          {error}
-        </BaseField.Error>
-      ) : null}
+      {layout === 'row' ? (
+        <>
+          <div className="flex min-w-0 flex-col gap-1 wrap-anywhere">{title}{description}</div>
+          <div className="flex min-w-0 flex-col gap-1 wrap-anywhere">
+            {control}
+            {message}
+            {note ? <BaseField.Description className={HINT_CLASSES}>{note}</BaseField.Description> : null}
+          </div>
+        </>
+      ) : <>{title}{control}{description}{message}</>}
     </BaseField.Root>
   );
 }

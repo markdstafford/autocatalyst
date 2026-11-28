@@ -1,34 +1,24 @@
-/**
- * Theme provider and hook.
- *
- * Applies the design-system theme to `document.documentElement` and exposes
- * controlled preference updates. It sets `data-theme`, `data-theme-mode`,
- * `data-primary-accent`, and `data-secondary-accent`; follows
- * `prefers-color-scheme` while in `system` mode; and persists every change
- * through the guarded storage helpers.
- */
 import {
   createContext,
   useCallback,
   useContext,
-  useEffect,
+  useLayoutEffect,
   useMemo,
   useState,
   type ReactNode
 } from 'react';
 
+import { fontStack, normalizeFontFamily } from './fonts.js';
 import {
-  BODY_FONT_STACKS,
+  APPEARANCE_FIELDS,
   DEFAULT_PREFERENCES,
-  MONO_FONT_STACKS,
-  readPreferences,
+  readStoredPreferences,
   resolveTheme,
   patchPreferences,
   type AccentId,
-  type BodyFontId,
+  type AppearanceField,
   type DarkTheme,
   type LightTheme,
-  type MonoFontId,
   type Preferences,
   type ResolvedTheme,
   type ThemeMode
@@ -36,24 +26,25 @@ import {
 
 const DARK_QUERY = '(prefers-color-scheme: dark)';
 
-function systemPrefersDark(): boolean {
+function systemMedia(): MediaQueryList | undefined {
   try {
-    return typeof window.matchMedia === 'function' && window.matchMedia(DARK_QUERY).matches;
+    return window.matchMedia?.(DARK_QUERY);
   } catch {
-    return false;
+    return undefined;
   }
 }
 
 export interface ThemeContextValue {
   readonly preferences: Preferences;
   readonly resolvedTheme: ResolvedTheme;
+  readonly unsavedFields: ReadonlySet<AppearanceField>;
   setThemeMode(mode: ThemeMode): void;
   setLightTheme(theme: LightTheme): void;
   setDarkTheme(theme: DarkTheme): void;
   setPrimaryAccent(accent: AccentId): void;
   setSecondaryAccent(accent: AccentId): void;
-  setBodyFont(font: BodyFontId): void;
-  setMonoFont(font: MonoFontId): void;
+  setBodyFont(font: string): void;
+  setMonoFont(font: string): void;
   updatePreferences(patch: Partial<Preferences>): void;
 }
 
@@ -65,8 +56,26 @@ function applyToDocument(preferences: Preferences, resolved: ResolvedTheme): voi
   root.setAttribute('data-theme-mode', resolved.mode);
   root.setAttribute('data-primary-accent', preferences.primaryAccent);
   root.setAttribute('data-secondary-accent', preferences.secondaryAccent);
-  root.style.setProperty('--font-sans', BODY_FONT_STACKS[preferences.bodyFont]);
-  root.style.setProperty('--font-mono', MONO_FONT_STACKS[preferences.monoFont]);
+  root.style.setProperty('--font-sans', fontStack('bodyFont', preferences.bodyFont));
+  root.style.setProperty('--font-mono', fontStack('monoFont', preferences.monoFont));
+}
+
+interface PreferenceState {
+  readonly applied: Preferences;
+  readonly stored: Partial<Preferences>;
+  readonly unsaved: ReadonlySet<AppearanceField>;
+}
+
+function applyRemote(current: PreferenceState, stored: Preferences): PreferenceState {
+  let applied = current.applied;
+  const unsaved = new Set(current.unsaved);
+  for (const field of APPEARANCE_FIELDS) {
+    if (current.stored[field] !== stored[field] || !unsaved.has(field)) {
+      if (applied[field] !== stored[field]) applied = { ...applied, [field]: stored[field] };
+    }
+    if (applied[field] === stored[field]) unsaved.delete(field);
+  }
+  return { applied, stored, unsaved };
 }
 
 export interface ThemeProviderProps {
@@ -76,54 +85,74 @@ export interface ThemeProviderProps {
 }
 
 export function ThemeProvider({ children, initialPreferences }: ThemeProviderProps): ReactNode {
-  const [preferences, setPreferences] = useState<Preferences>(
-    () => initialPreferences ?? readPreferences()
-  );
-  const [prefersDark, setPrefersDark] = useState<boolean>(() => systemPrefersDark());
+  const [{ applied: preferences, unsaved }, setState] = useState<PreferenceState>(() => {
+    const stored = readStoredPreferences();
+    return { applied: initialPreferences ?? stored ?? DEFAULT_PREFERENCES, stored: stored ?? {}, unsaved: new Set() };
+  });
+  const [prefersDark, setPrefersDark] = useState(() => systemMedia()?.matches ?? false);
+  const resolvedTheme = useMemo(() => resolveTheme(preferences, prefersDark), [preferences, prefersDark]);
 
-  const resolvedTheme = useMemo(
-    () => resolveTheme(preferences, prefersDark),
-    [preferences, prefersDark]
-  );
-
-  // Apply attributes whenever the resolved theme or preferences change.
-  useEffect(() => {
+  useLayoutEffect(() => {
     applyToDocument(preferences, resolvedTheme);
   }, [preferences, resolvedTheme]);
 
-  // Follow the system color scheme while in system mode.
-  useEffect(() => {
-    if (preferences.themeMode !== 'system') {
-      return;
-    }
-    let media: MediaQueryList;
-    try {
-      if (typeof window.matchMedia !== 'function') {
-        return;
-      }
-      media = window.matchMedia(DARK_QUERY);
-    } catch {
-      return;
-    }
-    const listener = (event: MediaQueryListEvent): void => {
-      setPrefersDark(event.matches);
-    };
-    setPrefersDark(media.matches);
-    media.addEventListener('change', listener);
-    return () => {
-      media.removeEventListener('change', listener);
-    };
+  useLayoutEffect(() => {
+    if (preferences.themeMode !== 'system') return;
+    const media = systemMedia();
+    if (media === undefined) return;
+    const sync = (): void => setPrefersDark(media.matches);
+    media.addEventListener('change', sync);
+    sync();
+    return () => media.removeEventListener('change', sync);
   }, [preferences.themeMode]);
 
+  useLayoutEffect(() => {
+    const sync = (event: StorageEvent): void => {
+      const stored = readStoredPreferences(event);
+      if (stored === undefined) return;
+      if (stored.themeMode === 'system') setPrefersDark(systemMedia()?.matches ?? false);
+      setState((current) => applyRemote(current, stored));
+    };
+    window.addEventListener('storage', sync);
+    return () => window.removeEventListener('storage', sync);
+  }, []);
+
   const updatePreferences = useCallback((patch: Partial<Preferences>): void => {
-    patchPreferences(patch);
-    setPreferences((current) => ({ ...current, ...patch }));
+    // The public update seam also validates font strings, regardless of the caller.
+    if (patch.bodyFont !== undefined) {
+      const bodyFont = normalizeFontFamily(patch.bodyFont);
+      if (bodyFont === undefined) return;
+      patch = { ...patch, bodyFont };
+    }
+    if (patch.monoFont !== undefined) {
+      const monoFont = normalizeFontFamily(patch.monoFont);
+      if (monoFont === undefined) return;
+      patch = { ...patch, monoFont };
+    }
+    if (patch.themeMode === 'system') setPrefersDark(systemMedia()?.matches ?? false);
+    const written = patchPreferences(patch) === 'written';
+    setState((current) => {
+      const unsaved = new Set(current.unsaved);
+      for (const field of APPEARANCE_FIELDS) {
+        if (patch[field] === undefined) continue;
+        if (written || current.stored[field] === patch[field]) unsaved.delete(field);
+        else unsaved.add(field);
+      }
+      // Advance the baseline only for fields we wrote; pending events may still
+      // need to deliver changes to other fields in the latest raw record.
+      return {
+        applied: { ...current.applied, ...patch },
+        stored: written ? { ...current.stored, ...patch } : current.stored,
+        unsaved
+      };
+    });
   }, []);
 
   const value = useMemo<ThemeContextValue>(
     () => ({
       preferences,
       resolvedTheme,
+      unsavedFields: unsaved,
       setThemeMode: (mode) => updatePreferences({ themeMode: mode }),
       setLightTheme: (theme) => updatePreferences({ lightTheme: theme }),
       setDarkTheme: (theme) => updatePreferences({ darkTheme: theme }),
@@ -133,7 +162,7 @@ export function ThemeProvider({ children, initialPreferences }: ThemeProviderPro
       setMonoFont: (font) => updatePreferences({ monoFont: font }),
       updatePreferences
     }),
-    [preferences, resolvedTheme, updatePreferences]
+    [preferences, resolvedTheme, unsaved, updatePreferences]
   );
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;

@@ -116,7 +116,7 @@ describe('settings frame shortcuts', () => {
   it('opens and closes settings with Ctrl+, and returns to the prior route', () => {
     renderApp('/runs');
     fireEvent.keyDown(document.body, { key: ',', ctrlKey: true });
-    expect(screen.getByRole('heading', { level: 1, name: 'Connection' })).toBeDefined();
+    expect(screen.getByRole('heading', { level: 1, name: 'General' })).toBeDefined();
 
     fireEvent.keyDown(document.body, { key: ',', ctrlKey: true });
     expect(screen.getByRole('heading', { level: 1, name: 'All runs' })).toBeDefined();
@@ -246,13 +246,13 @@ describe('settings close guard while Connection is checking', () => {
     expect(screen.getByRole('heading', { level: 1, name: 'All runs' })).toBeDefined();
   });
 
-  it('keeps Connection open if clicking Projects starts a check on blur', async () => {
+  it.each(['General', 'Appearance', 'Projects'])('keeps Connection open if clicking %s starts a check on blur', async (destination) => {
     vi.spyOn(document, 'hasFocus').mockReturnValue(true);
     const gate = gatedProjectsFetch();
     renderAppWith(gate.fetchImpl, '/settings/connection');
     const user = userEvent.setup();
     await user.type(screen.getByLabelText('Bearer token'), 'tok');
-    const projects = screen.getByRole('link', { name: 'Projects' });
+    const projects = screen.getByRole('link', { name: destination });
     await user.click(projects);
     expect(await screen.findByText('Checking')).toBeDefined();
     expect(projects.getAttribute('aria-disabled')).toBe('true');
@@ -261,7 +261,7 @@ describe('settings close guard while Connection is checking', () => {
     await act(async () => { gate.release(); });
     expect(await screen.findByText('Connected')).toBeDefined();
     await user.click(projects);
-    expect(screen.getByRole('heading', { level: 1, name: 'Projects' })).toBeDefined();
+    expect(screen.getByRole('heading', { level: 1, name: destination })).toBeDefined();
   });
 
   it('keeps a failed result visible when Back is pressed, then leaves after a good token', async () => {

@@ -93,6 +93,7 @@
   --color-primary: var(--primary-accent);
   --color-secondary: var(--secondary-accent);
   --color-focus: var(--primary-accent);
+  --color-primary-text: var(--color-text);
   --color-on-primary: #ffffff;
   --color-on-secondary: #ffffff;
 }

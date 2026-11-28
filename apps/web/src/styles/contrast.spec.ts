@@ -3,10 +3,9 @@
  *
  * The test parses the generated `themes.css` (and the accent/on-primary selector
  * blocks) directly, resolves each tested token to a concrete color, and computes
- * the WCAG 2.x contrast ratio. It fails if any pair listed in the feature spec
- * (`feature-web-app-foundation.md` -> "Exact contrast tests") falls below its
- * threshold. There are no exemptions: an upstream value that fails must be
- * adjusted in `src/styles/`, not excused here.
+ * the WCAG 2.x contrast ratio. The static pairs cover the web foundation and
+ * Appearance token contracts. Adjust failing palette values in the generator
+ * rather than weakening the thresholds here.
  */
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -72,14 +71,14 @@ function themeDecls(themeId: string): Record<string, string> {
   return rule.decls;
 }
 
-function onPrimary(themeId: string, accentId: string): string {
+function primaryToken(themeId: string, accentId: string, token: string): string {
   const rule = RULES.find(
     (r) => r.selector === `[data-theme='${themeId}'][data-primary-accent='${accentId}']`
   );
-  if (rule === undefined || rule.decls['--color-on-primary'] === undefined) {
-    throw new Error(`missing --color-on-primary for ${themeId}/${accentId}`);
+  if (rule === undefined || rule.decls[token] === undefined) {
+    throw new Error(`missing ${token} for ${themeId}/${accentId}`);
   }
-  return rule.decls['--color-on-primary'];
+  return rule.decls[token];
 }
 
 // ---------------------------------------------------------------------------
@@ -122,6 +121,7 @@ describe('theme contrast', () => {
   for (const themeId of THEME_IDS) {
     const decls = themeDecls(themeId);
     const bg = decls['--color-background'] ?? '';
+    const surface = decls['--color-surface'] ?? '';
     const mantle = decls['--color-mantle'] ?? '';
     const text = decls['--color-text'] ?? '';
     const subtext = decls['--color-subtext'] ?? '';
@@ -131,7 +131,7 @@ describe('theme contrast', () => {
 
     describe(themeId, () => {
       it('declares concrete hex for every tested token and all 14 accents', () => {
-        for (const v of [bg, mantle, text, subtext, border, red, onDestructive]) {
+        for (const v of [bg, mantle, surface, text, subtext, border, red, onDestructive]) {
           expect(v).toMatch(HEX);
         }
         for (const a of ACCENT_IDS) {
@@ -152,18 +152,25 @@ describe('theme contrast', () => {
         expect(contrast(onDestructive, red)).toBeGreaterThanOrEqual(4.5);
       });
 
-      it('component border >= 3:1 on background and mantle', () => {
+      it('component border >= 3:1 on background, mantle and surface', () => {
         expect(contrast(border, bg)).toBeGreaterThanOrEqual(3);
         expect(contrast(border, mantle)).toBeGreaterThanOrEqual(3);
+        expect(contrast(border, surface)).toBeGreaterThanOrEqual(3);
       });
 
       for (const accentId of ACCENT_IDS) {
-        it(`primary accent ${accentId}: focus >= 3:1 and on-primary >= 4.5:1`, () => {
+        it(`primary accent ${accentId}: focus and boundary >= 3:1; text on fill and surface >= 4.5:1`, () => {
           const accent = decls[`--accent-${accentId}`] ?? '';
           // --color-focus and --color-primary both read the selected accent.
           expect(contrast(accent, bg)).toBeGreaterThanOrEqual(3);
           expect(contrast(accent, mantle)).toBeGreaterThanOrEqual(3);
-          expect(contrast(onPrimary(themeId, accentId), accent)).toBeGreaterThanOrEqual(4.5);
+          expect(contrast(accent, surface)).toBeGreaterThanOrEqual(3);
+          const onPrimary = primaryToken(themeId, accentId, '--color-on-primary');
+          const primaryText = primaryToken(themeId, accentId, '--color-primary-text');
+          expect(primaryText).toMatch(HEX);
+          expect(contrast(onPrimary, accent)).toBeGreaterThanOrEqual(4.5);
+          expect(contrast(primaryText, surface)).toBeGreaterThanOrEqual(4.5);
+          if (contrast(accent, surface) >= 4.5) expect(primaryText).toBe(accent);
         });
       }
     });
