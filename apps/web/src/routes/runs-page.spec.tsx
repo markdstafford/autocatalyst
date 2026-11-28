@@ -121,12 +121,13 @@ const fetchSeam: typeof globalThis.fetch = async (input, init) => {
     return seam.action(path, body);
   }
   // Selected-run detail reads (checked before the run collection/resource).
-  const detailMatch = /\/v1\/runs\/([^/?]+)\/(pull-request\/refresh|pull-request|sessions|spec|steps|workflow|events)/u.exec(url);
+  const detailMatch = /\/v1\/runs\/([^/?]+)\/(pull-request\/refresh|pull-request|sessions|spec|steps|workflow|events|feedback|testing-guide)/u.exec(url);
   if (detailMatch !== null) {
     const kind = detailMatch[2];
     if (kind === 'events') {
       return sseResponse(detailMatch[1]!, init ?? undefined);
     }
+    if (kind === 'feedback') return jsonResponse({ feedback: [] });
     if (kind === 'sessions') {
       return jsonResponse({ sessions: [] }, 200);
     }

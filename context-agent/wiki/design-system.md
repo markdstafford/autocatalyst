@@ -426,9 +426,10 @@ previous and next controls move into the overlay. In the overlay the document co
 
 The decision is one button, at the far right of the pane bar and of the spec overlay top row. At the
 spec gate it reads "Approve" when no comment is open, or "Request changes (N)" when N comments are open.
-Resolved comments do not count. At the implementation gate it only offers "Approve" and the confirmation
-asks "Approve this implementation?" without comment copy. The pull request gate and terminal runs have
-no decision button.
+Resolved comments do not count. At the implementation gate, N counts failed items plus open implementation
+feedback and any failed item makes Approve unavailable; as an exception to the action-change reset rule,
+if a rejected reply's refresh changes the action, the popover keeps the rejection visible with Confirm
+disabled until dismissed. The pull request gate and terminal runs have no decision button.
 
 Both labels share one style: `--height-control-sm` high, `--radius-sm`, `--text-xs`, weight 500,
 `--color-primary` fill, `--color-on-primary` text, with `tabular-nums` for N. Hover and pressed dim the fill
@@ -443,6 +444,8 @@ flight. Destructive run actions
 (cancel) use an alert dialog whose confirm button is `--color-red` fill with `--color-on-destructive` text.
 
 ## Acceptance tab
+
+Not tried means unanswered, with or without a note.
 
 Each test item has a result group of `aria-pressed` buttons (Pass, Fail, Not tried) and an optional note
 field that works with any result. Buttons are `--text-xs`, `--radius-sm`, with a `--color-border` outline

@@ -340,7 +340,7 @@ function ShellLayoutInner({ views }: { readonly views: RunViewsState }): ReactNo
             });
           }} />
         <RunViewDialog controls={viewControls} onRunRoute={showViews} />
-        <ShortcutsOverlay open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
+        <ShortcutsOverlay open={shortcutsOpen} onOpenChange={setShortcutsOpen} actionState={runDetailFooter.actionState} />
       </div>
     </>
   );

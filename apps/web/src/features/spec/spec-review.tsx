@@ -25,13 +25,13 @@ import {
   markerStyleForStatus,
   type AnchoredComment,
   type NoRangeComment,
-  type SpecCommentBase,
   type StaleComment
 } from './spec-comments.js';
 import { mapSelectionToSourceAnchor, type SpecAnchorCandidate } from './selection-source-map.js';
 import { sourceRangeRects } from './source-to-dom.js';
 import { SpecDocument } from './spec-render.js';
 import { firstLineTitle } from './spec-title.js';
+import { FeedbackStatusChip } from '../feedback-status-chip.js';
 import { formatAge } from '../../runs/run-fields.js';
 import type { CardActionState, ScrollTarget, SpecReviewController } from '../../runs/use-spec-review-controller.js';
 import { Textarea } from '../../ui/textarea.js';
@@ -586,7 +586,7 @@ function CommentCard({ comment, nowIso, selected, actions, onSelect }: CommentCa
         <span className="text-xs text-subtext">{formatAge(comment.createdAt, nowIso)}</span>
       </div>
       <div className="mt-1 flex items-center gap-2">
-        <StatusChip status={comment.status} />
+        <FeedbackStatusChip status={comment.status} />
         {comment.kind === 'stale' ? <span data-testid="stale-chip" className="rounded-xs bg-mantle px-1 text-xs text-subtext">stale</span> : null}
       </div>
       {comment.quotedText !== undefined && comment.quotedText !== '' ? (
@@ -698,15 +698,6 @@ function CardActions({ commentId, actions }: { readonly commentId: string; reado
         </div>
       )}
     </div>
-  );
-}
-
-function StatusChip({ status }: { status: SpecCommentBase['status'] }): ReactNode {
-  const tone = status === 'open' ? 'text-primary' : 'text-green';
-  return (
-    <span data-testid="status-chip" className={`rounded-xs border border-border px-1 text-xs ${tone}`}>
-      {status}
-    </span>
   );
 }
 

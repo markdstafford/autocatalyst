@@ -26,6 +26,8 @@ import type {
   RunSessionListResponse,
   RunSpecResponse,
   Session,
+  TestingGuide,
+  TestingGuideResults,
   UpdateRunFeedbackRequest
 } from '@autocatalyst/api-contract';
 import {
@@ -69,6 +71,8 @@ export interface ScriptedDetailClient {
   setSpecError(error: unknown): void;
   /** Set the markdown returned by a successful getRunSpec. */
   setSpecMarkdown(markdown: string): void;
+  setGuide(guide: TestingGuide | undefined): void;
+  setTestResults(pass: TestingGuideResults | undefined): void;
   /** Set the feedback returned by listRunFeedback. */
   setFeedback(feedback: readonly FeedbackResponse[]): void;
   /**
@@ -160,6 +164,8 @@ export function createScriptedDetailClient(init?: { run?: Run }): ScriptedDetail
   let specOutcome: 'ready' | 'drafting' = 'drafting';
   let specError: unknown;
   let specMarkdown = '# Spec';
+  let guide: TestingGuide | undefined;
+  let testResults: TestingGuideResults | undefined;
   let feedbackList: FeedbackResponse[] = [];
   // Default principal matches createRunFeedback's synthesized owner.
   let principal: Principal | undefined = { id: 'user-1', kind: 'human', tenantId: 'tenant-1', displayName: 'Phoebe' };
@@ -240,8 +246,17 @@ export function createScriptedDetailClient(init?: { run?: Run }): ScriptedDetail
       return { sessions: [...sessions] };
     },
     async getRunTestingGuide() {
-      throw notFoundError();
+      await gated();
+      if (!guide) throw notFoundError();
+      return guide;
     },
+    async getTestingGuideResults() {
+      await gated();
+      if (!testResults) throw notFoundError();
+      return testResults;
+    },
+    saveTestingGuideResults: notImplemented('saveTestingGuideResults'),
+    listRunTestResults: notImplemented('listRunTestResults'),
     async getRunSpec(): Promise<RunSpecResponse> {
       counts.spec += 1;
       await gated();
@@ -324,7 +339,7 @@ export function createScriptedDetailClient(init?: { run?: Run }): ScriptedDetail
         status: 'open',
         title: request.title,
         body: request.body,
-        ...(request.anchor !== undefined ? { anchor: request.anchor as FeedbackResponse['anchor'] } : {}),
+        ...('anchor' in request && request.anchor !== undefined ? { anchor: request.anchor as FeedbackResponse['anchor'] } : {}),
         thread: [{ id: 't1', author: { id: 'user-1', kind: 'human', tenantId: 'tenant-1' }, body: request.body, createdAt: '2026-11-08T00:00:00.000Z' }],
         createdAt: '2026-11-08T00:00:00.000Z',
         updatedAt: '2026-11-08T00:00:00.000Z'
@@ -419,6 +434,8 @@ export function createScriptedDetailClient(init?: { run?: Run }): ScriptedDetail
     setSpecError(error) {
       specError = error;
     },
+    setGuide(next) { guide = next; },
+    setTestResults(next) { testResults = next; },
     setSpecMarkdown(markdown) {
       specMarkdown = markdown;
     },

@@ -139,7 +139,7 @@ test('starts an unseeded feature, revises and approves it, and finishes at merge
   const implementationLaunches = await fakeServer.readLaunchCount();
   expect(implementationLaunches).toBeGreaterThan(revisedSpecLaunches);
   await page.getByRole('tab', { name: 'Acceptance' }).click();
-  await expect(page.getByText('No testing guide for this run')).toBeVisible();
+  await expect(page.getByText('A. Find README.md in the file list.', { exact: true })).toBeVisible();
   await implementation.click();
   await page.getByTestId('implementation-gate-decision-confirm').click();
   await page.getByRole('tab', { name: 'Summary' }).click();

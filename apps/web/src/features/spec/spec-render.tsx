@@ -41,10 +41,12 @@ import { parseSpecMarkdown } from './spec-parse.js';
 
 export interface SpecDocumentProps {
   readonly markdown: string;
+  /** Wrap a fenced block without changing the highlighted, source-mapped text. */
+  readonly wrapFencedBlock?: (text: string, rendered: ReactNode) => ReactNode;
 }
 
 /** Render the spec markdown as a selectable, source-mapped React document. */
-export function SpecDocument({ markdown }: SpecDocumentProps): ReactNode {
+export function SpecDocument({ markdown, wrapFencedBlock }: SpecDocumentProps): ReactNode {
   const tree = parseSpecMarkdown(markdown);
   const toCp = (utf16: number): number => utf16IndexToCodePointOffset(markdown, utf16);
   return (
@@ -54,18 +56,18 @@ export function SpecDocument({ markdown }: SpecDocumentProps): ReactNode {
       style={{ maxWidth: 'var(--width-reading-column)' }}
       className="text-base leading-[1.6] text-text [&_a]:text-primary [&_a]:underline"
     >
-      {renderBlocks(tree.children, markdown, toCp, 'b')}
+      {renderBlocks(tree.children, markdown, toCp, 'b', wrapFencedBlock)}
     </div>
   );
 }
 
 type ToCp = (utf16: number) => number;
 
-function renderBlocks(nodes: readonly RootContent[], markdown: string, toCp: ToCp, keyPrefix: string): ReactNode[] {
+function renderBlocks(nodes: readonly RootContent[], markdown: string, toCp: ToCp, keyPrefix: string, wrapFencedBlock?: SpecDocumentProps['wrapFencedBlock']): ReactNode[] {
   const out: ReactNode[] = [];
   nodes.forEach((node, index) => {
     const key = `${keyPrefix}-${index}`;
-    const rendered = renderBlock(node, markdown, toCp, key);
+    const rendered = renderBlock(node, markdown, toCp, key, wrapFencedBlock);
     if (rendered !== null) {
       out.push(<Fragment key={key}>{rendered}</Fragment>);
     }
@@ -73,7 +75,7 @@ function renderBlocks(nodes: readonly RootContent[], markdown: string, toCp: ToC
   return out;
 }
 
-function renderBlock(node: RootContent, markdown: string, toCp: ToCp, key: string): ReactNode {
+function renderBlock(node: RootContent, markdown: string, toCp: ToCp, key: string, wrapFencedBlock?: SpecDocumentProps['wrapFencedBlock']): ReactNode {
   switch (node.type) {
     case 'yaml':
       // Front matter: counted in source offsets, never rendered.
@@ -83,15 +85,19 @@ function renderBlock(node: RootContent, markdown: string, toCp: ToCp, key: strin
     case 'paragraph':
       return <p className="my-3">{renderInline((node as Paragraph).children, markdown, toCp, key)}</p>;
     case 'list':
-      return renderList(node as List, markdown, toCp, key);
+      return renderList(node as List, markdown, toCp, key, wrapFencedBlock);
     case 'table':
       return renderTable(node as Table, markdown, toCp, key);
-    case 'code':
-      return <CodeBlock node={node as Code} markdown={markdown} toCp={toCp} />;
+    case 'code': {
+      const rendered = <CodeBlock node={node as Code} markdown={markdown} toCp={toCp} />;
+      const start = node.position?.start.offset;
+      return wrapFencedBlock && start !== undefined && /^(?:`{3,}|~{3,})/u.test(markdown.slice(start))
+        ? wrapFencedBlock((node as Code).value, rendered) : rendered;
+    }
     case 'blockquote':
       return (
         <blockquote className="my-3 border-l-2 border-border pl-3 text-subtext">
-          {renderBlocks((node as Blockquote).children, markdown, toCp, key)}
+          {renderBlocks((node as Blockquote).children, markdown, toCp, key, wrapFencedBlock)}
         </blockquote>
       );
     case 'thematicBreak':
@@ -130,8 +136,8 @@ function renderHeading(node: Heading, markdown: string, toCp: ToCp, key: string)
   }
 }
 
-function renderList(node: List, markdown: string, toCp: ToCp, key: string): ReactNode {
-  const items = node.children.map((item, index) => renderListItem(item, markdown, toCp, `${key}-i${index}`, index));
+function renderList(node: List, markdown: string, toCp: ToCp, key: string, wrapFencedBlock?: SpecDocumentProps['wrapFencedBlock']): ReactNode {
+  const items = node.children.map((item, index) => renderListItem(item, markdown, toCp, `${key}-i${index}`, index, wrapFencedBlock));
   if (node.ordered === true) {
     const start = node.start ?? 1;
     return (
@@ -143,7 +149,7 @@ function renderList(node: List, markdown: string, toCp: ToCp, key: string): Reac
   return <ul className="my-3 list-disc pl-6">{items}</ul>;
 }
 
-function renderListItem(node: ListItem, markdown: string, toCp: ToCp, key: string, index: number): ReactNode {
+function renderListItem(node: ListItem, markdown: string, toCp: ToCp, key: string, index: number, wrapFencedBlock?: SpecDocumentProps['wrapFencedBlock']): ReactNode {
   const checkbox =
     node.checked === null || node.checked === undefined ? null : (
       <input
@@ -159,7 +165,7 @@ function renderListItem(node: ListItem, markdown: string, toCp: ToCp, key: strin
   return (
     <li key={key} className={className} data-list-index={index}>
       {checkbox}
-      {renderBlocks(node.children, markdown, toCp, key)}
+      {renderBlocks(node.children, markdown, toCp, key, wrapFencedBlock)}
     </li>
   );
 }

@@ -35,7 +35,14 @@ export const SPEC_EMPTY_STATES: Readonly<Record<'noSpec' | 'drafting' | 'ready',
   }
 };
 
-/** The single, run-independent Acceptance empty state. */
+export const ACCEPTANCE_PENDING_STATE: EmptyStateCopy = {
+  title: 'No testing guide yet',
+  line: 'The guide appears after the build. Test the implementation here when the run is waiting for review.'
+};
+
+export const ACCEPTANCE_UNAVAILABLE_LINE = 'This run did not produce a testing guide.';
+
+/** Unavailable guide with a pull request to review instead. */
 export const ACCEPTANCE_EMPTY_STATE: EmptyStateCopy = {
   title: 'No testing guide for this run',
   line: 'A testing guide is not available here yet. Review the pull request to validate the change.'

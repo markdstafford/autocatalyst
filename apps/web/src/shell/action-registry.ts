@@ -21,6 +21,8 @@
  */
 import type { Run } from '@autocatalyst/api-contract';
 
+import { implementationAction, IMPLEMENTATION_REVIEW, type ImplementationDecision } from '../features/acceptance/acceptance-state.js';
+import { canDecideGate } from '../runs/gate-decision.js';
 import type { RunDetailTabId } from '../runs/run-detail-tabs.js';
 import { isSpecGateDecisionAvailable } from '../runs/spec-decision.js';
 import {
@@ -50,6 +52,13 @@ export type ActionId =
   | 'previous-comment'
   | 'next-comment'
   | 'expand-spec'
+  | 'implementation-gate-approve'
+  | 'implementation-gate-request-changes'
+  | 'pass-test-item'
+  | 'fail-test-item'
+  | 'clear-test-item'
+  | 'previous-test-item'
+  | 'next-test-item'
   | 'create-view'
   | 'rename-view'
   | 'delete-view'
@@ -74,6 +83,13 @@ const namedView = (ctx: ActionContext): boolean =>
   ctx.route === 'runs' && ctx.archivedOnly !== true && ctx.viewPosition !== undefined;
 const specReady = (ctx: ActionContext): boolean =>
   ctx.run !== undefined && ctx.detailTab === 'spec' && ctx.specReady === true;
+const acceptanceVisible = (ctx: ActionContext): boolean =>
+  ctx.run !== undefined && ctx.detailTab === 'acceptance' && ctx.acceptanceGuideReady === true;
+const acceptanceEditable = (ctx: ActionContext): boolean =>
+  acceptanceVisible(ctx) && ctx.run !== undefined && canDecideGate(ctx.run, IMPLEMENTATION_REVIEW) &&
+  ctx.canMarkTestItem === true;
+export const implementationDecisionReady = (ctx: ActionState): boolean =>
+  ctx.run !== undefined && canDecideGate(ctx.run, IMPLEMENTATION_REVIEW) && ctx.implementationDecision !== undefined;
 const shellAvailable = (ctx: ActionContext): boolean => ctx.startRunOpen !== true;
 
 type RunActionDescriptor = ActionDescriptor & { readonly id: RunActionId; readonly takesFocus?: boolean };
@@ -130,6 +146,17 @@ export const ACTIONS: readonly ActionDescriptor[] = [
   { id: 'next-comment', name: 'Next comment', keys: [[{ key: 'c' }]], appliesWhen: 'no-text-entry',
     when: (ctx) => specReady(ctx) && ctx.canSelectNextComment === true },
   { id: 'expand-spec', name: 'Expand spec', keys: [[{ key: 'x' }]], appliesWhen: 'no-text-entry', when: specReady },
+  { id: 'implementation-gate-approve', name: 'Approve', keys: [], appliesWhen: 'no-text-entry',
+    when: (ctx) => implementationDecisionReady(ctx) && implementationAction(ctx.implementationDecision!) === 'approve' },
+  { id: 'implementation-gate-request-changes', name: 'Request changes', keys: [], appliesWhen: 'no-text-entry',
+    when: (ctx) => implementationDecisionReady(ctx) && implementationAction(ctx.implementationDecision!) === 'request_changes' },
+  { id: 'pass-test-item', name: 'Pass', keys: [[{ key: '1', exactShift: true }]], appliesWhen: 'no-text-entry', when: acceptanceEditable },
+  { id: 'fail-test-item', name: 'Fail', keys: [[{ key: '2', exactShift: true }]], appliesWhen: 'no-text-entry', when: acceptanceEditable },
+  { id: 'clear-test-item', name: 'Not tried', keys: [[{ key: '3', exactShift: true }]], appliesWhen: 'no-text-entry', when: acceptanceEditable },
+  { id: 'previous-test-item', name: 'Previous item', keys: [[{ key: 'K', shift: true }]], appliesWhen: 'no-text-entry',
+    when: (ctx) => acceptanceVisible(ctx) && ctx.canSelectPreviousTestItem === true },
+  { id: 'next-test-item', name: 'Next item', keys: [[{ key: 'J', shift: true }]], appliesWhen: 'no-text-entry',
+    when: (ctx) => acceptanceVisible(ctx) && ctx.canSelectNextTestItem === true },
   ...RUN_ACTIONS,
   { id: 'show-archived-runs', name: 'Show archived runs', tooltip: 'Open Archived runs',
     keys: [[{ key: 'A', shift: true }]], appliesWhen: 'no-text-entry',
@@ -172,6 +199,11 @@ export interface ActionState {
   readonly archivedOnly?: boolean;
   readonly detailTab?: RunDetailTabId;
   readonly specReady?: boolean;
+  readonly implementationDecision?: ImplementationDecision | undefined;
+  readonly acceptanceGuideReady?: boolean;
+  readonly canMarkTestItem?: boolean;
+  readonly canSelectPreviousTestItem?: boolean;
+  readonly canSelectNextTestItem?: boolean;
   readonly canResolveComment?: boolean;
   readonly canSelectPreviousComment?: boolean;
   readonly canSelectNextComment?: boolean;

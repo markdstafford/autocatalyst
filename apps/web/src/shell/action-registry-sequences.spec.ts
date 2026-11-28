@@ -112,6 +112,13 @@ function* detailSamples(): Iterable<ActionState> {
   for (const status of ['canceled', 'failed'] as const) {
     yield { run: { ...makeRun({ status }), archivedAt: '2026-01-02T00:00:00Z' }, archivedOnly: true };
   }
+  const run = { ...makeRun(), currentStep: 'implementation.human_review' };
+  const acceptance = { detailTab: 'acceptance', acceptanceGuideReady: true, canSelectNextTestItem: true,
+    canSelectPreviousTestItem: true, specReady: true } as const;
+  for (const failed of [0, 1]) yield { ...acceptance, run, canMarkTestItem: true,
+    implementationDecision: { failed, open: 0, untried: 1 } };
+  yield { ...acceptance, run: { ...run, currentStep: 'pr.human_review' } };
+  yield { run, detailTab: 'acceptance', acceptanceGuideReady: false, implementationDecision: { failed: 0, open: 0, untried: 0 } };
   const steps = [
     'spec.author', 'spec.awaiting_input', 'spec.human_review', 'implementation.awaiting_input',
     'implementation.human_review', 'docs.human_review', 'pr.human_review'
