@@ -37,8 +37,7 @@ test('approves implementation from Acceptance and offers only a manual check at 
     await page.goto(`${fakeServer.baseUrl}/runs/${implementation.runId}`);
     await expect(page.getByTestId('pane-summary-step')).toHaveText('implementation.human_review');
     await page.getByRole('tab', { name: 'Acceptance' }).click();
-    await expect(page.getByText('No testing guide for this run')).toBeVisible();
-    await expect(page.getByText('A testing guide is not available here yet. Review the pull request to validate the change.')).toBeVisible();
+    await expect(page.getByText('A. Find README.md in the file list.', { exact: true })).toBeVisible();
 
     await page.getByRole('button', { name: 'Approve', exact: true }).click();
     const confirm = page.getByRole('dialog', { name: 'Approve this implementation?' });

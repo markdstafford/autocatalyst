@@ -26,7 +26,7 @@ function setup(run = implementation) {
 it('offers only one approve action on any tab without a loaded spec, and cancel sends nothing', async () => {
   const user = userEvent.setup();
   const scripted = setup();
-  const approve = screen.getByTestId(decisionId);
+  const approve = await screen.findByTestId(decisionId);
   for (const name of ['Spec', 'Activity', 'Acceptance', 'Summary']) {
     await user.click(screen.getByRole('tab', { name }));
     expect(within(screen.getByTestId('pane-bar')).getAllByRole('button')).toEqual([approve]);
@@ -47,7 +47,7 @@ it('offers only one approve action on any tab without a loaded spec, and cancel 
 it('sends only approve, disables duplicate submission, and shows errors in its popover', async () => {
   const user = userEvent.setup();
   const scripted = setup();
-  await user.click(screen.getByTestId(decisionId));
+  await user.click(await screen.findByTestId(decisionId));
   const confirm = await screen.findByTestId(`${decisionId}-confirm`);
   scripted.hold();
   scripted.setReplyError(serverError());
@@ -69,7 +69,7 @@ it('sends only approve, disables duplicate submission, and shows errors in its p
 it('supports Enter to confirm the keyboard-opened decision', async () => {
   const user = userEvent.setup();
   const scripted = setup();
-  screen.getByTestId(decisionId).focus();
+  (await screen.findByTestId(decisionId)).focus();
   await user.keyboard('{Enter}');
   const confirm = await screen.findByTestId(`${decisionId}-confirm`);
   await waitFor(() => expect(document.activeElement).toBe(confirm));
@@ -80,12 +80,13 @@ it('supports Enter to confirm the keyboard-opened decision', async () => {
 it('resets confirmation when selecting another run or leaving the gate', async () => {
   const user = userEvent.setup();
   const scripted = setup();
-  await user.click(screen.getByTestId(decisionId));
+  await user.click(await screen.findByTestId(decisionId));
   await screen.findByRole('dialog', { name: 'Approve this implementation?' });
   const other = { ...implementation, id: 'other' };
+  scripted.setRun(other);
   scripted.select(other);
   expect(screen.queryByRole('dialog', { name: 'Approve this implementation?' })).toBeNull();
-  expect(screen.getByTestId(decisionId)).toBeDefined();
+  expect(await screen.findByTestId(decisionId)).toBeDefined();
   scripted.select({ ...other, currentStep: 'pr.human_review' });
   expect(screen.queryByTestId(decisionId)).toBeNull();
   expect(scripted.replyCalls).toEqual([]);
@@ -100,7 +101,7 @@ it.each([
   expect(screen.queryByTestId(decisionId)).toBeNull();
 });
 
-it('supports a legacy run with omitted waiting and status fields', () => {
+it('supports a legacy run with omitted waiting and status fields', async () => {
   setup({ ...implementation, waitingOn: undefined, status: undefined });
-  expect(screen.getByTestId(decisionId)).toBeDefined();
+  expect(await screen.findByTestId(decisionId)).toBeDefined();
 });

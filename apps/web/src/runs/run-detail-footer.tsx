@@ -1,19 +1,19 @@
 /**
  * The run-detail → shell-footer bridge.
  *
- * The shell footer owns the detail-pane zone, but the spec-tab comment counts and the previous/next
- * comment controls are computed by the run detail pane. This small context lets the pane publish that
- * content and the footer render it, without the footer importing run state or a second data loader
- * (ADR-031: the client stays stateless; only derived view state crosses the bridge).
- *
- * The pane sets the content while the Spec tab is active and the spec has loaded, and clears it when
- * the tab changes, the run changes, the spec is not ready, the expanded overlay opens (the footer is
- * then covered), or the pane unmounts. A null content means the footer detail-pane zone stays empty.
+ * The pane publishes tab-specific footer content. The selected-run route also
+ * publishes reactive decision eligibility for the shell's shortcuts overlay.
+ * Neither consumer owns or fetches run data.
  */
 import { createContext, useContext, useMemo, useState, type ReactNode } from 'react';
 
-/** The spec-tab comment content the footer renders in its detail-pane zone. */
-export interface RunDetailFooterContent {
+import type { AcceptanceNavigationProps } from '../features/acceptance/acceptance-nav.js';
+import type { ActionState } from '../shell/action-registry.js';
+
+export type RunDetailFooterContent = SpecFooterContent | (AcceptanceNavigationProps & { readonly kind: 'acceptance' });
+
+interface SpecFooterContent {
+  readonly kind?: 'spec';
   readonly openCount: number;
   readonly resolvedCount: number;
   readonly hasComments: boolean;
@@ -26,13 +26,17 @@ export interface RunDetailFooterContent {
 interface RunDetailFooterContextValue {
   readonly content: RunDetailFooterContent | null;
   setContent(content: RunDetailFooterContent | null): void;
+  readonly actionState: ActionState;
+  setActionState(state: ActionState): void;
 }
 
 const RunDetailFooterContext = createContext<RunDetailFooterContextValue | undefined>(undefined);
 
 export function RunDetailFooterProvider({ children }: { readonly children: ReactNode }): ReactNode {
   const [content, setContent] = useState<RunDetailFooterContent | null>(null);
-  const value = useMemo<RunDetailFooterContextValue>(() => ({ content, setContent }), [content]);
+  const [actionState, setActionState] = useState<ActionState>({});
+  const value = useMemo<RunDetailFooterContextValue>(() =>
+    ({ content, setContent, actionState, setActionState }), [content, actionState]);
   return <RunDetailFooterContext.Provider value={value}>{children}</RunDetailFooterContext.Provider>;
 }
 

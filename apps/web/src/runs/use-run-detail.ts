@@ -42,6 +42,7 @@ import { RunActivityBuffer } from './run-activity-buffer.js';
 import type { ActivityFacts, PullRequestCheck, PullRequestFact, SessionsFact, SpecDiscriminator } from './run-detail-facts.js';
 import { isStrictlyNewer } from './run-row-merge.js';
 import { isSpecCapableWorkKind } from './run-spec-kinds.js';
+import { AcceptanceController, type AcceptanceSnapshot } from '../features/acceptance/acceptance-state.js';
 import { codePointLength } from '../features/spec/code-points.js';
 import { hasOutOfBoundsArtifactAnchors } from '../features/spec/spec-comments.js';
 import type { CreateCommentInput, CreateCommentResult } from '../features/spec/spec-review.js';
@@ -70,6 +71,7 @@ export interface UseRunDetailOptions {
 }
 
 export interface RunDetailState {
+  readonly acceptance?: { readonly owner: AcceptanceController; readonly state: AcceptanceSnapshot } | undefined;
   /** Only history owned by the current selection, not the prior render's Activity. */
   readonly actionSteps?: readonly RunStep[] | undefined;
   readonly specHandoff?: { readonly outcome: 'max_rounds' | 'oscillation'; readonly outstandingIds: readonly string[] };
@@ -166,6 +168,9 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
   const cache = cacheRef.current.runs;
   const [spec, setSpec] = useState<SpecDiscriminator>({ status: 'loading' });
   const [runGone, setRunGone] = useState(false);
+  const [acceptance, setAcceptance] = useState<{
+    owner: AcceptanceController; state: AcceptanceSnapshot
+  }>();
 
   // Refs read inside async callbacks without re-subscribing the effect.
   const runRef = useRef<Run | undefined>(run);
@@ -184,6 +189,11 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
     refresh(): void;
     readIfInitial(): void;
     skipSelectionCheck(): void;
+    acceptance: AcceptanceController;
+    runId: string;
+    cache: typeof cache;
+    applyReply(run: Run): void;
+    observeSelection(run: Run): void;
     streamLoop(controller: AbortController): Promise<void>;
     check(): Promise<void>;
   } | undefined>(undefined);
@@ -221,6 +231,10 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
     const id = runId;
     const held: HeldRunDetail = cache.get(id) ?? { buffer: new RunActivityBuffer(), replayGap: false };
     cache.set(id, held);
+    const acceptanceOwner = new AcceptanceController(client, id, runRef.current,
+      state => setAcceptance({ owner: acceptanceOwner, state }),
+      () => void refresh(), () => onUnauthorizedRef.current());
+    setAcceptance({ owner: acceptanceOwner, state: acceptanceOwner.snapshot() });
     function publishActivity(patch: Partial<ActivityFacts> = {}): void {
       if (!signal.aborted) setActivity(previous => ({ ...previous, ...patch }));
     }
@@ -252,6 +266,7 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
     let fact: PullRequestFact = { status: 'loading' };
     let checkInfo: PullRequestCheck = {};
     let checkInFlight = false;
+    let replyVersion = 0;
     let checkVersion = 0; // Successful checks supersede GETs already in flight.
     setPullRequest(fact);
     setPullRequestCheck(checkInfo);
@@ -278,6 +293,8 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
         readRun = fresh;
         setProjectedRun(fresh);
       }
+      const projected = latestProjection(readRun, runRef.current);
+      acceptanceOwner.observeRun(projected ?? fresh);
       replaceRunRef.current(fresh);
     }
 
@@ -335,6 +352,7 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
     function stopGone(): void {
       if (!signal.aborted) {
         gone = true;
+        acceptanceOwner.dispose();
         stopStream?.();
         setRunGone(true);
       }
@@ -344,6 +362,7 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
       if (signal.aborted || gone) {
         return;
       }
+      const acceptanceGeneration = acceptanceOwner.invalidate();
       if (refreshInFlight) {
         // Coalesce: one trailing refresh runs after the in-flight one completes.
         trailingRefresh = true;
@@ -353,8 +372,10 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
       const trySelectionCheck = initialRead;
       initialRead = false;
       const readVersion = checkVersion;
+      const currentReplyVersion = replyVersion;
       const runReadVersion = getRunReadVersion?.();
-      const currentRunRead = (): boolean => !signal.aborted && runReadVersion === getRunReadVersion?.();
+      const currentRunRead = (): boolean =>
+        !signal.aborted && currentReplyVersion === replyVersion && runReadVersion === getRunReadVersion?.();
       const capableNow = isSpecCapableWorkKind(runRef.current?.workKind ?? '');
 
       const reads: Promise<void>[] = [];
@@ -363,6 +384,8 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
         if (!currentRunRead() || fresh.id !== id) {
           return undefined;
         }
+        const known = latestProjection(readRun, runRef.current) ?? runRef.current;
+        if (known && isStrictlyNewer(known, fresh)) return known;
         applyRun(fresh);
         publishActivity({ runError: undefined });
         return fresh;
@@ -373,7 +396,7 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
         } else {
           publishActivity({ runError: errorMessage(error, 'Run read failed.') });
         }
-        return undefined;
+        throw error;
       });
 
       const prRead = client.getRunPullRequest(id).then(({ pullRequest: fresh }) => {
@@ -397,26 +420,33 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
         return false;
       });
 
-      reads.push(Promise.all([runRead, prRead]).then(([loadedRun, loadedPr]) => {
+      reads.push(Promise.all([runRead.catch(() => undefined), prRead]).then(([loadedRun, loadedPr]) => {
         if (trySelectionCheck && !skipSelectionCheck && loadedPr && canCheckPullRequest(loadedRun, fact)) {
           void check();
         }
       }));
 
       publishActivity({ steps: { pending: true, ...(held.steps ? { value: held.steps } : {}) } });
-      reads.push((async () => {
+      const stepsRead = (async () => {
         try {
           const { steps } = await client.listRunSteps(id);
-          if (!currentRunRead()) return;
+          if (!currentRunRead()) throw new Error('The run changed.');
           held.steps = steps;
           held.buffer.reconcile(steps);
           publishActivity({ steps: { pending: false, value: steps } });
+          return steps;
         } catch (error: unknown) {
-          if (!currentRunRead()) return;
-          publishActivity({ steps: { pending: false, ...(held.steps ? { value: held.steps } : {}),
-            error: errorMessage(error, 'Steps read failed.') } });
+          if (currentRunRead()) {
+            if (isStatus(error, 401)) onUnauthorizedRef.current();
+            publishActivity({ steps: { pending: false, ...(held.steps ? { value: held.steps } : {}),
+              error: errorMessage(error, 'Steps read failed.') } });
+          }
+          throw error;
         }
-      })());
+      })();
+      const listFeedback = async () => [...(await client.listRunFeedback(id)).feedback];
+      const feedbackRead = listFeedback();
+      reads.push(acceptanceOwner.read(acceptanceGeneration, runRead, stepsRead, feedbackRead));
 
       reads.push(
         client
@@ -441,12 +471,12 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
           (async () => {
             try {
               let specResp = await client.getRunSpec(id);
-              let feedback = await listFeedbackSafe(id);
+              let feedback = await feedbackRead.catch(() => []);
               // If a returned anchor falls outside the held markdown, reread spec+feedback once; any
               // anchor still out of bounds is then shown in the stale group by the classifier.
               if (hasOutOfBoundsArtifactAnchors(feedback, codePointLength(specResp.markdown))) {
                 specResp = await client.getRunSpec(id);
-                feedback = await listFeedbackSafe(id);
+                feedback = await listFeedback().catch(() => []);
               }
               if (!signal.aborted) {
                 setSpec({ status: 'ready', markdown: specResp.markdown, artifactId: specResp.artifact.id, feedback });
@@ -463,15 +493,6 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
             }
           })()
         );
-      }
-
-      /** List artifact feedback, treating a read failure as "no feedback" so the spec still renders. */
-      async function listFeedbackSafe(id: string): Promise<FeedbackResponse[]> {
-        try {
-          return [...(await client.listRunFeedback(id)).feedback];
-        } catch {
-          return [];
-        }
       }
 
       await Promise.allSettled(reads);
@@ -640,6 +661,19 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
 
 
     selectionRef.current = {
+      acceptance: acceptanceOwner,
+      runId: id,
+      cache,
+      applyReply: (fresh) => {
+        // Retire any pre-reply Acceptance read before applying the transition.
+        if (!signal.aborted && !gone) {
+          replyVersion++;
+          applyRun(fresh);
+        }
+      },
+      observeSelection: (selected) => {
+        if (acceptanceOwner.observeRun(selected)) void refresh();
+      },
       refresh: () => void refresh(),
       readIfInitial: () => {
         if (initialRead) {
@@ -652,6 +686,7 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
     };
     return () => {
       controller.abort();
+      acceptanceOwner.dispose();
       selectionRef.current = undefined;
     };
   }, [client, cache, authorized, runId, baseDelayMs, maxDelayMs, getRunReadVersion]);
@@ -669,6 +704,10 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
     void selection.streamLoop(stream);
     return () => stream.abort();
   }, [client, cache, authorized, runId, visible, baseDelayMs, maxDelayMs]);
+
+  useLayoutEffect(() => {
+    if (run) selectionRef.current?.observeSelection(run);
+  }, [run]);
 
   async function createSpecComment(input: CreateCommentInput): Promise<CreateCommentResult> {
     const currentSpec = specRef.current;
@@ -726,7 +765,10 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
       selection?.skipSelectionCheck();
     }
     try {
-      await client.replyToRun(currentRunId, { kind });
+      const readVersion = getRunReadVersion?.();
+      const response = await client.replyToRun(currentRunId, { kind });
+      if (run?.currentStep === 'implementation.human_review' && selection === selectionRef.current &&
+        readVersion === getRunReadVersion?.() && response?.run?.id === currentRunId) selection?.applyReply(response.run);
       // Refresh immediately; the stream transition also triggers a refresh as the run moves.
       selection?.refresh();
       return { status: 'ok' };
@@ -797,6 +839,8 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
   const selectedOwner = selectionRef.current;
   const selectedHistory = runId !== undefined && activity.buffer === cache.get(runId)?.buffer ? activity.steps : undefined;
   return {
+    acceptance: acceptance && acceptance.owner === selectedOwner?.acceptance &&
+      selectedOwner.runId === runId && selectedOwner.cache === cache ? acceptance : undefined,
     actionSteps: selectedHistory?.pending === false && selectedHistory.error === undefined ? selectedHistory.value : undefined,
     pullRequest,
     pullRequestCheck,

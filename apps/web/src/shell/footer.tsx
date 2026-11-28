@@ -16,6 +16,7 @@
 import { FolderGit2, PanelLeft, PanelRight } from 'lucide-react';
 import type { CSSProperties, ReactNode } from 'react';
 
+import { AcceptanceNavigation } from '../features/acceptance/acceptance-nav.js';
 import type { RunDetailFooterContent } from '../runs/run-detail-footer.js';
 import { SpecCommentCounts, SpecCommentNavButtons } from '../runs/spec-comment-nav.js';
 import { Button } from '../ui/button.js';
@@ -128,7 +129,7 @@ export function Footer({
         className={`overflow-hidden transition-[width] duration-layout ${detailFooter !== null ? '!justify-between gap-2 px-3' : ''}`}
         style={{ width: paneZoneWidth }}
       >
-        {detailFooter !== null ? (
+        {detailFooter?.kind === 'acceptance' ? <AcceptanceNavigation {...detailFooter} /> : detailFooter !== null ? (
           <>
             <SpecCommentCounts openCount={detailFooter.openCount} resolvedCount={detailFooter.resolvedCount} />
             <SpecCommentNavButtons

@@ -22,6 +22,7 @@ import { useControlPlaneConnection } from '../client/client-provider.js';
 import { useProjectDirectory } from '../projects/project-directory.js';
 import { ProjectEmptyState } from '../projects/project-empty-state.js';
 import { RunActionDialogs, RunActionOutcomeLine, RunActionsMenu, RunTitleEditor } from '../runs/run-action-surfaces.js';
+import { useRunDetailFooterOptional } from '../runs/run-detail-footer.js';
 import { RunDetailPane } from '../runs/run-detail-pane.js';
 import { buildProjectNameMap, referencedProjectIds } from '../runs/run-list-projects.js';
 import { RunTable } from '../runs/run-table.js';
@@ -118,6 +119,14 @@ export function RunsPage(): ReactNode {
     getRunReadVersion: state.getRunReadVersion,
     onUnauthorized: () => { if (!startRunOpen) navigate(CONNECTION_PATH); }
   });
+  const setDetailActionState = useRunDetailFooterOptional()?.setActionState;
+  const implementationDecision = detail.runGone ? undefined : detail.acceptance?.state.decision;
+  // The shell's open shortcuts dialog consumes rendered state, not a keypress snapshot.
+  useLayoutEffect(() => {
+    if (!setDetailActionState) return;
+    setDetailActionState(selectedRun ? { run: selectedRun, implementationDecision } : {});
+    return () => setDetailActionState({});
+  }, [setDetailActionState, selectedRun, implementationDecision]);
   const actions = useRunActions({
     client, list: state, selectedRun, selectedSteps: detail.actionSteps, startRunOpen,
     revealPane: revealDetailPane, refreshDetail: detail.reloadSpec,

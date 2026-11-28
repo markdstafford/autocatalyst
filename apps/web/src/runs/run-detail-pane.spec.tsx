@@ -12,7 +12,7 @@ import { makePullRequest, makeRun, makeSession } from './run-fixtures.js';
 import { RunDetailHarness as RunDetailPane } from './run-detail-pane.test-helper.js';
 import { createScriptedDetailClient } from './scripted-detail-client.js';
 import {
-  ACCEPTANCE_EMPTY_STATE,
+  ACCEPTANCE_PENDING_STATE,
   SPEC_EMPTY_STATES
 } from './run-detail-empty-states.js';
 
@@ -70,7 +70,7 @@ describe('RunDetailPane', () => {
     );
 
     await user.click(screen.getByRole('tab', { name: 'Acceptance' }));
-    expect(screen.getByTestId('pane-acceptance-empty').textContent).toContain(ACCEPTANCE_EMPTY_STATE.title);
+    expect(screen.getByTestId('pane-acceptance-empty').textContent).toContain(ACCEPTANCE_PENDING_STATE.title);
 
     await user.click(screen.getByRole('tab', { name: 'Activity' }));
     expect(await screen.findByText('No recorded attempts.')).toBeDefined();
@@ -164,7 +164,7 @@ describe('RunDetailPane', () => {
       await user.click(screen.getByRole('tab', { name: 'Spec' }));
       expect(screen.getByTestId('pane-spec-empty')).toBeDefined();
       await user.click(screen.getByRole('tab', { name: 'Acceptance' }));
-      expect(screen.getByTestId('pane-acceptance-empty')).toBeDefined();
+      expect(await screen.findByTestId('pane-acceptance-empty')).toBeDefined();
       await user.click(screen.getByRole('tab', { name: 'Activity' }));
       expect(await screen.findByText('No recorded attempts.')).toBeDefined();
       unmount();

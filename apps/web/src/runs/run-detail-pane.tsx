@@ -19,9 +19,11 @@
  */
 import type { Run } from '@autocatalyst/api-contract';
 import { Maximize2 } from 'lucide-react';
-import { useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 
-import { ACCEPTANCE_EMPTY_STATE } from './run-detail-empty-states.js';
+import { AcceptanceGuide } from '../features/acceptance/acceptance-guide.js';
+import type { Mark } from '../features/acceptance/acceptance-state.js';
+import { RunDetailAcceptanceOverlay } from './run-detail-acceptance-overlay.js';
 import { useRunDetailFooterOptional } from './run-detail-footer.js';
 import { RunDetailHeader } from './run-detail-header.js';
 import { RunActivity } from './run-activity.js';
@@ -107,7 +109,13 @@ interface RunDetailBodyProps extends Pick<RunDetailPaneProps, 'runActions' | 'ac
 function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuman, runActions,
   actionOutcome, titleEditor, onRename }: RunDetailBodyProps): ReactNode {
   const [keptTabId, setKeptTabId] = useState<RunDetailTabId>('summary');
-  const [overlayOpen, setOverlayOpen] = useState(false);
+  const [overlay, setOverlay] = useState<{ runId: string; tab: 'spec' | 'acceptance' }>();
+  const expandRef = useRef<HTMLElement>(null);
+  const paneGuide = useRef<HTMLDivElement>(null);
+  const dialogGuide = useRef<HTMLDivElement>(null);
+  const acceptance = detail.acceptance;
+  const acceptanceOwner = acceptance?.owner;
+  const acceptanceGuide = acceptance?.state.guide;
 
   const spec = detail.spec;
   const specReady = spec.status === 'ready';
@@ -132,13 +140,37 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
   const tabs = RUN_DETAIL_TABS.filter((tab) => availableTabs.includes(tab.id));
 
   const showDecision = isSpecGateDecisionAvailable(run) && specReady;
-  const showExpand = visibleTab === 'spec' && specReady;
-  const footerActive = visibleTab === 'spec' && specReady && !overlayOpen;
+  const specExpanded = overlay?.runId === run.id && overlay.tab === 'spec' && visibleTab === 'spec';
+  const acceptanceExpanded = overlay?.runId === run.id && overlay.tab === 'acceptance' && visibleTab === 'acceptance';
+  const showSpecExpand = visibleTab === 'spec' && specReady;
+  const showAcceptanceExpand = visibleTab === 'acceptance' && acceptanceGuide != null;
+  const footerActive = showSpecExpand && !specExpanded;
+  const acceptanceFooterActive = showAcceptanceExpand && !acceptanceExpanded;
+  const closeOverlay = () => setOverlay(undefined);
+  const acceptanceIndex = acceptance?.state.index ?? -1;
+  const canPreviousItem = acceptanceIndex > 0;
+  const canNextItem = acceptanceIndex >= 0 && acceptanceIndex + 1 < (acceptanceGuide?.items.length ?? 0);
+  const moveItem = useCallback((offset: number) => {
+    const snapshot = acceptanceOwner?.snapshot();
+    if (!snapshot || snapshot.index < 0) return;
+    const item = snapshot.guide?.items[snapshot.index + offset];
+    if (!item) return;
+    acceptanceOwner?.select(item.id);
+    const target = [...((dialogGuide.current ?? paneGuide.current)?.querySelectorAll<HTMLElement>('[data-test-item-id]') ?? [])]
+      .find(group => group.dataset['testItemId'] === item.id);
+    target?.scrollIntoView?.({ block: 'nearest' });
+    target?.focus({ preventScroll: true });
+  }, [acceptanceOwner]);
+  const previousItem = useCallback(() => moveItem(-1), [moveItem]);
+  const nextItem = useCallback(() => moveItem(1), [moveItem]);
+  const passed = acceptance?.state.passed ?? 0;
+  const failed = acceptance?.state.failed ?? 0;
+  const untried = acceptance?.state.untried ?? 0;
 
-  // Close the overlay when the selected run changes so a stale run's full-screen view never lingers.
+  // Forget the previous dialog even if the same run is later reselected.
   useEffect(() => {
-    setOverlayOpen(false);
-  }, [run.id]);
+    setOverlay(undefined);
+  }, [run.id, acceptanceOwner]);
 
   // Publish the spec-tab comment counts and prev/next controls to the shell footer, and clear them
   // whenever the Spec tab is inactive, the spec is not ready, the overlay is open, or the pane unmounts.
@@ -151,14 +183,22 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
     }
     if (footerActive) {
       setFooterContent({ openCount, resolvedCount, hasComments, canPrevious, canNext, onPrevious: selectPrevious, onNext: selectNext });
+    } else if (acceptanceFooterActive) {
+      setFooterContent({ kind: 'acceptance', passed, failed, untried,
+        canPrevious: canPreviousItem, canNext: canNextItem, onPrevious: previousItem, onNext: nextItem });
     } else {
       setFooterContent(null);
     }
     return () => setFooterContent(null);
-  }, [setFooterContent, footerActive, openCount, resolvedCount, hasComments, canPrevious, canNext, selectPrevious, selectNext]);
+  }, [setFooterContent, footerActive, openCount, resolvedCount, hasComments, canPrevious, canNext, selectPrevious, selectNext,
+    acceptanceFooterActive, passed, failed, untried, canPreviousItem, canNextItem, previousItem, nextItem]);
 
   // Supply live detail eligibility to the same predicates exercised by the
   // registry-wide conflict test. Recheck comment ownership before executing.
+  const markSelected = (mark: Mark) => {
+    const id = acceptanceOwner?.snapshot().selectedId;
+    if (id !== undefined) acceptanceOwner?.mark(id, mark);
+  };
   useActionKeys({
     'next-comment': selectNext,
     'previous-comment': selectPrevious,
@@ -166,12 +206,22 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
       const id = controller.selectedId;
       if (id !== null && controller.canResolve(id)) controller.resolve(id);
     },
-    'expand-spec': () => setOverlayOpen(true)
+    'expand-spec': () => setOverlay({ runId: run.id, tab: 'spec' }),
+    'pass-test-item': () => markSelected('passed'),
+    'fail-test-item': () => markSelected('failed'),
+    'clear-test-item': () => markSelected(null),
+    'previous-test-item': previousItem,
+    'next-test-item': nextItem
   }, {
     getState: () => ({
       run,
       detailTab: visibleTab,
       specReady,
+      implementationDecision: acceptance?.state.decision,
+      acceptanceGuideReady: acceptanceGuide != null,
+      canMarkTestItem: acceptance?.state.editable === true && acceptanceIndex >= 0,
+      canSelectPreviousTestItem: canPreviousItem,
+      canSelectNextTestItem: canNextItem,
       canSelectPreviousComment: canPrevious,
       canSelectNextComment: canNext,
       canResolveComment: controller.selectedId !== null && controller.canResolve(controller.selectedId)
@@ -182,21 +232,22 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
   const onRequestChanges = (): ReturnType<typeof detail.replyToGate> => detail.replyToGate('request_changes');
 
   const isMac = isMacPlatform();
-  const expandLabel = getAction('expand-spec').name;
+  const expandLabel = showSpecExpand ? getAction('expand-spec').name : 'Expand';
 
   const panelClass = 'min-h-0 flex-1 overflow-auto pb-4 pt-3';
   return (
     <>
       <div data-testid="pane-bar" className="flex h-pane-bar shrink-0 items-center justify-end gap-2 border-b border-border px-3">
         {runActions}
-        {showExpand ? (
-          <Tooltip label={expandLabel} keyHint={actionTooltipKey('expand-spec', isMac)}>
+        {showSpecExpand || showAcceptanceExpand ? (
+          <Tooltip label={expandLabel} {...(showSpecExpand ? { keyHint: actionTooltipKey('expand-spec', isMac) } : {})}>
             <Button
               variant="secondary"
               size="control-sm"
-              data-testid="spec-expand"
+              ref={expandRef}
+              data-testid={showSpecExpand ? 'spec-expand' : 'acceptance-expand'}
               aria-label={expandLabel}
-              onClick={() => setOverlayOpen(true)}
+              onClick={() => setOverlay({ runId: run.id, tab: showSpecExpand ? 'spec' : 'acceptance' })}
               className="aspect-square border-0 bg-transparent px-0 text-subtext hover:bg-hover hover:text-text"
             >
               <Maximize2 aria-hidden size={14} />
@@ -211,7 +262,7 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
             onApprove={onApprove}
             onRequestChanges={onRequestChanges}
           />
-        ) : <ImplementationGateDecision run={run} onApprove={onApprove} />}
+        ) : !acceptanceExpanded ? <ImplementationGateDecision run={run} detail={detail} currentPrincipalId={currentPrincipalId} /> : null}
       </div>
 
       <div data-testid="pane-body" className="flex min-h-0 flex-1 flex-col">
@@ -243,7 +294,7 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
             />
           </TabPanel>
           <TabPanel value="spec" className={panelClass}>
-            {overlayOpen ? (
+            {specExpanded ? (
               <div data-testid="pane-spec-expanded" className="flex h-full items-center justify-center p-6 text-sm text-subtext">
                 Viewing the spec in full screen.
               </div>
@@ -258,11 +309,8 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
             )}
           </TabPanel>
           <TabPanel value="acceptance" className={panelClass}>
-            <EmptyState
-              data-testid="pane-acceptance-empty"
-              title={ACCEPTANCE_EMPTY_STATE.title}
-              message={ACCEPTANCE_EMPTY_STATE.line}
-            />
+            {!acceptanceExpanded ? <AcceptanceGuide detail={acceptance} viewRef={paneGuide}
+              hasPullRequest={detail.pullRequest.status === 'success' && detail.pullRequest.value !== null} /> : null}
           </TabPanel>
           <TabPanel value="activity" className={panelClass} keepMounted>
             <RunActivity run={run} activity={detail.activity} sessions={detail.sessions} active={visibleTab === 'activity'} />
@@ -272,8 +320,8 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
 
       {specReady ? (
         <RunDetailSpecOverlay
-          open={overlayOpen}
-          onClose={() => setOverlayOpen(false)}
+          open={specExpanded}
+          onClose={closeOverlay}
           run={run}
           markdown={specMarkdown}
           artifactId={specArtifactId}
@@ -286,6 +334,10 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
           onReloadNeeded={detail.reloadSpec}
         />
       ) : null}
+      {acceptanceGuide ? <RunDetailAcceptanceOverlay key={run.id} open={acceptanceExpanded} onClose={closeOverlay}
+        run={run} detail={detail} currentPrincipalId={currentPrincipalId} expandRef={expandRef} viewRef={dialogGuide}
+        navigation={{ passed, failed, untried, canPrevious: canPreviousItem, canNext: canNextItem,
+          onPrevious: previousItem, onNext: nextItem }} /> : null}
     </>
   );
 }

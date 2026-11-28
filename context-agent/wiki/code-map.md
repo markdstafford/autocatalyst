@@ -7,7 +7,7 @@
 - Runtime Micromanager source, pin, synchronization, fidelity checks and E2E handoff: [micromanager-runtime.md](micromanager-runtime.md).
 - Web client design system (tokens, shell dimensions, alignment rules, component rules): [design-system.md](design-system.md).
 
-Last updated: 2026-11-28 (web run actions test timing, #157).
+Last updated: 2026-11-28 (Acceptance tab, #165).
 
 > How agents navigate the codebase. Keep this current: whenever you add, move, or significantly
 > change a module, update the relevant section in the same change.
@@ -113,6 +113,27 @@ Last updated: 2026-11-28 (web run actions test timing, #157).
 - Set step validates workflow order and reached history before checking occupancy. A successful override emits `set_step` before reserving automatic work. A move from a pause preserves its question and adds `abandonedBySetStep: true` to the closed row's checkpoint. The replies lock rejects abandoned IDs, and implementation guidance needs the current ID once that run has an abandoned implementation pause.
 - Focused coverage: `run-operator-actions.integration.spec.ts` (production server injection, SQLite, retained SSE, scripted convergence without model calls); `orchestrator.spec.ts` (barriers, stale occurrences, and bounded retry); `run-lifecycle-persistence.spec.ts`, `run-recovery-persistence.spec.ts`, `domain-repositories.spec.ts` (write guards, paging, and projection).
 - Operator behavior is documented in [commands](../../context-human/concepts/commands.md) and [HITL](../../context-human/concepts/hitl.md#recovery-versus-set-step). Unarchive reverses visibility; recovery is failed-only and never substitutes for unarchive. Destructive purge is not shipped.
+
+## Web Acceptance tab (#165)
+
+- `apps/web/src/features/acceptance/acceptance-state.ts` owns one Acceptance controller per
+  authenticated selection. `runs/use-run-detail.ts` feeds it the existing coalesced stream refresh,
+  shared run and occurrence history, and shared feedback read. Result writes serialize per pass;
+  optimistic edits overlay confirmed snapshots, with an 800 ms trailing save or blur for notes.
+- `features/acceptance/acceptance-guide.tsx` renders the safe Spec markdown with Copy for fenced
+  blocks, the result groups and notes, and the general feedback form/list. It is mounted in just one
+  view. `runs/run-detail-acceptance-overlay.tsx` uses the full-screen Dialog and internal popover layer.
+- `features/acceptance/acceptance-nav.tsx` renders the tally and item navigation via the
+  `runs/run-detail-footer.tsx` bridge or in the overlay. The pane focuses the selected result group by
+  stable ID in the active guide. `runs/spec-gate-decision.tsx` shares the confirmation UI between gates.
+- `shell/action-registry.ts`: Pass (`1`), Fail (`2`), Not tried (`3`), Previous item (`Shift+K`),
+  Next item (`Shift+J`), and keyless implementation Approve / Request changes. Acceptance Expand is
+  button-only; `x` stays Spec-only. The Runs route publishes reactive counts to the shell's shortcuts
+  overlay even when the detail pane is closed.
+- Verify with `pnpm nx test web` and `pnpm nx e2e web`. `runs/run-detail-acceptance.spec.tsx`
+  checks decision counts with non-open feedback and uses a stream refresh to test popover reset
+  without an outside click. The connected fake-mode loop and navigation exercises are in
+  `apps/web/e2e/acceptance.spec.ts`. See [Acceptance lifetime](../decisions/web-acceptance-lifetime.md).
 
 ## Web run actions (#157)
 

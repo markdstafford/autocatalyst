@@ -1,11 +1,13 @@
 /**
  * Gate-specific rules compose a shared confirmation popover. Spec approval can
- * co-confirm addressed comments; implementation is an approve-only reply.
+ * co-confirm addressed comments; implementation also counts failed Acceptance items.
  */
 import type { FeedbackResponse, Run } from '@autocatalyst/api-contract';
-import { useRef, useState, type ReactNode } from 'react';
+import { ControlPlaneClientError } from '@autocatalyst/sdk';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 
-import { canDecideGate } from './gate-decision.js';
+import { approvalBlockedReason, errorCode, implementationAction } from '../features/acceptance/acceptance-state.js';
+import { actionApplies, getAction } from '../shell/action-registry.js';
 import {
   addressedConfirmationCopy,
   countAddressedByPrincipal,
@@ -16,7 +18,7 @@ import {
   isFeedbackGateBlocked,
   isSpecGateDecisionAvailable
 } from './spec-decision.js';
-import type { RunActionResult } from './use-run-detail.js';
+import type { RunActionResult, RunDetailState } from './use-run-detail.js';
 import { Button } from '../ui/button.js';
 import { Popover } from '../ui/popover.js';
 
@@ -64,20 +66,47 @@ export function SpecGateDecision(props: SpecGateDecisionProps): ReactNode {
   );
 }
 
-export function ImplementationGateDecision({ run, onApprove }: {
+export function ImplementationGateDecision({ run, detail, currentPrincipalId, popoverContainer }: {
   readonly run: Run;
-  onApprove(): Promise<RunActionResult>;
+  readonly detail: RunDetailState;
+  readonly currentPrincipalId: string | undefined;
+  readonly popoverContainer?: HTMLElement | null;
 }): ReactNode {
-  return canDecideGate(run, 'implementation.human_review') ? (
+  const acceptance = detail.acceptance;
+  if (!acceptance?.state.atGate) return null;
+  const { owner, state } = acceptance;
+  const counts = state.decision;
+  const action = counts && implementationAction(counts);
+  const ready = action !== undefined && actionApplies(getAction(
+    action === 'approve' ? 'implementation-gate-approve' : 'implementation-gate-request-changes'
+  ), { run, implementationDecision: counts });
+  const requesting = action === 'request_changes';
+  const addressed = addressedConfirmationCopy(countAddressedByPrincipal(state.feedback, currentPrincipalId, 'implementation'));
+  const untried = counts?.untried ?? 0;
+  const confirmCopy = requesting && counts ? (
+    <>
+      <span className="block">{counts.failed} failed {counts.failed === 1 ? 'item' : 'items'}; {counts.open} open implementation feedback {counts.open === 1 ? 'record' : 'records'}.</span>
+      {counts.failed ? <span className="mt-1 block">{approvalBlockedReason(counts)}</span> : null}
+    </>
+  ) : untried || addressed ? (
+    <>
+      {untried ? <span className="block">{untried} {untried === 1 ? 'item is' : 'items are'} Not tried. Approval does not require {untried === 1 ? 'it' : 'them'}.</span> : null}
+      {addressed ? <span className="block">{addressed}</span> : null}
+    </>
+  ) : undefined;
+  return (
     <GateDecisionConfirmation
-      key={run.id}
+      key={`${run.id}:${state.scope}`}
       testId="implementation-gate-decision"
-      label="Approve"
-      prompt="Approve this implementation?"
-      confirmLabel="Approve"
-      submit={onApprove}
+      label={requesting && counts ? decisionLabel(counts.failed + counts.open) : 'Approve'}
+      prompt={requesting ? 'Request changes to this implementation?' : 'Approve this implementation?'}
+      confirmLabel={requesting ? 'Request changes' : 'Approve'}
+      confirmCopy={confirmCopy}
+      implementation={{ ready, replying: state.replying }}
+      popoverContainer={popoverContainer ?? null}
+      submit={() => owner.decide(action ?? 'approve', detail.replyToGate)}
     />
-  ) : null;
+  );
 }
 
 interface GateDecisionConfirmationProps {
@@ -85,28 +114,44 @@ interface GateDecisionConfirmationProps {
   readonly label: string;
   readonly prompt: string;
   readonly confirmLabel: string;
-  readonly confirmCopy?: string | undefined;
+  readonly confirmCopy?: ReactNode;
+  readonly implementation?: { readonly ready: boolean; readonly replying: boolean };
   readonly side?: 'top' | 'bottom';
   readonly popoverContainer?: HTMLElement | null;
   submit(): Promise<RunActionResult>;
 }
 
 function GateDecisionConfirmation({
-  testId, label, prompt, confirmLabel, confirmCopy, submit, side = 'bottom', popoverContainer = null
+  testId, label, prompt, confirmLabel, confirmCopy, submit, side = 'bottom', popoverContainer = null, implementation
 }: GateDecisionConfirmationProps): ReactNode {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<DecisionError | null>(null);
+  const [opened, setOpened] = useState<{ label: string; prompt: string; confirmLabel: string } | null>(null);
+  const [lockedError, setLockedError] = useState(false);
+  const rejectedAcrossRefresh = useRef(false);
+  const labelChanged = implementation?.ready === true && opened !== null && label !== opened.label;
+  const actionChanged = labelChanged && opened.confirmLabel !== confirmLabel;
+  const errorOnly = lockedError || (error !== null && rejectedAcrossRefresh.current && actionChanged);
+  useLayoutEffect(() => {
+    if (!open || busy) return;
+    if (errorOnly) setLockedError(true);
+    else if (labelChanged) {
+      setOpen(false);
+      setError(null);
+    }
+  }, [open, busy, errorOnly, labelChanged]);
   const submitting = useRef(false);
   const confirmButton = useRef<HTMLElement | null>(null);
 
   async function confirm(): Promise<void> {
-    if (submitting.current) {
+    if (submitting.current || errorOnly || implementation?.ready === false || implementation?.replying) {
       return;
     }
     submitting.current = true;
     setBusy(true);
     setError(null);
+    rejectedAcrossRefresh.current = false;
     const result = await submit();
     submitting.current = false;
     setBusy(false);
@@ -116,42 +161,56 @@ function GateDecisionConfirmation({
       return;
     }
     const info = decisionErrorInfo(result.error);
-    setError({ message: info.message, retryable: !isFeedbackGateBlocked(result.error) });
+    const code = errorCode(result.error);
+    rejectedAcrossRefresh.current = implementation !== undefined &&
+      ((result.error instanceof ControlPlaneClientError && result.error.status === 409) || code === 'feedback_gate_blocked');
+    setError({
+      message: implementation && result.error instanceof Error && info.code === undefined ? result.error.message : info.message,
+      retryable: !isFeedbackGateBlocked(result.error) && code !== 'feedback_gate_blocked'
+    });
   }
 
   // The Base UI Popover trigger owns the open/close toggle through `onOpenChange`; the button itself
   // carries no onClick so the two never fight over the controlled `open` state.
+  if (implementation?.ready === false && !open) return null;
   const trigger = (
-    <Button variant="primary" size="control-sm" data-testid={testId} disabled={busy} className="tabular-nums">
-      {label}
+    <Button variant="primary" size="control-sm" data-testid={testId}
+      disabled={busy || implementation?.ready === false || implementation?.replying} className={implementation ? 'tabular-nums !text-xs' : 'tabular-nums'}>
+      {implementation?.ready === false ? opened?.label ?? label : label}
     </Button>
   );
+  const visiblePrompt = errorOnly || implementation?.ready === false ? opened?.prompt ?? prompt : prompt;
 
   return (
     <Popover
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
-        if (!next) {
+        if (next) {
+          setLockedError(false);
           setError(null);
+          setOpened({ label, prompt, confirmLabel });
+        } else {
+          setError(null);
+          rejectedAcrossRefresh.current = false;
         }
       }}
       trigger={trigger}
       side={side}
       container={popoverContainer}
       initialFocus={confirmButton}
-      label={prompt}
+      label={visiblePrompt}
       data-testid={`${testId}-popover`}
     >
       <div className="w-64">
-        <p className="text-sm text-text">{prompt}</p>
-        {confirmCopy !== undefined ? (
-          <p data-testid={`${testId}-copy`} className="mt-1 text-xs text-subtext">
+        {errorOnly ? null : <p className="text-sm text-text">{visiblePrompt}</p>}
+        {!errorOnly && confirmCopy !== undefined ? (
+          <div data-testid={`${testId}-copy`} className="mt-1 text-xs text-subtext">
             {confirmCopy}
-          </p>
+          </div>
         ) : null}
         {error !== null ? (
-          <p data-testid={`${testId}-error`} className="mt-2 text-xs text-red">
+          <p role="alert" data-testid={`${testId}-error`} className="mt-2 text-xs text-red">
             {error.message}
           </p>
         ) : null}
@@ -164,11 +223,11 @@ function GateDecisionConfirmation({
             variant="primary"
             size="control-sm"
             data-testid={`${testId}-confirm`}
-            disabled={busy}
+            disabled={busy || errorOnly || implementation?.ready === false || implementation?.replying || labelChanged}
             aria-busy={busy}
             onClick={() => void confirm()}
           >
-            {error !== null && error.retryable ? 'Try again' : confirmLabel}
+            {errorOnly ? opened?.confirmLabel ?? confirmLabel : error !== null && error.retryable ? 'Try again' : confirmLabel}
           </Button>
         </div>
       </div>

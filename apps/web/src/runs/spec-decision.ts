@@ -73,13 +73,14 @@ export function decisionKind(openCount: number): 'approve' | 'request_changes' {
  */
 export function countAddressedByPrincipal(
   feedback: readonly FeedbackResponse[],
-  principalId: string | undefined
+  principalId: string | undefined,
+  target: FeedbackResponse['target'] = 'artifact'
 ): number {
   if (principalId === undefined) {
     return 0;
   }
   return feedback.filter((item) => {
-    if (item.target !== 'artifact' || item.status !== 'addressed') {
+    if (item.target !== target || item.status !== 'addressed') {
       return false;
     }
     const originator = item.thread[0];
