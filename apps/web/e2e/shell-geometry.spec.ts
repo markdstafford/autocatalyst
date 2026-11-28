@@ -3,10 +3,11 @@
  * exist (#134 adds those). Regions are located by role and accessible name, token
  * sizes are read from the document (never hard-coded), edges match within 0.5 px and
  * baselines within 1 px. The matrix runs with the sidebar open and closed, in light
- * and dark system color schemes, on Runs and Connection.
+ * and dark system color schemes, on Runs, Connection, General and Appearance.
  */
 import type { Page } from '@playwright/test';
 
+import { chooseSetting, expectBodyBackground } from './fixtures/appearance.js';
 import { expect, test } from './fixtures/fake-server.js';
 
 interface BoundingBox {
@@ -18,7 +19,8 @@ interface BoundingBox {
 
 const EDGE = 0.5;
 const SCHEMES: Array<'light' | 'dark'> = ['light', 'dark'];
-const PATHS = ['/runs', '/settings/connection'];
+const ROW_PAGE_PATHS = ['/settings/general', '/settings/appearance'];
+const PATHS = ['/runs', '/settings/connection', ...ROW_PAGE_PATHS];
 
 /** Resolve a CSS length token to pixels by measuring a probe element. */
 async function tokenPx(page: Page, token: string): Promise<number> {
@@ -95,26 +97,24 @@ for (const scheme of SCHEMES) {
         }
 
         // Five footer zones are contiguous in order and together span the footer.
-        const names = ['Left control', 'Sidebar', 'List', 'Detail pane', 'Right control'];
-        const zones = [];
-        for (const name of names) {
-          zones.push(await zone(page, name));
+        const left = await zone(page, 'Left control');
+        const sidebarZone = await zone(page, 'Sidebar');
+        const right = await zone(page, 'Right control');
+        const zones = [left, sidebarZone, await zone(page, 'List'), await zone(page, 'Detail pane'), right];
+        let edge = footer.x;
+        for (const { x, width } of zones) {
+          expect(Math.abs(x - edge)).toBeLessThanOrEqual(EDGE);
+          edge = x + width;
         }
-        expect(Math.abs(zones[0].x - footer.x)).toBeLessThanOrEqual(EDGE);
-        for (let i = 1; i < zones.length; i += 1) {
-          const prevRight = zones[i - 1].x + zones[i - 1].width;
-          expect(Math.abs(zones[i].x - prevRight)).toBeLessThanOrEqual(EDGE);
-        }
-        const last = zones[zones.length - 1];
-        expect(Math.abs(last.x + last.width - (footer.x + footer.width))).toBeLessThanOrEqual(EDGE);
+        expect(Math.abs(edge - (footer.x + footer.width))).toBeLessThanOrEqual(EDGE);
 
         // Control zones are at least --width-footer-control wide.
-        expect(zones[0].width).toBeGreaterThanOrEqual(controlW - EDGE);
-        expect(zones[4].width).toBeGreaterThanOrEqual(controlW - EDGE);
+        expect(left.width).toBeGreaterThanOrEqual(controlW - EDGE);
+        expect(right.width).toBeGreaterThanOrEqual(controlW - EDGE);
 
         // Sidebar zone right edge equals the sidebar's right edge (open).
         if (sidebar !== null) {
-          expect(Math.abs(zones[1].x + zones[1].width - (sidebar.x + sidebar.width))).toBeLessThanOrEqual(EDGE);
+          expect(Math.abs(sidebarZone.x + sidebarZone.width - (sidebar.x + sidebar.width))).toBeLessThanOrEqual(EDGE);
         }
 
         // No footer zone has a left or right border.
@@ -134,16 +134,92 @@ for (const scheme of SCHEMES) {
 }
 
 test.describe('settings column', () => {
-  test('content column is no wider than --width-settings-column', async ({ page, fakeServer }) => {
-    await page.goto(`${fakeServer.baseUrl}/settings/connection`);
-    const columnMax = await tokenPx(page, '--width-settings-column');
-    const form = await page.locator('form').boundingBox();
-    expect(form).not.toBeNull();
-    if (form !== null) {
-      expect(form.width).toBeLessThanOrEqual(columnMax + EDGE);
-    }
-  });
+  for (const path of PATHS.filter((route) => route.startsWith('/settings/'))) {
+    test(`${path} content column is no wider than --width-settings-column`, async ({ page, fakeServer }) => {
+      await page.goto(`${fakeServer.baseUrl}${path}`);
+      const columnMax = await tokenPx(page, '--width-settings-column');
+      const column = page.getByTestId('settings-column');
+      const bounds = await column.boundingBox();
+      expect(bounds).not.toBeNull();
+      expect(bounds!.width).toBeLessThanOrEqual(columnMax + EDGE);
+      if (ROW_PAGE_PATHS.includes(path)) {
+        await page.setViewportSize({ width: 390, height: 700 });
+        const { content, viewport, columnWidth } = await column.evaluate((element) => ({
+          content: element.scrollWidth, viewport: element.clientWidth, columnWidth: element.getBoundingClientRect().width
+        }));
+        expect(content).toBeLessThanOrEqual(viewport);
+        expect(columnWidth).toBeLessThanOrEqual(columnMax + EDGE);
+      }
+    });
+  }
 });
+
+async function geometry(page: Page, sidebarOpen: boolean): Promise<BoundingBox[]> {
+  const result = [await box(page, 'banner'), await box(page, 'main'), await box(page, 'contentinfo')];
+  if (sidebarOpen) result.push(await box(page, 'navigation'));
+  for (const name of ['Left control', 'Sidebar', 'List', 'Detail pane', 'Right control']) {
+    result.push(await zone(page, name));
+  }
+  result.push((await page.getByTestId('settings-column').boundingBox())!);
+  return result;
+}
+
+for (const scheme of SCHEMES) {
+  for (const path of ROW_PAGE_PATHS) {
+    for (const sidebarOpen of [true, false]) {
+      test(`${path} geometry through theme changes (${scheme}, sidebar ${sidebarOpen ? 'open' : 'closed'})`, async ({
+        page, context, fakeServer
+      }) => {
+        await page.emulateMedia({ colorScheme: scheme, reducedMotion: 'reduce' });
+        await page.goto(`${fakeServer.baseUrl}${path}`);
+        if (!sidebarOpen) {
+          await page.getByRole('button', { name: 'Toggle sidebar' }).click();
+          await expect(page.getByRole('navigation')).toHaveCount(0);
+        }
+        const initial = await geometry(page, sidebarOpen);
+        const initialBg = await expectBodyBackground(page);
+
+        // General has no theme controls. A second tab applies the same change
+        // through Appearance without changing the route or focus under measure.
+        const controls = path === '/settings/appearance' ? page : await context.newPage();
+        if (controls !== page) {
+          await controls.emulateMedia({ colorScheme: scheme, reducedMotion: 'reduce' });
+          await controls.goto(`${fakeServer.baseUrl}/settings/appearance`);
+        }
+        const root = page.locator('html');
+        const verify = async (theme: string, mode: string): Promise<string> => {
+          await expect(root).toHaveAttribute('data-theme', theme);
+          await expect(root).toHaveAttribute('data-theme-mode', mode);
+          const changed = await geometry(page, sidebarOpen);
+          expect(changed).toHaveLength(initial.length);
+          for (const [index, expected] of initial.entries()) {
+            for (const key of ['x', 'y', 'width', 'height'] as const) {
+              expect(Math.abs(changed[index]![key] - expected[key]), `${theme} region ${index}: ${key}`)
+                .toBeLessThanOrEqual(EDGE);
+            }
+          }
+          return expectBodyBackground(page);
+        };
+
+        if (scheme === 'light') {
+          await chooseSetting(controls, 'Dark theme', 'Dracula');
+          await expect(root).toHaveAttribute('data-theme', 'catppuccin-latte');
+          expect(await verify('catppuccin-latte', 'light')).toBe(initialBg);
+          await chooseSetting(controls, 'Theme mode', 'Dark');
+          expect(await verify('dracula', 'dark')).not.toBe(initialBg);
+        } else {
+          await chooseSetting(controls, 'Light theme', 'Solarized Light');
+          expect(await verify('catppuccin-mocha', 'dark')).toBe(initialBg);
+          await chooseSetting(controls, 'Theme mode', 'Light');
+          expect(await verify('solarized-light', 'light')).not.toBe(initialBg);
+        }
+        await chooseSetting(controls, 'Theme mode', 'System');
+        expect(await verify(scheme === 'light' ? 'catppuccin-latte' : 'catppuccin-mocha', scheme)).toBe(initialBg);
+        if (controls !== page) await controls.close();
+      });
+    }
+  }
+}
 
 test.describe('sidebar toggle stability and closed geometry', () => {
   test('toggle boxes stay constant and geometry holds across "[" toggles', async ({ page, fakeServer }) => {

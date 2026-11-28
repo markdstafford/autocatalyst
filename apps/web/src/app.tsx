@@ -8,7 +8,7 @@
  *
  * A layout route renders the persistent `ShellLayout` (sidebar, header, main,
  * footer); its child routes fill the main area. `/` redirects to `/runs`;
- * `/settings` redirects to `/settings/connection`; the settings frame swaps the
+ * `/settings` redirects to `/settings/general`; the settings frame swaps the
  * sidebar and main area while keeping the footer. In development only, the component
  * gallery mounts at `/dev/components` outside the shell (see `dev/dev-routes.tsx`);
  * production builds omit that route so it falls through to not-found. Anything unmatched
@@ -24,7 +24,10 @@ import { ProjectsPage } from './projects/projects-page.js';
 import { NotFoundPage } from './routes/not-found-page.js';
 import { RunsPage } from './routes/runs-page.js';
 import { useRunViews } from './runs/run-views.js';
+import { AppearancePage } from './settings/appearance-page.js';
 import { ConnectionPage } from './settings/connection-page.js';
+import { GeneralPage } from './settings/general-page.js';
+import { APPEARANCE_SETTINGS_PATH, CONNECTION_PATH, GENERAL_SETTINGS_PATH, SETTINGS_PATH } from './shell/navigation.js';
 import { ShellLayout } from './shell/shell-layout.js';
 import { ThemeProvider } from './theme/theme-provider.js';
 
@@ -37,8 +40,10 @@ export function AppRoutes(): ReactNode {
       <Route path="/" element={<Navigate to="/runs" replace />} />
       <Route element={<ShellLayout runViews={runViews} />}>
         <Route path="/runs/:runId?" element={<RunsPage />} />
-        <Route path="/settings" element={<Navigate to="/settings/connection" replace />} />
-        <Route path="/settings/connection" element={<ConnectionPage />} />
+        <Route path={SETTINGS_PATH} element={<Navigate to={GENERAL_SETTINGS_PATH} replace />} />
+        <Route path={GENERAL_SETTINGS_PATH} element={<GeneralPage />} />
+        <Route path={APPEARANCE_SETTINGS_PATH} element={<AppearancePage />} />
+        <Route path={CONNECTION_PATH} element={<ConnectionPage />} />
         <Route path="/settings/projects/:projectId?" element={<ProjectsPage />} />
       </Route>
       {devRouteElements()}

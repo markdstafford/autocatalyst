@@ -11,12 +11,13 @@
  * - `muted`:   `--color-border` outline with `--color-subtext` (the "Working" chip).
  * - `primary`: `--color-primary` fill with `--color-on-primary` (the "Waiting on you"
  *   attention chip; carries weight 500 to match the design-system filled chip).
+ * - `secondary`, `good`, `ok`, `bad`: the shared highlight and sentiment token pairs.
  * - `green`:   `--color-border` outline with `--color-green` text.
  * - `red`:     `--color-border` outline with `--color-red` text.
  */
 import type { ReactNode } from 'react';
 
-export type ChipTone = 'neutral' | 'muted' | 'primary' | 'green' | 'red';
+export type ChipTone = 'neutral' | 'muted' | 'primary' | 'green' | 'red' | 'secondary' | 'good' | 'ok' | 'bad';
 
 export interface ChipProps {
   /** The tone-to-token mapping. Defaults to `neutral`. */
@@ -35,7 +36,11 @@ export const CHIP_TONE_CLASSES: Readonly<Record<ChipTone, string>> = {
   muted: 'border border-border text-subtext',
   primary: 'bg-primary font-medium text-on-primary',
   green: 'border border-border text-green',
-  red: 'border border-border text-red'
+  red: 'border border-border text-red',
+  secondary: 'border border-[color:var(--color-secondary-highlight-border)] bg-[color:var(--color-secondary-highlight-bg)] text-[color:var(--color-secondary-highlight-text)]',
+  good: 'border border-[color:var(--color-sentiment-good-border)] bg-[color:var(--color-sentiment-good-bg)] text-[color:var(--color-sentiment-good-text)]',
+  ok: 'border border-[color:var(--color-sentiment-ok-border)] bg-[color:var(--color-sentiment-ok-bg)] text-[color:var(--color-sentiment-ok-text)]',
+  bad: 'border border-[color:var(--color-sentiment-bad-border)] bg-[color:var(--color-sentiment-bad-bg)] text-[color:var(--color-sentiment-bad-text)]'
 };
 
 export function Chip({ tone = 'neutral', children, className, ...rest }: ChipProps): ReactNode {

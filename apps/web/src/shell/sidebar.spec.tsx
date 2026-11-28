@@ -37,7 +37,7 @@ describe('Sidebar (primary)', () => {
 });
 
 describe('Sidebar (settings)', () => {
-  it('shows Back, Connection, and Projects, without primary or future rows', () => {
+  it('shows the four settings links and Back, without primary rows', () => {
     renderSidebar({ settings: true, path: '/settings/connection' });
     const connection = screen.getByRole('link', { name: 'Connection' });
     expect(connection.getAttribute('aria-current')).toBe('page');
@@ -46,18 +46,16 @@ describe('Sidebar (settings)', () => {
     expect(screen.queryByRole('button', { name: 'Close settings' })).toBeNull();
     expect(screen.queryByRole('link', { name: 'Runs' })).toBeNull();
     expect(screen.getByRole('link', { name: 'Projects' }).getAttribute('href')).toBe('/settings/projects');
-    for (const absent of ['General', 'Appearance']) {
-      expect(screen.queryByRole('link', { name: absent })).toBeNull();
-    }
+    expect(screen.getByRole('link', { name: 'General' }).getAttribute('href')).toBe('/settings/general');
+    expect(screen.getByRole('link', { name: 'Appearance' }).getAttribute('href')).toBe('/settings/appearance');
   });
 
-  it('orders Back, Connection, and Projects', () => {
+  it('orders Back before General, Appearance, Connection, and Projects', () => {
     renderSidebar({ settings: true, path: '/settings/connection' });
     const back = screen.getByRole('button', { name: 'Back' });
-    const connection = screen.getByRole('link', { name: 'Connection' });
-    const FOLLOWING = Node.DOCUMENT_POSITION_FOLLOWING;
-    expect(back.compareDocumentPosition(connection) & FOLLOWING).toBeTruthy();
-    expect(connection.compareDocumentPosition(screen.getByRole('link', { name: 'Projects' })) & FOLLOWING).toBeTruthy();
+    const links = screen.getAllByRole('link');
+    expect(links.map(({ textContent }) => textContent)).toEqual(['General', 'Appearance', 'Connection', 'Projects']);
+    expect(back.compareDocumentPosition(links[0]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it('calls onCloseSettings from the Back control when no check is pending', async () => {

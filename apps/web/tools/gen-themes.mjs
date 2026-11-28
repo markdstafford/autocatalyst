@@ -15,15 +15,18 @@ function rgbToHex([r, g, b]) {
   const c = (n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
   return `#${c(r)}${c(g)}${c(b)}`;
 }
-function mix(a, b, pa) {
+function mixRgb(a, b, pa) {
   // pa = percent of a (0..100), srgb mixing
   const ra = hexToRgb(a), rb = hexToRgb(b), f = pa / 100;
-  return rgbToHex([ra[0] * f + rb[0] * (1 - f), ra[1] * f + rb[1] * (1 - f), ra[2] * f + rb[2] * (1 - f)]);
+  return ra.map((channel, i) => channel * f + rb[i] * (1 - f));
 }
-function lum(hex) {
-  const [r, g, b] = hexToRgb(hex).map((v) => {
+function mix(a, b, pa) {
+  return rgbToHex(mixRgb(a, b, pa));
+}
+function lum(color) {
+  const [r, g, b] = (typeof color === 'string' ? hexToRgb(color) : color).map((v) => {
     const s = v / 255;
-    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
   });
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
@@ -34,13 +37,12 @@ function contrast(a, b) {
 // Adjust `color` toward black (dark=true -> darken) or white until it meets
 // `target` contrast against each bg in `bgs`. Returns adjusted hex (minimal steps).
 function adjustForContrast(color, bgs, target, darken) {
-  let c = color;
   const toward = darken ? '#000000' : '#ffffff';
   for (let i = 0; i <= 100; i++) {
+    const c = mix(color, toward, 100 - i);
     if (bgs.every((bg) => contrast(c, bg) >= target)) return c;
-    c = mix(color, toward, 100 - i); // progressively more toward target
   }
-  return c;
+  throw new Error(`Cannot adjust ${color} toward ${toward} to meet ${target}:1`);
 }
 function bestOn(fill) {
   // choose black or white foreground maximizing contrast
@@ -143,69 +145,42 @@ const raw = {
 };
 
 // ---------- build final tokens with contrast adjustments ----------
-const audit = [];
+function adjusted(id, token, color, bgs, target, darken, role) {
+  const next = adjustForContrast(color, bgs, target, darken);
+  if (next !== color) adjustments.push(`${id}: ${token} ${color} -> ${next} (${role} ${target}:1)`);
+  return next;
+}
+
 const themes = {};
 for (const id of THEME_ORDER) {
   const t = raw[id];
   const darken = t.mode === 'light';
-  const bgs = [t.base, t.mantle];
-  // text >= 4.5 on bg and mantle
-  let text = t.text;
-  if (!bgs.every((b) => contrast(text, b) >= 4.5)) { const nt = adjustForContrast(t.text, bgs, 4.5, darken); adjustments.push(`${id}: --color-text ${t.text} -> ${nt} (body text 4.5:1)`); text = nt; }
-  // subtext (secondary) >= 4.5 on bg
-  let subtext = t.subtext1; // secondary = darker/more-contrasting of the two
-  if (contrast(subtext, t.base) < 4.5) { const ns = adjustForContrast(t.subtext1, [t.base], 4.5, darken); adjustments.push(`${id}: --color-subtext ${t.subtext1} -> ${ns} (secondary text 4.5:1)`); subtext = ns; }
-  const subtext1 = t.subtext0; // tertiary (not required to meet 4.5)
-  // border >= 3 on bg and mantle: pick lightest candidate meeting it, else adjust overlay2
-  const borderCandidates = [t.overlay0, t.overlay1, t.overlay2, t.subtext0, t.subtext1 ?? subtext];
-  let border = borderCandidates.find((c) => bgs.every((b) => contrast(c, b) >= 3));
-  if (!border) { border = adjustForContrast(t.overlay2, bgs, 3, darken); adjustments.push(`${id}: --color-border -> ${border} (component boundary 3:1)`); }
-  // accents: focus(=accent) must be >=3 on bg and mantle for every accent
-  const accents = {};
-  for (const a of ACCENT_IDS) {
-    let c = t.accents[a];
-    if (!bgs.every((b) => contrast(c, b) >= 3)) { const nc = adjustForContrast(t.accents[a], bgs, 3, darken); adjustments.push(`${id}: --accent-${a} ${t.accents[a]} -> ${nc} (focus/primary 3:1)`); c = nc; }
-    accents[a] = c;
-  }
-  // on-destructive: >= 4.5 on status red (adjust red if neither bw works)
-  let red = t.statusRed;
-  let onDestructive = bestOn(red);
-  if (contrast(onDestructive, red) < 4.5) { const nr = adjustForContrast(red, [bestOn(red) === '#000000' ? '#ffffff' : '#000000'], 4.5, bestOn(red) === '#000000'); red = nr; onDestructive = bestOn(red); adjustments.push(`${id}: --color-red ${t.statusRed} -> ${red} (on-destructive 4.5:1)`); }
-  themes[id] = { mode: t.mode, background: t.base, mantle: t.mantle, crust: t.crust, surface: t.surface0, surface1: t.surface1, surface2: t.surface2, overlay: t.overlay0, overlay1: t.overlay1, overlay2: t.overlay2, text, subtext, subtext1, border, accents, red, green: t.statusGreen, yellow: t.statusYellow, onDestructive };
-}
+  const shellFills = [t.base, t.mantle];
+  const controlFills = [...shellFills, t.surface0];
+  const subtext = adjusted(id, '--color-subtext', t.subtext1, shellFills, 4.5, darken, 'secondary text');
 
-// per-theme per-accent on-primary / on-secondary, with accent adjusted so on-* reaches 4.5
-function ensureOn(themeId, accentHex) {
-  let fill = accentHex, on = bestOn(fill);
-  if (contrast(on, fill) < 4.5) {
-    const darken = bestOn(fill) === '#ffffff'; // if we want white text, darken the fill
-    fill = adjustForContrast(accentHex, [bestOn(accentHex) === '#000000' ? '#ffffff' : '#000000'], 4.5, bestOn(accentHex) === '#000000');
-    on = bestOn(fill);
-  }
-  return { fill, on };
-}
-
-// After adjusting accents for focus (3:1), some are mid-tone and need on-primary 4.5.
-// We finalize each accent fill so BOTH focus(3:1 vs bg/mantle) AND on-primary(4.5) hold.
-for (const id of THEME_ORDER) {
-  const t = themes[id];
-  const bgs = [t.background, t.mantle];
-  const darken = t.mode === 'light';
+  // Keep the foundation border choice if it also works on the surface.
+  const borderCandidates = [t.overlay0, t.overlay1, t.overlay2, t.subtext0, t.subtext1];
+  const borderBase = borderCandidates.find((c) => shellFills.every((b) => contrast(c, b) >= 3)) ?? t.overlay2;
+  const border = adjusted(id, '--color-border', borderBase, controlFills, 3, darken, 'component boundary');
+  const accents = {}, on = {}, primaryText = {};
   for (const a of ACCENT_IDS) {
-    let fill = t.accents[a];
-    // ensure a readable b/w foreground exists at 4.5
-    let on = bestOn(fill);
-    let guard = 0;
-    while (contrast(on, fill) < 4.5 && guard++ < 200) {
-      // push fill further toward black/white (whichever the foreground is NOT)
-      fill = mix(fill, darken ? '#000000' : '#ffffff', 97);
-      on = bestOn(fill);
-      if (!bgs.every((b) => contrast(fill, b) >= 3)) { /* keep going, focus handled by direction */ }
-    }
-    if (fill !== t.accents[a]) { adjustments.push(`${id}: --accent-${a} ${t.accents[a]} -> ${fill} (on-primary 4.5:1)`); t.accents[a] = fill; }
-    t.on = t.on || {};
-    t.on[a] = on;
+    const accent = adjusted(id, `--accent-${a}`, t.accents[a], controlFills, 3, darken, 'focus/primary');
+    accents[a] = accent;
+    on[a] = bestOn(accent);
+    primaryText[a] = adjusted(id, `--color-primary-text (${a})`, accent, [t.surface0], 4.5,
+      bestOn(t.surface0) === '#000000', 'primary text on surface');
   }
+  const red = t.statusRed;
+  const green = t.statusGreen;
+  const yellow = t.statusYellow;
+  const onDestructive = bestOn(red);
+  // Match the actual CSS srgb mixes (without hex rounding) used by the chips
+  // and highlighted Select options.
+  const chipFills = [...Object.values(accents), green, yellow, red].map((fill) => mixRgb(fill, t.base, 16));
+  const textFills = [...controlFills, ...chipFills, mixRgb(t.surface0, t.base, 60)];
+  const text = adjusted(id, '--color-text', t.text, textFills, 4.5, darken, 'body and chip text');
+  themes[id] = { background: t.base, mantle: t.mantle, crust: t.crust, surface: t.surface0, surface1: t.surface1, surface2: t.surface2, overlay: t.overlay0, overlay1: t.overlay1, overlay2: t.overlay2, text, subtext, subtext1: t.subtext0, border, accents, red, green, yellow, onDestructive, on, primaryText, textFills };
 }
 
 // ---------- audit ----------
@@ -215,6 +190,8 @@ for (const id of THEME_ORDER) {
   const t = themes[id];
   chk(contrast(t.text, t.background) >= 4.5, `${id} text/bg ${contrast(t.text,t.background).toFixed(2)}`);
   chk(contrast(t.text, t.mantle) >= 4.5, `${id} text/mantle ${contrast(t.text,t.mantle).toFixed(2)}`);
+  for (const bg of t.textFills) chk(contrast(t.text, bg) >= 4.5, `${id} text/control or chip fill`);
+  chk(contrast(t.border, t.surface) >= 3, `${id} border/surface`);
   chk(contrast(t.subtext, t.background) >= 4.5, `${id} subtext/bg ${contrast(t.subtext,t.background).toFixed(2)}`);
   chk(contrast(t.border, t.background) >= 3, `${id} border/bg ${contrast(t.border,t.background).toFixed(2)}`);
   chk(contrast(t.border, t.mantle) >= 3, `${id} border/mantle ${contrast(t.border,t.mantle).toFixed(2)}`);
@@ -222,11 +199,14 @@ for (const id of THEME_ORDER) {
   for (const a of ACCENT_IDS) {
     chk(contrast(t.accents[a], t.background) >= 3, `${id} focus ${a}/bg ${contrast(t.accents[a],t.background).toFixed(2)}`);
     chk(contrast(t.accents[a], t.mantle) >= 3, `${id} focus ${a}/mantle ${contrast(t.accents[a],t.mantle).toFixed(2)}`);
+    chk(contrast(t.accents[a], t.surface) >= 3, `${id} focus ${a}/surface`);
+    chk(contrast(t.primaryText[a], t.surface) >= 4.5, `${id} primaryText ${a}/surface`);
     chk(contrast(t.on[a], t.accents[a]) >= 4.5, `${id} onPrimary ${a} ${contrast(t.on[a],t.accents[a]).toFixed(2)}`);
   }
 }
 console.log(failures === 0 ? 'ALL CONTRAST CHECKS PASS' : `${failures} FAILURES`);
 console.log(`adjustments: ${adjustments.length}`);
+if (failures > 0) process.exit(1);
 
 // ---------- emit CSS ----------
 function themeBlock(id) {
@@ -265,7 +245,7 @@ function onPrimarySelectors() {
   for (const id of THEME_ORDER) {
     const t = themes[id];
     for (const a of ACCENT_IDS) {
-      lines.push(`[data-theme='${id}'][data-primary-accent='${a}'] { --color-on-primary: ${t.on[a]}; }`);
+      lines.push(`[data-theme='${id}'][data-primary-accent='${a}'] { --color-on-primary: ${t.on[a]}; --color-primary-text: ${t.primaryText[a]}; }`);
     }
     for (const a of ACCENT_IDS) {
       lines.push(`[data-theme='${id}'][data-secondary-accent='${a}'] { --color-on-secondary: ${t.on[a]}; }`);
@@ -298,7 +278,7 @@ const css = [
   '/* Accent selection: --primary-accent / --secondary-accent point at an accent id. */',
   accentSelectors(),
   '',
-  '/* Computed primary/secondary foregrounds per theme and accent (on-primary >= 4.5:1). */',
+  '/* Contrast-safe foregrounds for accent fills and for primary text on the surface. */',
   onPrimarySelectors(),
   ''
 ].join('\n');

@@ -7,6 +7,8 @@
  * theme or accent ids fall back field-by-field while preserving the valid fields.
  */
 
+import { normalizeFontFamily } from './fonts.js';
+
 export const PREFERENCES_STORAGE_KEY = 'autocatalyst.preferences';
 
 export const LIGHT_THEMES = ['catppuccin-latte', 'github-light', 'solarized-light'] as const;
@@ -25,16 +27,16 @@ export const ACCENT_IDS = [
 
 export const THEME_MODES = ['system', 'light', 'dark'] as const;
 
-export const BODY_FONT_IDS = ['inter', 'system'] as const;
-export const MONO_FONT_IDS = ['fira-code', 'system-mono'] as const;
+export const APPEARANCE_FIELDS = [
+  'themeMode', 'lightTheme', 'darkTheme', 'primaryAccent', 'secondaryAccent', 'bodyFont', 'monoFont'
+] as const;
 
 export type LightTheme = (typeof LIGHT_THEMES)[number];
 export type DarkTheme = (typeof DARK_THEMES)[number];
 export type ThemeId = LightTheme | DarkTheme;
 export type AccentId = (typeof ACCENT_IDS)[number];
 export type ThemeMode = (typeof THEME_MODES)[number];
-export type BodyFontId = (typeof BODY_FONT_IDS)[number];
-export type MonoFontId = (typeof MONO_FONT_IDS)[number];
+export type AppearanceField = (typeof APPEARANCE_FIELDS)[number];
 
 export interface Preferences {
   readonly themeMode: ThemeMode;
@@ -42,8 +44,8 @@ export interface Preferences {
   readonly darkTheme: DarkTheme;
   readonly primaryAccent: AccentId;
   readonly secondaryAccent: AccentId;
-  readonly bodyFont: BodyFontId;
-  readonly monoFont: MonoFontId;
+  readonly bodyFont: string;
+  readonly monoFont: string;
   /**
    * Whether the primary sidebar is open. Shell state (#132) rides on the same
    * preferences object so a single guarded write persists both theme and layout.
@@ -83,22 +85,11 @@ export const DEFAULT_PREFERENCES: Preferences = {
   darkTheme: 'catppuccin-mocha',
   primaryAccent: 'sapphire',
   secondaryAccent: 'teal',
-  bodyFont: 'inter',
-  monoFont: 'fira-code',
+  bodyFont: '',
+  monoFont: '',
   sidebarOpen: true,
   detailPaneVisible: true,
   sidePaneWidthPx: PANE_WIDTH_DEFAULT
-};
-
-/** Font stacks keyed by the stored font id. */
-export const BODY_FONT_STACKS: Readonly<Record<BodyFontId, string>> = {
-  inter: "'Inter Variable', ui-sans-serif, system-ui, sans-serif",
-  system: 'ui-sans-serif, system-ui, sans-serif'
-};
-
-export const MONO_FONT_STACKS: Readonly<Record<MonoFontId, string>> = {
-  'fira-code': "'Fira Code', ui-monospace, monospace",
-  'system-mono': 'ui-monospace, monospace'
 };
 
 function oneOf<T extends string>(values: readonly T[], candidate: unknown): T | undefined {
@@ -129,8 +120,8 @@ export function validatePreferences(input: unknown): Preferences {
     darkTheme: oneOf(DARK_THEMES, source['darkTheme']) ?? DEFAULT_PREFERENCES.darkTheme,
     primaryAccent: oneOf(ACCENT_IDS, source['primaryAccent']) ?? DEFAULT_PREFERENCES.primaryAccent,
     secondaryAccent: oneOf(ACCENT_IDS, source['secondaryAccent']) ?? DEFAULT_PREFERENCES.secondaryAccent,
-    bodyFont: oneOf(BODY_FONT_IDS, source['bodyFont']) ?? DEFAULT_PREFERENCES.bodyFont,
-    monoFont: oneOf(MONO_FONT_IDS, source['monoFont']) ?? DEFAULT_PREFERENCES.monoFont,
+    bodyFont: normalizeFontFamily(source['bodyFont']) ?? DEFAULT_PREFERENCES.bodyFont,
+    monoFont: normalizeFontFamily(source['monoFont']) ?? DEFAULT_PREFERENCES.monoFont,
     sidebarOpen: boolOr(source['sidebarOpen'], DEFAULT_PREFERENCES.sidebarOpen),
     detailPaneVisible: boolOr(source['detailPaneVisible'], DEFAULT_PREFERENCES.detailPaneVisible),
     sidePaneWidthPx: clampPaneWidth(numberOr(source['sidePaneWidthPx'], DEFAULT_PREFERENCES.sidePaneWidthPx))
@@ -150,17 +141,30 @@ function parseRecord(raw: string | null): Record<string, unknown> {
   return {};
 }
 
-export function readPreferenceRecord(): Record<string, unknown> {
+/** An undefined result denotes inaccessible storage, not an empty record. */
+function readStoredRecord(event?: StorageEvent): Record<string, unknown> | undefined {
+  if (event !== undefined && event.key !== PREFERENCES_STORAGE_KEY) return undefined;
   try {
-    return parseRecord(window.localStorage.getItem(PREFERENCES_STORAGE_KEY));
+    const storage = window.localStorage;
+    if (event !== undefined && event.storageArea !== storage) return undefined;
+    return parseRecord(storage.getItem(PREFERENCES_STORAGE_KEY));
   } catch {
-    return {};
+    return undefined;
   }
 }
 
-/** Read and validate stored theme and shell preferences. */
+export function readPreferenceRecord(): Record<string, unknown> {
+  return readStoredRecord() ?? {};
+}
+
 export function readPreferences(): Preferences {
-  return validatePreferences(readPreferenceRecord());
+  return readStoredPreferences() ?? DEFAULT_PREFERENCES;
+}
+
+/** Read the current record, optionally filtering for a matching local-storage event. */
+export function readStoredPreferences(event?: StorageEvent): Preferences | undefined {
+  const record = readStoredRecord(event);
+  return record === undefined ? undefined : validatePreferences(record);
 }
 
 /** Merge a field patch into the latest raw record, optionally guarding the write. */

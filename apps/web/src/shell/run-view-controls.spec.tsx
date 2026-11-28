@@ -222,7 +222,7 @@ it('renames and deletes by shortcut, keeps Settings free of view controls, and l
   }
   await user.keyboard('{Escape}');
   await user.keyboard(isMacPlatform() ? '{Meta>},{/Meta}' : '{Control>},{/Control}');
-  await screen.findByRole('heading', { name: 'Connection', level: 1 });
+  await screen.findByRole('heading', { name: 'General', level: 1 });
   expect(screen.queryByRole('region', { name: 'Collection views' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'View settings' })).toBeNull();
   await user.keyboard('{Shift>}n{/Shift}');
@@ -266,7 +266,7 @@ it('keeps modified comma available during text entry without switching views', a
   await user.keyboard('In progress,.');
   expect(input().value).toBe('In progress,.');
   await user.keyboard(isMacPlatform() ? '{Meta>},{/Meta}' : '{Control>},{/Control}');
-  await screen.findByRole('heading', { name: 'Connection', level: 1 });
+  await screen.findByRole('heading', { name: 'General', level: 1 });
   await user.keyboard('{Escape}');
   await screen.findByTestId('run-row-second');
   expectCurrent('All runs', '/runs/second?project=fixture');

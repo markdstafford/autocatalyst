@@ -48,6 +48,7 @@ appearances are two themes, picked in Appearance settings (theme mode, light slo
 | `--color-primary` | Focus, selection, links, active tab, primary action. Set from the primary accent. |
 | `--color-secondary` | Second accent for neutral highlights. Set from the secondary accent. |
 | `--color-on-primary` | Text on a primary fill. |
+| `--color-primary-text` | Accent-colored text and underlines on `--color-surface`. Generated per theme and primary accent. |
 | `--color-on-destructive` | Text on a red fill. |
 | `--color-border` | Borders and dividers. |
 | `--color-focus` | Focus ring. Equals the primary accent. |
@@ -82,8 +83,10 @@ Contrast rules, checked in every theme:
 - Text against its background meets 4.5:1. Large text (18 px and up, or 14 px bold) meets 3:1.
 - Interactive component boundaries, icons that carry meaning, and the focus ring meet 3:1 against the
   adjacent color.
-- `--color-on-primary` meets 4.5:1 on `--color-primary`, and `--color-on-destructive` meets 4.5:1 on
-  `--color-red`, for every accent the operator can pick.
+- `--color-on-primary` meets 4.5:1 on `--color-primary`, `--color-primary-text` meets 4.5:1 on
+  `--color-surface`, and `--color-on-destructive` meets 4.5:1 on `--color-red`.
+- The primary fill, focus ring, and control border meet 3:1 against `--color-surface` as well as
+  background and mantle. Chip text meets 4.5:1 on the secondary-highlight and sentiment fills.
 - Disabled controls are exempt.
 
 ### Themes and accents
@@ -525,11 +528,19 @@ title (`--text-lg`, weight 600) over a description (`--text-sm`, `--color-subtex
 
 **Row pages (General and Appearance).** A setting row has the label (`--text-sm`) and an optional
 description (`--text-xs`, `--color-subtext`) at the left and the control at the right, with a
-`--color-border` line between rows. These pages apply changes immediately and have no Save button.
-General sets the UI font and the code font (`--font-sans`, `--font-mono`). Appearance has theme mode, the
-light theme, the dark theme, the primary and secondary accent, and a Preview: a `--color-border` outline
-block on `--color-surface` showing a primary link, a primary button, a secondary-accent chip, and good, ok,
-and bad status chips. The preview uses the same tokens as the rest of the client.
+`--color-border` line between rows. Selects apply immediately, and font edits apply on Enter or blur.
+Neither page has a Save button. At widths too narrow for both columns, keep label then control in order.
+
+General sets the interface and code fonts (`--font-sans`, `--font-mono`). Trim the chosen family name;
+accept up to 64 Unicode code points using only letters, decimal digits, ordinary spaces, or ASCII
+hyphens. An empty field uses the default stack. A valid name leads its default stack, which supplies
+the fallback if the named family is not installed. Density belongs to run views, not General.
+
+Appearance has theme mode, separate light and dark themes, and the primary and secondary accents.
+Preview is a `--color-border` outline on `--color-surface`, with an underlined `--color-primary-text`
+link, a solid primary button, a secondary-accent chip, and Good, OK, and Bad chips. The link and
+button remain focusable and have no action. Both pages show one status line below the header
+when a change applies in memory but has not been saved.
 
 **Connection (apply on commit).** Connection is not a form page: it has only the write-only bearer-token
 field and a `role="status"` line, with no action row — no Test connection, Save, Cancel, or "Saved" control,

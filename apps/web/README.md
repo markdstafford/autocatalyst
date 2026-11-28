@@ -6,8 +6,9 @@ tokens, theme preferences, safe token storage, typed SDK access, the first UI
 wrappers, and lazy syntax highlighting. Issue #132 adds the operator **shell**
 (sidebar, header, main area, footer with five zones and a health indicator), the
 **settings frame**, and the **Connection** page where an operator enters the control
-plane bearer token. The Runs destination has a paged list and detail pane. Named
-views share the same server-ordered list for the current project.
+plane bearer token. General and Appearance edit local fonts, themes, and accents.
+The Runs destination has a paged list and detail pane. Named views share the same
+server-ordered list for the current project.
 
 ## Targets
 
@@ -65,10 +66,10 @@ redirects, and not-found routing without pulling in a framework runtime or a dat
 router we do not yet need. A layout route renders the persistent shell
 (`src/shell/shell-layout.tsx`) around the child routes. Routes: `/` → `/runs`,
 `/runs` = the Runs destination (`src/routes/runs-page.tsx`), `/settings` →
-`/settings/connection`, `/settings/connection` = the Connection page
-(`src/settings/connection-page.tsx`), catch-all = the not-found page (outside the
-shell). `app.tsx` exports `AppRoutes` separately so tests can mount it under a
-`MemoryRouter`.
+`/settings/general`. The Settings shortcut and sidebar entry open General. Settings
+also has direct routes at `/settings/appearance`, `/settings/connection`, and
+`/settings/projects/:projectId?`. Unmatched paths render the not-found page outside
+the shell. `app.tsx` exports `AppRoutes` so tests can mount it under a `MemoryRouter`.
 
 ## Keyboard shortcuts
 
@@ -112,17 +113,38 @@ it; browser code always resolves these two packages through the source aliases.
 
 ## Storage keys
 
-Two separate browser `localStorage` keys, read and written inside `try`/`catch` so
-blocked or invalid storage falls back to defaults without crashing:
+The browser stores preferences and the Connection token under separate `localStorage`
+keys. Storage access is guarded so blocked or invalid storage does not crash the client.
 
-- **`autocatalyst.preferences`** — one preference record for theme, fonts, sidebar,
-  pane, and named run views. Theme and font fields: `themeMode`
-  (`system` | `light` | `dark`), `lightTheme`, `darkTheme`, `primaryAccent`,
-  `secondaryAccent`, `bodyFont`, `monoFont`. Unknown ids fall back field-by-field
-  while keeping the valid fields. Defaults: `system`, `catppuccin-latte`,
-  `catppuccin-mocha`, `sapphire`, `teal`, and the design-system body/mono font stacks.
-  View commands and theme or layout changes patch only their own fields, keeping
-  unrelated preferences intact.
+**`autocatalyst.preferences`**
+
+| Field | Default | Where to change it |
+| --- | --- | --- |
+| `themeMode` | `system` | Appearance → Theme mode |
+| `lightTheme` | `catppuccin-latte` | Appearance → Light theme |
+| `darkTheme` | `catppuccin-mocha` | Appearance → Dark theme |
+| `primaryAccent` | `sapphire` | Appearance → Primary accent |
+| `secondaryAccent` | `teal` | Appearance → Secondary accent |
+| `bodyFont` | Empty; Inter stack | General → Interface font |
+| `monoFont` | Empty; Fira Code stack | General → Code font |
+| `sidebarOpen` | `true` | Sidebar toggle |
+| `detailPaneVisible` | `true` | Detail pane toggle on Runs |
+| `sidePaneWidthPx` | `440` | Detail pane resize handle |
+| `runViews` | All runs | View chips and view settings on Runs |
+
+Appearance choices apply immediately. Press Enter or leave a General font field to apply
+its trimmed name. A name can contain 1–64 Unicode code points: letters, decimal digits,
+ordinary spaces, or ASCII hyphens. Leave it empty or use Reset for the default. The
+client prepends the name to the default stack and does not download fonts. Older stored
+names such as `inter`, `system`, `fira-code`, and `system-mono` are literal family names.
+
+Invalid fields fall back independently. Each edit patches only its field, preserving
+unrelated data such as unsupported view formats. General and Appearance sync across tabs
+on the same origin; if an edit can't be stored, it applies in the tab and Settings warns
+that it won't survive a reload. These fields are never sent to the control plane.
+
+**Connection token**
+
 - **`autocatalyst.bearerToken`** — the bearer token, kept **separate** from
   preferences because it is secret material, not a preference. `src/auth/token-store.ts`
   exposes write/clear and an internal read used only by the SDK client provider to
@@ -247,16 +269,17 @@ package dependency is added:
 
 ### Contrast-driven adjustments
 
-The contrast test (`contrast.spec.ts`) checks exact token pairs across every theme and
-every primary accent with **no exemptions**: body text ≥ 4.5:1 on background and
-mantle, secondary text ≥ 4.5:1 on background, `--color-on-primary` ≥ 4.5:1 on the
-selected accent, `--color-on-destructive` ≥ 4.5:1 on red, focus ring ≥ 3:1, and the
-component border ≥ 3:1. Where an upstream value failed a pair, the mapped semantic
-token (or per-accent foreground) is nudged in `src/styles/` — never excused — and the
-adjusted literal is commented next to its value. The generator header in `themes.css`
-records the total number of contrast-driven adjustments. `--color-on-primary` /
-`--color-on-secondary` are computed per theme+accent (black or white, whichever meets
-contrast) rather than a single fixed literal.
+The static audit (`src/styles/contrast.spec.ts`) verifies shared token pairs across all
+eight themes and fourteen primary accents. Use `--color-on-primary` for text on a
+primary fill and `--color-primary-text` for accent-colored text and underlines on
+`--color-surface`; both pairs meet 4.5:1. The primary fill, focus ring, and shared
+control border meet 3:1 against the surface, background, and mantle. Preview chip
+text meets 4.5:1 on the secondary-highlight and sentiment fills.
+
+Regenerate the palette with `node apps/web/tools/gen-themes.mjs apps/web/src/styles/themes.css`.
+The generator adjusts colors that miss their thresholds and audits the final pairs.
+`e2e/appearance-contrast.spec.ts` checks computed colors on the served production build,
+including interactive states and both independent accent sweeps.
 
 ## No per-app agent note file
 
