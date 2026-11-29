@@ -154,9 +154,9 @@ export function createPublicationGit(workspacesRoot: string): PublicationGitPort
     async readSource(input) {
       return remoteHead(input, input.branch).catch(() => null);
     },
-    async integrate(input) {
+    async integrate(input, expectedSource) {
       const sourceSha = await readCandidate(input);
-      if (sourceSha === null) return { kind: 'workspace_unavailable' };
+      if (sourceSha === null || (expectedSource !== undefined && sourceSha !== expectedSource)) return { kind: 'workspace_unavailable' };
       const pin = `refs/autocatalyst/integration/${randomUUID()}`;
       let targetSha: string;
       try {

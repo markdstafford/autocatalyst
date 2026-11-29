@@ -137,8 +137,8 @@ export function scriptedPrelude(step?: string): ClaudeNativeEvent[] {
  * advance is driven by the written result file (structured capture or legacy
  * `result.output`), never by prompt text.
  */
-export function buildScriptedSessionEvents(selection: ScriptedSessionSelection): ClaudeNativeEvent[] {
-  const result = selectScriptedResult(selection);
+export function buildScriptedSessionEvents(selection: ScriptedSessionSelection, scriptedResult?: () => unknown): ClaudeNativeEvent[] {
+  const result = scriptedResult ? scriptedResult() : selectScriptedResult(selection);
   const usage = { total_tokens: 20, input_tokens: 10, output_tokens: 10 } as const;
 
   if (isStructured(selection.resultSchemaId)) {
@@ -146,7 +146,7 @@ export function buildScriptedSessionEvents(selection: ScriptedSessionSelection):
       ...scriptedPrelude(selection.step),
       {
         type: 'result',
-        structuredOutput: result,
+        ...(result === undefined ? {} : { structuredOutput: result }),
         result: { is_error: false, output: 'scripted structured result', ...usage }
       }
     ];

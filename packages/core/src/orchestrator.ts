@@ -1,3 +1,13 @@
+import { authorDocsCompaction, type DocsCompactionFailure } from './docs-compaction.js';
+import {
+  docsActivity, docsDigest, docsGateSchema, docsProducerSchema, docsPublicationSchema,
+  type DocDiffProposal, type DocsBasis, type DocsDependencies, type DocsGate, type DocsGitOperation,
+  type DocsPublication, type DocsScope, type DocsTransition
+} from './docs-review.js';
+import {
+  clientRunEventSchema,
+  type DocsActivity, type DocsReviewReference, type CreateRunFeedbackRequest, type UpdateRunFeedbackRequest
+} from '@autocatalyst/api-contract';
 import { assignTestingGuideItemIds, authorTestingGuide } from './testing-guide.js';
 import { failedTestingItemFeedbackBody, patchTestingGuideItems, readWorkingTestingGuidePass, testingGuidePassView } from './testing-guide-results.js';
 import { TestingGuidePassConflictError, type TestingGuidePassDecision, type TestResultRepository } from './domain-repositories.js';
@@ -68,8 +78,8 @@ import type {
 import type { ResolveCodeHostCredential } from './code-host.js';
 import type { CodeHostRegistry } from './code-host-registry.js';
 import type { RunWorkspaceGitPort } from './run-workspace-git.js';
-import { handlePullRequestOpen } from './pr-open-handler.js';
-import { initialPullRequestBase, publicationEpoch, resolvePublicationBinding, type PublicationGitPort } from './pr-publication.js';
+import { handlePullRequestOpen, matchesPublication } from './pr-open-handler.js';
+import { fullGitSha, initialPullRequestBase, publicationEpoch, resolvePublicationBinding, type PublicationGitPort } from './pr-publication.js';
 import { buildCumulativeImplementationSummary, buildImplementationSummaryRoundInputs } from './implementation-summary.js';
 import {
   detectPullRequestMerges,
@@ -148,6 +158,7 @@ export interface RunWorkInput {
   readonly tenant: string;
   readonly toolPolicyMode?: 'read_only' | 'write';
   readonly testingGuidePass?: number;
+  readonly docsUpdate?: { readonly stepId: string; readonly attempt: number; readonly prompt: string; readonly basis: DocsBasis };
   readonly previousTestingGuide?: StoredTestingGuide;
   readonly testingGuideCorrection?: string;
   readonly publicationReview?: import('./pr-finalize.js').PublicationReviewSnapshot;
@@ -203,7 +214,7 @@ export interface ApplyOrchestratedDirectiveInput {
   readonly origin?: 'runner' | 'human' | 'system';
   readonly refreshPublication?: true;
   readonly expectedStepId?: string;
-  readonly publicationProvenance?: { readonly pullRequestId: string; readonly headSha: string };
+  readonly publicationProvenance?: { readonly pullRequestId: string; readonly headSha: string; readonly expectedHeadSha?: string };
 }
 
 export interface OperatorTransitionInput extends DispatchRunInput {
@@ -225,13 +236,14 @@ interface DispatchReservation extends DispatchSource {
 }
 
 type CommitDispatchTransition = (
-  work: (apply: Orchestrator['applyDirective']) => Promise<OrchestratedRunResult>
+  work: (apply: ApplyLockedDirective) => Promise<OrchestratedRunResult>
 ) => Promise<OrchestratedRunResult>;
 
 type ApplyLockedDirective = (
   input: ApplyOrchestratedDirectiveInput,
   source?: DispatchSource,
-  decision?: TestingGuidePassDecision
+  decision?: TestingGuidePassDecision,
+  docsTransition?: DocsTransition
 ) => Promise<OrchestratedRunResult>;
 
 export interface DispatchRunInput {
@@ -286,7 +298,12 @@ type ImplementationGateMutationInput = DispatchRunInput & { readonly principal: 
 type SaveTestingPassInput = ImplementationGateMutationInput & { readonly request: SaveTestingGuideResultsRequest };
 type CreateImplementationFeedbackInput = ImplementationGateMutationInput & { readonly title: string; readonly body: string };
 
+type CreateDocsFeedbackInput = ImplementationGateMutationInput & { request: Extract<CreateRunFeedbackRequest, { target: 'docs' }> };
+type UpdateDocsFeedbackInput = ImplementationGateMutationInput & { feedbackId: string; request: UpdateRunFeedbackRequest };
+
 export interface Orchestrator {
+  createDocsFeedback?(input: CreateDocsFeedbackInput): Promise<Feedback>;
+  updateDocsFeedback?(input: UpdateDocsFeedbackInput): Promise<Feedback>;
   saveTestingGuideResults?(input: SaveTestingPassInput): Promise<TestingGuideResults>;
   createImplementationFeedback?(input: CreateImplementationFeedbackInput): Promise<Feedback>;
   declineSpecFinding?(input: DeclineSpecFindingInput): Promise<Feedback>;
@@ -349,6 +366,7 @@ export interface DefaultOrchestratorOptions {
   readonly specFreezeDependencies?: SpecFreezeDependencies;
   readonly runSteps?: RunStepRepository;
   readonly testingGuides?: TestingGuideRepository;
+  readonly docs?: DocsDependencies;
   readonly testResults?: TestResultRepository;
   readonly convergenceEngine?: ConvergenceEngine;
   readonly autoDispatch?: AutoDispatchOptions;
@@ -421,6 +439,7 @@ export class DefaultOrchestrator implements Orchestrator {
   readonly #freezeRunSpecForPullRequest: typeof freezeRunSpecForPullRequest;
   readonly #specFreezeDependencies: SpecFreezeDependencies | undefined;
   readonly #runSteps: RunStepRepository | undefined;
+  readonly #docs: DocsDependencies | undefined;
   readonly #testingGuides: TestingGuideRepository | undefined;
   readonly #testResults: TestResultRepository | undefined;
   readonly #convergenceEngine: ConvergenceEngine | undefined;
@@ -456,6 +475,7 @@ export class DefaultOrchestrator implements Orchestrator {
     this.#specFreezeDependencies = options.specFreezeDependencies;
     this.#runSteps = options.runSteps;
     this.#testingGuides = options.testingGuides;
+    this.#docs = options.docs;
     this.#testResults = options.testResults;
     this.#convergenceEngine = options.convergenceEngine;
     this.#pullRequestOpenDependencies = options.pullRequestOpenDependencies;
@@ -624,8 +644,8 @@ export class DefaultOrchestrator implements Orchestrator {
       }
     };
     try {
-      return await work(async (directive, source, decision) => {
-        const result = await this.#applyDirectiveUnderLock(directive, source, decision);
+      return await work(async (directive, source, decision, docsTransition) => {
+        const result = await this.#applyDirectiveUnderLock(directive, source, decision, docsTransition);
         // The next dispatch needs its persisted checkpoint, including a private spec answer.
         await admit(result);
         return { ...result, runStep: { ...result.runStep, checkpointResult: publicSpecCheckpoint(result.runStep.checkpointResult) } };
@@ -682,6 +702,20 @@ export class DefaultOrchestrator implements Orchestrator {
   setRunStep(input: OperatorTransitionInput & { step: string }): Promise<OrchestratedRunResult> {
     return this.#withRunMutation(input, async (_apply, admit) => {
       const run = await this.#requireOperatorRun(input);
+      await this.#requireNoDocsOperation(input);
+      if (run.currentStep === 'docs.human_review') {
+        if (input.step !== 'implementation.human_review') throw this.#docsConflict('stale_docs_review');
+        try {
+          const docs = this.#requireDocs();
+          const gate = docsGateSchema.parse((await this.#openRunStep(run))?.checkpointResult);
+          const workspace = await docs.workspace(run);
+          if (workspace.branch !== gate.basis.branch) throw new Error('Wrong documentation branch.');
+          await docs.git.requireBase(workspace);
+        } catch { throw this.#docsConflict('stale_docs_base'); }
+      }
+      if (run.currentStep === 'docs.update') {
+        throw this.#docsConflict('stale_docs_review');
+      }
       const workflow = await this.#requireWorkflow({ kind: 'existing_run', run }).catch((error: unknown) => {
         this.#logger?.warn('Stored run workflow could not be resolved.', { runId: run.id, step: run.currentStep });
         throw error;
@@ -702,8 +736,12 @@ export class DefaultOrchestrator implements Orchestrator {
       const target = getRunStepDefinition(input.step) ?? reject('Unknown target step.');
       if (target.kind === 'terminal') reject('Target is terminal.');
       if (!workflowOwnedSteps(workflow).has(target.id)) reject('Target is not part of the run workflow.');
+      if (target.phase === 'docs') reject('Documentation review needs a fresh implementation approval.');
       if (target.kind === 'pause') reject('Target is an input pause.');
       if (target.phase === null) reject('Target has no phase.');
+      if ((target.id === 'pr.finalize' || target.id === 'pr.open') && workflow.transitions['implementation.human_review']?.advance === 'docs.update') {
+        reject('Return to implementation review before finalizing this workflow.');
+      }
       if (target.id === run.currentStep) reject('Target is the current step.');
       const targetIndex = workflow.steps.indexOf(target.id);
       if (targetIndex < 0) reject('Target has no position in workflow.steps');
@@ -761,6 +799,21 @@ export class DefaultOrchestrator implements Orchestrator {
       if (run === null || run.tenant !== tenant) {
         throw new OrchestratorError('missing_run', 'Run not found.');
       }
+      await this.#requireNoDocsOperation({ runId: input.runId, tenant });
+      const stopped = input.reDispatchStep === 'docs.update' ||
+          (input.reDispatchStep === 'implementation.human_review' && run.failureReason?.startsWith('docs_'))
+        ? (await this.#runSteps?.listByRun(run.id) ?? []).filter(step => step.step === 'docs.update')
+          .sort((a, b) => b.occurrence.index - a.occurrence.index)[0] : undefined;
+      if (stopped && (input.reDispatchStep === 'docs.update' ||
+          (input.reDispatchStep === 'implementation.human_review' && run.failureReason?.startsWith('docs_')))) {
+        try {
+          const docs = this.#requireDocs();
+          const basis = docsProducerSchema.parse(stopped.checkpointResult).basis;
+          const workspace = await docs.workspace(run);
+          if (workspace.branch !== basis.branch) throw new Error('Wrong recovery branch.');
+          await docs.git.requireBase(workspace, input.reDispatchStep === 'docs.update' ? basis.baseline : undefined);
+        } catch { throw this.#docsConflict('stale_docs_base'); }
+      }
       if (run.archivedAt !== undefined && run.currentStep === 'failed') throw new ArchivedRunRecoveryError();
       return this.#runs.recoverFailedRun(input);
     });
@@ -777,7 +830,7 @@ export class DefaultOrchestrator implements Orchestrator {
   }
 
   async #applyDirectiveUnderLock(
-    input: ApplyOrchestratedDirectiveInput, source?: DispatchSource, decision?: TestingGuidePassDecision
+    input: ApplyOrchestratedDirectiveInput, source?: DispatchSource, decision?: TestingGuidePassDecision, docsTransition?: DocsTransition
   ): Promise<OrchestratedRunResult> {
     const existing = source?.run ?? await this.#runs.findById(input.runId);
     if (existing === null) {
@@ -790,6 +843,19 @@ export class DefaultOrchestrator implements Orchestrator {
       throw new OrchestratorError('terminal_run', `Run '${input.runId}' is terminal.`);
     }
     const fromStep = existing.currentStep;
+    if (fromStep.startsWith('docs.')) {
+      if (docsTransition === undefined) {
+        await this.#requireNoDocsOperation(input);
+        if (input.directive !== 'cancel') throw this.#docsConflict('stale_docs_review');
+      }
+    }
+    if (fromStep === 'implementation.human_review' && input.directive === 'advance') {
+      const workflow = await this.#requireWorkflow({ kind: 'existing_run', run: existing });
+      if (workflow.transitions['implementation.human_review']?.advance === 'docs.update' &&
+          (input.origin !== 'human' || !docsProducerSchema.safeParse(input.destinationCheckpointResult).success || !source?.runStep)) {
+        throw this.#docsConflict('stale_docs_review');
+      }
+    }
     const repairRepository = this.#pullRequestOpenDependencies?.repair?.repository;
     if (repairRepository !== undefined && (fromStep === 'implementation.build' || fromStep === 'implementation.awaiting_input' ||
         fromStep === 'pr.finalize' || fromStep === 'pr.human_review')) {
@@ -925,6 +991,7 @@ export class DefaultOrchestrator implements Orchestrator {
         ...(input.expectedStepId !== undefined ? { sourceRunStepId: input.expectedStepId }
           : source?.runStep == null ? {} : { sourceRunStepId: source.runStep.id }),
         ...(decision === undefined ? {} : { testingGuideDecision: decision }),
+        ...(docsTransition === undefined ? {} : { docsTransition }),
         ...(input.refreshPublication ? { refreshPublication: true } : {}),
         ...(input.publicationProvenance !== undefined ? { publicationProvenance: input.publicationProvenance } : {}),
         ...(input.checkpointResult !== undefined ? { checkpointResult: input.checkpointResult } : {}),
@@ -959,6 +1026,10 @@ export class DefaultOrchestrator implements Orchestrator {
       ...(normalizedFailureReason !== undefined ? { reason: normalizedFailureReason } : {})
     });
 
+    if (docsTransition?.activity && source?.runStep && this.#runSteps) {
+      const closed = await this.#runSteps.findById(source.runStep.id);
+      if (closed) await this.#emitDocsActivity(existing, closed);
+    }
     return { run: state.run, runStep: state.runStep };
   }
 
@@ -1013,7 +1084,7 @@ export class DefaultOrchestrator implements Orchestrator {
         discard();
         throw new StaleDispatchError();
       }
-      return work((directive) => applyLocked(directive, reservation));
+      return work((directive, source, decision, docs) => applyLocked(directive, source ?? reservation, decision, docs));
     });
     const apply: Orchestrator['applyDirective'] = (directive) => commitTransition((applyLocked) => applyLocked(directive));
 
@@ -1291,6 +1362,10 @@ export class DefaultOrchestrator implements Orchestrator {
       });
     }
 
+    if (run.currentStep === 'docs.update') {
+      return this.#dispatchDocsUpdate(source, commitTransition, signal);
+    }
+
     if (run.currentStep === 'implementation.testing_guide') {
       return this.#dispatchTestingGuide(source, commitTransition, signal);
     }
@@ -1304,6 +1379,7 @@ export class DefaultOrchestrator implements Orchestrator {
     const publication = run.currentStep === 'pr.finalize' ? prDeps?.publicationGit : undefined;
     let integrated: { workspace: Awaited<ReturnType<typeof resolvePublicationBinding>>['workspace']; sourceSha: string; targetSha: string; headSha: string } | undefined;
     let finalizationStepId: string | undefined;
+    let docsPublication: DocsPublication | undefined;
     let epoch = { count: 0, sourcePushed: false };
     const publicationStop = (code: string, details: Record<string, JsonValue> = {}) => apply({
       runId: run.id, tenant: run.tenant, origin: 'system', directive: 'fail', reason: code,
@@ -1314,6 +1390,29 @@ export class DefaultOrchestrator implements Orchestrator {
         refreshCount: epoch.count, sourcePushed: epoch.sourcePushed, ...details
       }
     });
+    if (run.currentStep === 'pr.finalize') {
+      const workflow = await this.#requireWorkflow({ kind: 'existing_run', run });
+      if (workflow.transitions['implementation.human_review']?.advance === 'docs.update') {
+        const history = await this.#runSteps?.listByRun(run.id) ?? [];
+        const current = source.runStep;
+        const previous = history.filter(step => current && step.occurrence.index < current.occurrence.index)
+          .sort((a, b) => b.occurrence.index - a.occurrence.index);
+        const gate = previous.find(step => step.step === 'docs.human_review');
+        const approval = previous.find(step => step.step === 'implementation.human_review');
+        const binding = docsPublicationSchema.safeParse(gate?.checkpointResult);
+        const refresh = (current?.checkpointResult as { kind?: string; docsPublication?: unknown } | null);
+        const carried = docsPublicationSchema.safeParse(refresh?.kind === 'docs_publication_refresh'
+          ? refresh.docsPublication : current?.checkpointResult);
+        if (!publication || !binding.success || !carried.success ||
+            JSON.stringify(binding.data) !== JSON.stringify(carried.data) || binding.data.gateStepId !== gate?.id ||
+            binding.data.approvalStepId !== approval?.id || (refresh?.kind === 'docs_publication_refresh'
+              ? previous[0]?.step !== 'pr.open' || (previous[0].checkpointResult as { code?: string } | null)?.code !== 'pr_publication_refreshed'
+              : previous[0]?.id !== gate?.id)) {
+          return publicationStop('pr_publication_candidate_changed', { safeReason: 'attestation_missing' });
+        }
+        docsPublication = binding.data;
+      }
+    }
     if (publication !== undefined && prDeps !== undefined && this.#runWorkspaceMetadata !== undefined) {
       const current = source.runStep;
       if (current == null) throw new OrchestratorError('invalid_transition', 'Finalization occurrence changed.');
@@ -1328,7 +1427,24 @@ export class DefaultOrchestrator implements Orchestrator {
       }
       const { workspace } = binding;
       const evidence = { branch: workspace.branch, repository: workspace.repository };
-      const integration = await publication.integrate(workspace);
+      const refresh = current.checkpointResult as { kind?: string; refreshSourceSha?: string } | null;
+      const docsRefresh = refresh?.kind === 'docs_publication_refresh';
+      const expectedSource = docsRefresh ? refresh.refreshSourceSha : docsPublication?.sourceSha;
+      if (expectedSource && await publication.readCandidate(workspace) !== expectedSource) {
+        return publicationStop('pr_publication_candidate_changed', { ...evidence, safeReason: 'candidate_changed' });
+      }
+      if (docsRefresh && docsPublication) {
+        try {
+          const docs = this.#requireDocs();
+          const own = await docs.workspace(run);
+          if (!expectedSource) throw new Error('Refresh source unavailable.');
+          await docs.git.requireBase(own, expectedSource);
+          await docs.git.requireAncestor(own, docsPublication.sourceSha, expectedSource);
+        } catch {
+          return publicationStop('pr_publication_candidate_changed', { ...evidence, safeReason: 'candidate_changed' });
+        }
+      }
+      const integration = await publication.integrate(workspace, expectedSource);
       switch (integration.kind) {
         case 'target_unverified':
           return publicationStop('pr_target_verification_failed', { ...evidence, safeReason: 'target_unavailable', sourceSha: integration.sourceSha ?? null });
@@ -1403,11 +1519,19 @@ export class DefaultOrchestrator implements Orchestrator {
         const invalidateCandidate = () => apply({
           runId: run.id, tenant: run.tenant, origin: 'system', directive: 'advance',
           ...(finalizationStepId !== undefined ? { expectedStepId: finalizationStepId } : {}),
-          checkpointResult: { kind: 'publication_candidate_invalidated' }
+          checkpointResult: { kind: 'publication_candidate_invalidated',
+            ...(docsPublication && integrated ? { refreshSourceSha: integrated.headSha } : {}) },
+          ...(docsPublication ? { destinationCheckpointResult: docsPublication } : {})
         });
-        if (integrated && publication &&
-            (await publication.readCandidate(integrated.workspace) !== integrated.headSha ||
-             await publication.readTarget(integrated.workspace) !== integrated.targetSha)) return invalidateCandidate();
+        if (integrated && publication) {
+          const currentCandidate = await publication.readCandidate(integrated.workspace);
+          if (currentCandidate !== integrated.headSha && docsPublication) {
+            return publicationStop('pr_publication_candidate_changed', { safeReason: 'candidate_changed' });
+          }
+          if (currentCandidate !== integrated.headSha || await publication.readTarget(integrated.workspace) !== integrated.targetSha) {
+            return invalidateCandidate();
+          }
+        }
 
         if (parsed.directive === 'revise') {
           if (this.#feedbackLifecycleDependencies !== undefined) {
@@ -1505,6 +1629,7 @@ export class DefaultOrchestrator implements Orchestrator {
             } : {})
           },
           ...(finalizationStepId !== undefined ? { expectedStepId: finalizationStepId } : {}),
+          ...(docsPublication ? { destinationCheckpointResult: docsPublication } : {}),
           origin: 'runner'
         });
       }
@@ -1602,6 +1727,12 @@ export class DefaultOrchestrator implements Orchestrator {
     }
 
     if (run.currentStep === 'pr.open') {
+      const workflow = await this.#requireWorkflow({ kind: 'existing_run', run });
+      if (workflow.transitions['implementation.human_review']?.advance === 'docs.update') {
+        const checkpoint = source.runStep?.checkpointResult as { kind?: string; docsPublication?: unknown } | null;
+        const binding = docsPublicationSchema.safeParse(checkpoint?.kind === 'publication_pushed' ? checkpoint.docsPublication : checkpoint);
+        if (!binding.success) return apply({ ...input, origin: 'system', directive: 'fail', reason: 'pr_publication_candidate_changed' });
+      }
       if (
         this.#pullRequestOpenDependencies === undefined ||
         this.#runSteps === undefined ||
@@ -1791,6 +1922,7 @@ export class DefaultOrchestrator implements Orchestrator {
   }
 
   async workspaceHeld(input: DispatchRunInput): Promise<boolean> {
+    if (await this.#docs?.store.pending(input)) return true;
     const rows = await this.#pullRequestOpenDependencies?.repair?.repository.listByRun(input.runId, input.tenant) ?? [];
     return rows.some(row => row.workspaceHold);
   }
@@ -1981,6 +2113,9 @@ export class DefaultOrchestrator implements Orchestrator {
       const run = await this.#runs.findById(input.runId);
       if (run === null) throw new OrchestratorError('missing_run', `Run '${input.runId}' does not exist.`);
       if (run.tenant !== input.tenant) throw new OrchestratorError('forbidden', `Run '${input.runId}' does not belong to tenant '${input.tenant}'.`);
+      const docsRef = 'docsReview' in input.request ? input.request.docsReview : undefined;
+      if (run.currentStep === 'docs.human_review') return this.#replyToDocs({ ...input, run }, apply);
+      if (docsRef !== undefined) throw this.#docsConflict('stale_docs_review');
       if (run.terminal) {
         const message = run.currentStep === 'canceled' ? `Run '${run.id}' was canceled and cannot be recovered.`
           : run.currentStep === 'failed' ? `Run '${run.id}' is stopped; use POST /v1/runs/${run.id}/recover to recover it.`
@@ -2007,6 +2142,13 @@ export class DefaultOrchestrator implements Orchestrator {
       if (observedGate != null || (observedGate === null && run.currentStep === 'implementation.human_review')) {
         await this.#requireLiveImplementationGate(input, observedGate ?? null);
       }
+      if (run.currentStep === 'pr.human_review') {
+        const workflow = await this.#requireWorkflow({ kind: 'existing_run', run });
+        if (workflow.transitions['pr.human_review']?.revise === 'implementation.build' &&
+            workflow.transitions['implementation.human_review']?.advance === 'docs.update') {
+          return this.#replyToDocsEnabledPr({ ...input, run }, apply);
+        }
+      }
       if (isHumanReviewGateStep(run.currentStep)) {
         return this.#replyToHumanReviewGate({ ...input, run }, apply, observedGate ?? undefined);
       }
@@ -2027,6 +2169,437 @@ export class DefaultOrchestrator implements Orchestrator {
       const stale = input.request.kind === 'guidance' && input.request.pauseStepId !== undefined;
       throw new OrchestratorError('invalid_transition', `Run '${input.runId}' is not waiting on human input.`,
         stale ? { details: { code: 'stale_pause' } } : {});
+    });
+  }
+
+  async #replyToDocsEnabledPr(input: ReplyToRunInput & { run: Run }, apply: ApplyLockedDirective): Promise<ReplyToRunResult> {
+    if (input.principal.kind !== 'human') throw new OrchestratorError('forbidden', 'Only humans may request publication changes.');
+    if (input.request.kind !== 'feedback' && input.request.kind !== 'request_changes') {
+      throw new OrchestratorError('invalid_transition', 'Only requests for changes are accepted at this pull request gate.');
+    }
+    const { run } = input;
+    const gate = await this.#openRunStep(run);
+    const deps = this.#feedbackLifecycleDependencies;
+    const pr = await this.#pullRequestOpenDependencies?.pullRequests.findByRun(run.id);
+    const head = pr && await this.#pullRequestOpenDependencies?.pullRequests.readPublishedHead?.({
+      runId: run.id, tenant: run.tenant, pullRequestId: pr.id
+    });
+    if (!gate || !deps || !pr || pr.tenant !== run.tenant || pr.state !== 'open' || !head ||
+        await this.workspaceHeld(input)) throw this.#docsConflict('stale_docs_base');
+    if (input.request.kind === 'request_changes' && !(await deps.feedback.listByRun(run.id))
+      .some(item => item.tenant === run.tenant && item.target === 'implementation' && item.status === 'open')) {
+      throw this.#docsConflict('request_changes_conflict');
+    }
+    const feedback = input.request.kind === 'feedback' ? await createGateFeedback({
+      runId: run.id, tenant: run.tenant, owner: run.owner, target: 'implementation', principal: input.principal,
+      title: input.request.title, body: input.request.body
+    }, deps) : undefined;
+    const moved = await apply({ runId: run.id, tenant: run.tenant, directive: 'revise', origin: 'human',
+      checkpointResult: { kind: 'docs_pr_return', id: pr.id, number: pr.number, url: pr.url, head }
+    }, { run, runStep: gate });
+    return { ...moved, classification: { directive: 'revise', target: 'implementation',
+      ...(feedback ? { createdFeedbackId: feedback.id } : {}) } };
+  }
+
+  #docsConflict(code: string, blockingFeedbackIds?: string[]) {
+    const message: Record<string, string> = {
+      stale_docs_review: 'Fetch the current documentation review before trying again.',
+      stale_docs_base: 'The documentation review base has changed.',
+      docs_apply_pending: 'Documentation apply is held for reconciliation.',
+      feedback_gate_blocked: 'Documentation feedback blocks approval.',
+      request_changes_conflict: 'Raise documentation feedback before requesting changes.'
+    };
+    return new OrchestratorError('conflict', message[code] ?? 'Documentation review conflict.', {
+      details: { code, ...(blockingFeedbackIds ? { blockingFeedbackIds } : {}) }
+    });
+  }
+
+  #requireDocs(): DocsDependencies {
+    if (!this.#docs) throw new OrchestratorError('persistence_failed', 'Documentation review is not configured.');
+    return this.#docs;
+  }
+
+  async #requireNoDocsOperation(scope: DocsScope) {
+    if (await this.#docs?.store.pending(scope)) throw this.#docsConflict('docs_apply_pending');
+  }
+
+  async #pinDocsBasis(run: Run, approval: RunStep | null, principal: NonModelPrincipal): Promise<DocsBasis> {
+    if (principal.kind !== 'human') throw new OrchestratorError('forbidden', 'Only a human may approve implementation into documentation review.');
+    if (!approval || approval.step !== 'implementation.human_review') throw this.#docsConflict('stale_docs_review');
+    const docs = this.#requireDocs();
+    try {
+      const workspace = await docs.workspace(run);
+      const implementationSha = await docs.git.requireBase(workspace);
+      const guide = await this.#testingGuides?.findLatestByRun({ runId: run.id, tenant: run.tenant });
+      const guideStep = guide ? await this.#runSteps?.findById(guide.runStepId) : null;
+      const guideSource = (guideStep?.checkpointResult as { sourceSha?: string } | null)?.sourceSha;
+      if (guideSource && guideSource !== implementationSha) throw new Error('Testing source changed.');
+      const prDeps = this.#pullRequestOpenDependencies;
+      if (!prDeps) throw new Error('Missing PR store.');
+      const pr = await prDeps.pullRequests.findByRun(run.id);
+      let comparisonSha: string;
+      let prior: DocsBasis['pr'];
+      if (pr === null) {
+        if (!fullGitSha.safeParse(workspace.provisionedBase).success) throw new Error('Missing provisioned base.');
+        comparisonSha = await docs.git.resolve(workspace, fullGitSha.parse(workspace.provisionedBase));
+      } else {
+        const published = await prDeps.pullRequests.readPublishedHead?.({ runId: run.id, tenant: run.tenant, pullRequestId: pr.id });
+        if (pr.state !== 'open' || pr.tenant !== run.tenant || pr.branch !== workspace.branch ||
+            !published || !this.#runWorkspaceMetadata || !prDeps.publicationGit) throw new Error('Missing publication evidence.');
+        const lastPrGate = (await this.#runSteps?.listByRun(run.id) ?? []).filter(step => step.step === 'pr.human_review')
+          .sort((a, b) => b.occurrence.index - a.occurrence.index)[0];
+        const returnPass = lastPrGate?.checkpointResult as { kind?: string; id?: string; head?: string; url?: string; number?: number } | null;
+        if (lastPrGate?.endedAt == null || returnPass?.kind !== 'docs_pr_return' || returnPass.id !== pr.id ||
+            returnPass.number !== pr.number || returnPass.url !== pr.url || returnPass.head !== published) {
+          throw new Error('Unverified pull request return.');
+        }
+        comparisonSha = published;
+        const binding = await resolvePublicationBinding(run, { ...prDeps, runWorkspaceMetadata: this.#runWorkspaceMetadata });
+        const facts = await prDeps.codeHosts.get(binding.target.provider).read({
+          target: binding.target, number: pr.number, credential: binding.credential
+        });
+        if (facts?.state !== 'open' || facts.number !== pr.number || facts.url !== pr.url ||
+            !matchesPublication(facts, binding.workspace, comparisonSha, pr.provider) ||
+            await prDeps.publicationGit.readSource(binding.workspace) !== comparisonSha) throw new Error('Prior publication changed.');
+        prior = { id: pr.id, number: pr.number, url: pr.url, head: comparisonSha };
+      }
+      await docs.git.requireAncestor(workspace, comparisonSha, implementationSha);
+      await docs.git.requireBase(workspace, implementationSha);
+      return { approvalStepId: approval.id, branch: workspace.branch, implementationSha, comparisonSha,
+        baseline: implementationSha, ...(prior ? { pr: prior } : {}) };
+    } catch {
+      throw this.#docsConflict('stale_docs_base');
+    }
+  }
+
+  async #docsItems(run: Run): Promise<Feedback[]> {
+    const deps = this.#feedbackLifecycleDependencies;
+    if (!deps) throw new OrchestratorError('persistence_failed', 'Documentation feedback is unavailable.');
+    return (await deps.feedback.listByRun(run.id)).filter(item => item.runId === run.id && item.tenant === run.tenant && item.target === 'docs');
+  }
+
+  #docsMark(step: RunStep, code: DocsActivity['code'], proposalId?: string) {
+    return docsActivity(step.id, code, this.#repairClock(), proposalId);
+  }
+
+  async #emitDocsActivity(run: Run, step: RunStep) {
+    const activity = step.systemActivity?.at(-1);
+    if (activity?.kind === 'docs') {
+      this.#logger?.info?.('Documentation review activity.', {
+        event: activity.code, runId: run.id, runStepId: step.id, step: step.step,
+        durationMs: Math.max(0, Date.parse(activity.timestamp) - Date.parse(step.startedAt))
+      });
+    }
+    await this.#events.append({
+      scope: { runId: run.id, tenant: run.tenant },
+      event: clientRunEventSchema.parse({
+        id: randomUUID(), runId: run.id, step: step.step, type: 'runner_step_checkpoint', importance: 'normal',
+        createdAt: this.#repairClock(),
+        checkpoint: { durable: true, name: 'docs_activity', data: { stepId: step.id, systemActivity: step.systemActivity ?? [] } }
+      })
+    }).catch(() => undefined);
+  }
+
+  async #recordDocsActivity(run: Run, step: RunStep, code: DocsActivity['code'], proposalId?: string) {
+    if (step.systemActivity?.some(entry => entry.code === code)) return;
+    const updated = await this.#requireDocs().store.record({ runId: run.id, tenant: run.tenant }, step.id, this.#docsMark(step, code, proposalId));
+    await this.#emitDocsActivity(run, updated);
+  }
+
+  async #verifyDocsGateBase(run: Run, step: RunStep, proposal: DocDiffProposal) {
+    const docs = this.#requireDocs();
+    try {
+      const workspace = await docs.workspace(run);
+      if (workspace.branch !== proposal.branch) throw new Error('Wrong review branch.');
+      await docs.git.requireBase(workspace, proposal.reviewBaseSha);
+      return workspace;
+    } catch {
+      await this.#recordDocsActivity(run, step, 'docs_review_stale_base', proposal.id);
+      throw this.#docsConflict('stale_docs_base');
+    }
+  }
+
+  async #activeDocsReview(run: Run, reference: DocsReviewReference | undefined, actor: NonModelPrincipal) {
+    if (actor.kind !== 'human') throw new OrchestratorError('forbidden', 'Only humans can act on documentation reviews.');
+    if (!reference || run.terminal || run.currentStep !== 'docs.human_review') throw this.#docsConflict('stale_docs_review');
+    const step = await this.#openRunStep(run);
+    const checkpoint = docsGateSchema.safeParse(step?.checkpointResult);
+    if (!step || step.id !== reference.gateStepId || !checkpoint.success ||
+        checkpoint.data.proposalId !== reference.proposalId) throw this.#docsConflict('stale_docs_review');
+    const scope = { runId: run.id, tenant: run.tenant };
+    await this.#requireNoDocsOperation(scope);
+    const proposal = await this.#requireDocs().store.read(scope, reference.proposalId);
+    if (!proposal || proposal.approvalStepId !== checkpoint.data.basis.approvalStepId ||
+        proposal.implementationSha !== checkpoint.data.basis.implementationSha ||
+        proposal.branch !== checkpoint.data.basis.branch || proposal.reviewBaseSha !== checkpoint.data.basis.baseline) {
+      throw new OrchestratorError('persistence_failed', 'Documentation proposal is unavailable.');
+    }
+    return { step, proposal, checkpoint: checkpoint.data };
+  }
+
+  async #loadDocsRun(scope: DocsScope) {
+    const run = await this.#runs.findById(scope.runId);
+    if (run?.tenant !== scope.tenant) throw new OrchestratorError('missing_run', 'Run not found.');
+    return run;
+  }
+
+  #docsFeedback(run: Run, principal: NonModelPrincipal, title: string, body: string) {
+    if (!this.#feedbackLifecycleDependencies) throw new OrchestratorError('persistence_failed', 'Feedback is unavailable.');
+    return buildGateFeedback({
+      runId: run.id, tenant: run.tenant, owner: run.owner, target: 'docs', principal, title, body
+    }, this.#feedbackLifecycleDependencies);
+  }
+
+  createDocsFeedback(input: CreateDocsFeedbackInput): Promise<Feedback> {
+    return this.#withRunMutation(input, async () => {
+      const run = await this.#loadDocsRun(input);
+      await this.#activeDocsReview(run, input.request.docsReview, input.principal);
+      const feedback = { id: `fb_${randomUUID()}`, input: this.#docsFeedback(run, input.principal, input.request.title, input.request.body) };
+      await this.#requireDocs().store.mutateFeedback(input, input.request.docsReview, { create: feedback }, this.#repairClock());
+      const created = await this.#feedbackLifecycleDependencies!.feedback.findById(feedback.id);
+      if (!created) throw new OrchestratorError('persistence_failed', 'Created feedback is unavailable.');
+      return created;
+    });
+  }
+
+  updateDocsFeedback(input: UpdateDocsFeedbackInput): Promise<Feedback> {
+    return this.#withRunMutation(input, async apply => {
+      const run = await this.#loadDocsRun(input);
+      const request = input.request;
+      if (request.status === 'wont_fix') throw new OrchestratorError('invalid_transition', 'Unsupported documentation feedback transition.');
+      const { step, proposal, checkpoint } = await this.#activeDocsReview(run, request.docsReview, input.principal);
+      const item = (await this.#docsItems(run)).find(entry => entry.id === input.feedbackId);
+      if (!item) throw new OrchestratorError('missing_run', 'Feedback not found.');
+      const origin = item.thread[0]?.author;
+      if (origin?.kind !== input.principal.kind || origin.id !== input.principal.id) {
+        throw new OrchestratorError('forbidden', 'Only the originator can change this feedback status.');
+      }
+      const repository = this.#feedbackLifecycleDependencies!.feedback;
+      if (request.status === 'resolved') {
+        if (item.status !== 'addressed') throw this.#docsConflict('stale_docs_review');
+        await this.#requireDocs().store.mutateFeedback(input, request.docsReview!, { changes: [{
+          id: item.id, expected: 'addressed', next: 'resolved', actor: input.principal, body: request.body ?? 'Confirmed.'
+        }] }, this.#repairClock());
+        const resolved = await repository.findById(item.id);
+        if (!resolved) throw new OrchestratorError('persistence_failed', 'Resolved feedback is unavailable.');
+        return resolved;
+      }
+      if (!request.body?.trim()) throw new OrchestratorError('invalid_transition', 'An explanation is required to reopen feedback.');
+      if (item.status !== 'wont_fix') throw this.#docsConflict('stale_docs_review');
+      await this.#verifyDocsGateBase(run, step, proposal);
+      await this.#reviseDocs(run, step, checkpoint, {
+        reference: request.docsReview!, changes: [{ id: item.id, expected: 'wont_fix', next: 'open', actor: input.principal, body: request.body }]
+      }, apply);
+      const updated = await repository.findById(item.id);
+      if (!updated) throw new OrchestratorError('persistence_failed', 'Updated feedback is unavailable.');
+      return updated;
+    });
+  }
+
+  #reviseDocs(run: Run, step: RunStep, gate: DocsGate, decision: DocsTransition, apply: ApplyLockedDirective) {
+    return apply({
+      runId: run.id, tenant: run.tenant, directive: 'revise', origin: 'human',
+      destinationCheckpointResult: { kind: 'docs_producer', basis: gate.basis }
+    }, { run, runStep: step }, undefined, { ...decision, activity: this.#docsMark(step, 'docs_revised', gate.proposalId) });
+  }
+
+  async #replyToDocs(input: ReplyToRunInput & { run: Run }, apply: ApplyLockedDirective): Promise<ReplyToRunResult> {
+    const { request, principal, run, runId, tenant } = input;
+    if (request.kind === 'guidance') throw this.#docsConflict('stale_docs_review');
+    const { step, proposal, checkpoint } = await this.#activeDocsReview(run, request.docsReview, principal);
+    const reference = { proposalId: proposal.id, gateStepId: step.id };
+    if (request.kind === 'feedback' && (request.anchor !== undefined || !request.title.trim() || !request.body.trim())) {
+      throw new OrchestratorError('invalid_transition', 'Docs feedback requires nonblank text and no anchor.');
+    }
+    const workspace = await this.#verifyDocsGateBase(run, step, proposal);
+    const items = await this.#docsItems(run);
+    if (request.kind !== 'approve') {
+      const expectedOpenIds = items.filter(item => item.status === 'open').map(item => item.id);
+      if (request.kind === 'request_changes' && !expectedOpenIds.length) throw this.#docsConflict('request_changes_conflict');
+      const create = request.kind === 'feedback'
+        ? { id: `fb_${randomUUID()}`, input: this.#docsFeedback(run, principal, request.title, request.body) } : undefined;
+      await this.#verifyDocsGateBase(run, step, proposal);
+      const moved = await this.#reviseDocs(run, step, checkpoint, { reference, expectedOpenIds, ...(create ? { create } : {}) }, apply);
+      return { ...moved, classification: { directive: 'revise', target: 'docs', ...(create ? { createdFeedbackId: create.id } : {}) } };
+    }
+    const blocking = items.filter(item => item.status === 'open' || item.status === 'addressed');
+    const notConfirmed = blocking.filter(item => item.status === 'open' || item.thread[0]?.author.kind !== principal.kind ||
+      item.thread[0].author.id !== principal.id);
+    if (notConfirmed.length) throw this.#docsConflict('feedback_gate_blocked', notConfirmed.map(item => item.id));
+    const transition = {
+      reference, expectedBlockingIds: blocking.map(item => item.id),
+      changes: blocking.map(item => ({ id: item.id, expected: 'addressed' as const, next: 'resolved' as const, actor: principal, body: 'Confirmed.' })),
+      activity: this.#docsMark(step, 'docs_approved', proposal.id)
+    };
+    let publication = this.#docsBinding(step, checkpoint, 'approved', proposal.reviewBaseSha);
+    let moved: OrchestratedRunResult;
+    if (proposal.manifest.entries.length) {
+      const docs = this.#requireDocs();
+      let candidate;
+      try { candidate = await docs.git.prepareHuman(workspace, proposal); }
+      catch {
+        await this.#verifyDocsGateBase(run, step, proposal);
+        await this.#recordDocsActivity(run, step, 'docs_apply_failed', proposal.id);
+        throw new OrchestratorError('persistence_failed', 'Documentation apply failed.', { details: { code: 'docs_apply_failed' } });
+      }
+      await this.#verifyDocsGateBase(run, step, proposal);
+      publication = { ...publication, sourceSha: candidate.commit };
+      const op: DocsGitOperation = {
+        ...candidate, id: randomUUID(), runId, tenant, kind: 'human_apply', stepId: step.id, branch: proposal.branch,
+        approvalStepId: proposal.approvalStepId, parent: proposal.reviewBaseSha, transition, publication, approver: principal
+      };
+      await docs.store.claim(op);
+      moved = await this.#settleDocsOperation(run, step, op, apply);
+    } else {
+      await this.#verifyDocsGateBase(run, step, proposal);
+      moved = await this.#finishDocsGate(run, step, publication, transition, apply);
+    }
+    return { ...moved, classification: { directive: 'advance', target: 'docs' } };
+  }
+
+  #docsBinding(step: RunStep, gate: DocsGate, outcome: DocsPublication['outcome'], sourceSha: string): DocsPublication {
+    return { kind: 'docs_publication', gateStepId: step.id, proposalId: gate.proposalId, approvalStepId: gate.basis.approvalStepId,
+      sourceSha, outcome, ...(gate.basis.pr === undefined ? {} : { pr: gate.basis.pr }) };
+  }
+
+  #finishDocsGate(run: Run, step: RunStep, publication: DocsPublication, transition: DocsTransition, apply: ApplyLockedDirective) {
+    return apply({
+      runId: run.id, tenant: run.tenant, origin: 'system', directive: 'advance',
+      checkpointResult: publication, destinationCheckpointResult: publication
+    }, { run, runStep: step }, undefined, transition);
+  }
+
+  async #enterDocsGate(run: Run, step: RunStep, gate: DocsGate, transition: DocsTransition & { proposal: DocDiffProposal }, apply: ApplyLockedDirective) {
+    const scope = { runId: run.id, tenant: run.tenant };
+    const moved = await apply({
+      ...scope, directive: 'advance', origin: 'system',
+      checkpointResult: { kind: 'docs_produced', proposalId: gate.proposalId }, destinationCheckpointResult: gate
+    }, { run, runStep: step }, undefined, transition);
+    const proposal = transition.proposal;
+    if (proposal.manifest.entries.length || gate.declinedHumanIds.length) return moved;
+    if ((await this.#docsItems(run)).some(item => item.status === 'open' || item.status === 'addressed')) return moved;
+    try { await this.#verifyDocsGateBase(moved.run, moved.runStep, proposal); }
+    catch (error) {
+      if (error instanceof OrchestratorError && (error.details as { code?: string })?.code === 'stale_docs_base') return moved;
+      throw error;
+    }
+    return this.#finishDocsGate(moved.run, moved.runStep, this.#docsBinding(moved.runStep, gate, 'skipped_empty', proposal.reviewBaseSha), {
+      reference: { proposalId: gate.proposalId, gateStepId: moved.runStep.id },
+      expectedBlockingIds: [], activity: this.#docsMark(moved.runStep, 'docs_skipped_empty', gate.proposalId)
+    }, apply);
+  }
+
+  async #settleDocsOperation(run: Run, step: RunStep, op: DocsGitOperation, apply: ApplyLockedDirective, reconcile = false) {
+    const docs = this.#requireDocs();
+    const workspace = await docs.workspace(run).catch(() => null);
+    const outcome = workspace ? await docs.git.apply(workspace, op, !reconcile || op.kind === 'agent_apply').catch(() => 'pending' as const) : 'pending';
+    if (outcome === 'pending') {
+      await this.#recordDocsActivity(run, step, 'docs_apply_pending', op.transition.reference?.proposalId);
+      throw this.#docsConflict('docs_apply_pending');
+    }
+    if (outcome === 'not_applied') {
+      const updated = await docs.store.failed(op, this.#docsMark(step, 'docs_apply_failed', op.transition.reference?.proposalId));
+      await this.#emitDocsActivity(run, updated);
+      if (op.kind === 'agent_apply') {
+        return apply({ runId: run.id, tenant: run.tenant, directive: 'fail', origin: 'system', reason: 'docs_update_failed' },
+          { run, runStep: step }, undefined, { activity: this.#docsMark(step, 'docs_update_failed') });
+      }
+      if (reconcile) return { run, runStep: updated };
+      throw new OrchestratorError('persistence_failed', 'Documentation apply failed.', { details: { code: 'docs_apply_failed' } });
+    }
+
+    const transition = { ...op.transition, operationId: op.id };
+    try {
+      return op.kind === 'agent_apply'
+        ? await this.#enterDocsGate(run, step, op.gate, { ...op.transition, operationId: op.id }, apply)
+        : await this.#finishDocsGate(run, step, op.publication, transition, apply);
+    } catch (error) {
+      if ((await docs.store.pending(op))?.id === op.id) {
+        await this.#recordDocsActivity(run, step, 'docs_apply_pending', op.transition.reference?.proposalId).catch(() => undefined);
+      }
+      throw error;
+    }
+  }
+
+  async reconcileDocsOperation(input: DocsScope) {
+    return this.#withRunMutation(input, async apply => {
+      const op = await this.#docs?.store.pending(input);
+      if (!op) return;
+      const run = await this.#loadDocsRun(input);
+      const step = await this.#openRunStep(run);
+      if (!step || op.stepId !== step.id) throw this.#docsConflict('docs_apply_pending');
+      await this.#settleDocsOperation(run, step, op, apply, true);
+    });
+  }
+
+  async #dispatchDocsUpdate(source: DispatchSource, commit: CommitDispatchTransition, signal: AbortSignal): Promise<OrchestratedRunResult> {
+    const { run, runStep: step } = source;
+    if (!step) throw new OrchestratorError('persistence_failed', 'Documentation update has no occurrence.');
+    const scope = { runId: run.id, tenant: run.tenant };
+    const fail = (code: DocsCompactionFailure) =>
+      commit(apply => apply({ ...scope, directive: 'fail', origin: 'system', reason: code }, source, undefined,
+        { activity: this.#docsMark(step, code) }));
+    const docs = this.#docs;
+    const producer = docsProducerSchema.safeParse(step.checkpointResult);
+    if (!docs || !producer.success) return fail('docs_update_failed');
+    const pending = await docs.store.pending(scope);
+    if (pending) {
+      if (pending.stepId !== step.id || pending.kind !== 'agent_apply') throw this.#docsConflict('docs_apply_pending');
+      return commit(apply => this.#settleDocsOperation(run, step, pending, apply, true));
+    }
+    const basis = producer.data.basis;
+    this.#logger?.info?.('Dispatch documentation compaction.', { event: 'docs_update_dispatch', runId: run.id, runStepId: step.id });
+    let context;
+    try {
+      const workspace = await docs.workspace(run);
+      if (workspace.branch !== basis.branch) throw new Error('Wrong producer branch.');
+      await docs.git.requireBase(workspace, basis.baseline);
+      const items = await this.#docsItems(run);
+      const artifact = await this.#specAuthoringDependencies?.artifacts.findByRunAndKind({
+        runId: run.id, kind: run.workKind === 'enhancement' ? 'enhancement_spec' : 'feature_spec'
+      });
+      const specPath = artifact?.tenant === run.tenant && artifact.canonicalRecord === 'file'
+        ? artifact.location : undefined;
+      const evidence = await docs.git.evidence(workspace, basis, specPath);
+      context = { workspace, items, evidence };
+    } catch { return fail('docs_update_failed'); }
+    const { workspace, items, evidence } = context;
+    const unit = this.#unitOfWork;
+    if (!unit) return fail('docs_update_failed');
+    const authored = await authorDocsCompaction({
+      run, basis, workspace, evidence, items, git: docs.git, signal,
+      request: async (attempt, prompt) => {
+        if (signal.aborted || !await this.#dispatchSourceMatches(source)) throw new StaleDispatchError();
+        return unit.run({ ...scope, run, signal, toolPolicyMode: 'read_only', docsUpdate: { stepId: step.id, attempt, prompt, basis } });
+      }
+    });
+    if (signal.aborted || !await this.#dispatchSourceMatches(source)) throw new StaleDispatchError();
+    if ('failure' in authored) return fail(authored.failure);
+    const { changes, declinedHumanIds, agent, manifest, diff } = authored.prepared;
+    return commit(async apply => {
+      try { await docs.git.requireBase(workspace, basis.baseline); }
+      catch {
+        return apply({ ...scope, directive: 'fail', origin: 'system', reason: 'docs_update_failed' },
+          source, undefined, { activity: this.#docsMark(step, 'docs_update_failed') });
+      }
+      const reviewBaseSha = agent?.commit ?? basis.baseline;
+      const proposal: DocDiffProposal = {
+        ...scope, id: randomUUID(), producerStepId: step.id, approvalStepId: basis.approvalStepId, branch: basis.branch,
+        implementationSha: basis.implementationSha, reviewBaseSha, createdAt: this.#repairClock(),
+        manifest, diff, digest: docsDigest(reviewBaseSha, manifest)
+      };
+      const gate: DocsGate = { kind: 'docs_gate', basis: { ...basis, baseline: reviewBaseSha }, declinedHumanIds, proposalId: proposal.id };
+      const transition = {
+        proposal, changes, expectedOpenIds: items.filter(item => item.status === 'open').map(item => item.id),
+        activity: this.#docsMark(step, 'docs_proposal_created', proposal.id)
+      };
+      if (!agent) return this.#enterDocsGate(run, step, gate, transition, apply);
+      const operation: DocsGitOperation = {
+        ...scope, ...agent, kind: 'agent_apply', id: randomUUID(), stepId: step.id, approvalStepId: basis.approvalStepId,
+        branch: basis.branch, parent: basis.baseline, gate, transition
+      };
+      await docs.store.claim(operation);
+      return this.#settleDocsOperation(run, step, operation, apply);
     });
   }
 
@@ -2059,10 +2632,18 @@ export class DefaultOrchestrator implements Orchestrator {
       });
     }
 
-    const commit = (directive: 'revise' | 'advance', decision?: TestingGuidePassDecision) =>
-      apply({ runId: input.runId, tenant: input.tenant, directive, origin: 'human', principal: input.principal,
-        ...(gate === undefined ? {} : { expectedStepId: gate.id }) },
-        gate === undefined ? undefined : { run: input.run, runStep: gate }, decision);
+    const approvalWorkflow = input.request.kind === 'approve' && input.run.currentStep === 'implementation.human_review'
+      ? await this.#requireWorkflow({ kind: 'existing_run', run: input.run }) : undefined;
+    const docsApproval = approvalWorkflow?.transitions['implementation.human_review']?.advance === 'docs.update'
+      ? gate ?? await this.#openRunStep(input.run) : null;
+    const docsProducer = approvalWorkflow?.transitions['implementation.human_review']?.advance === 'docs.update'
+      ? await this.#pinDocsBasis(input.run, docsApproval, input.principal) : undefined;
+    const commit = (directive: 'revise' | 'advance', decision?: TestingGuidePassDecision) => {
+      return apply({ runId: input.runId, tenant: input.tenant, directive, origin: 'human', principal: input.principal,
+        ...(gate === undefined ? {} : { expectedStepId: gate.id }),
+        ...(docsProducer === undefined ? {} : { destinationCheckpointResult: { kind: 'docs_producer', basis: docsProducer } }) },
+        docsProducer === undefined && gate === undefined ? undefined : { run: input.run, runStep: gate ?? docsApproval }, decision);
+    };
 
     if (gate && guide && pass && input.request.kind !== 'approve') {
       const deps = this.#feedbackLifecycleDependencies;

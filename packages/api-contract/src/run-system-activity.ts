@@ -35,7 +35,16 @@ export const ciOutcomeActivityCode = z.enum([
   'repair_integration_conflict', 'repair_target_verification_failed', 'repair_publication_refresh_exhausted', 'repair_candidate_changed',
   'repair_execution_failed', 'repair_no_change', 'repair_push_unverified', 'repair_interrupted', 'repair_pr_merged', 'repair_pr_closed', 'repair_canceled'
 ]);
+export const docsActivitySchema = z.object({
+  ...metadata, kind: z.literal('docs'),
+  code: z.enum(['docs_skipped_empty', 'docs_review_stale_base', 'docs_result_missing', 'docs_result_invalid', 'docs_update_failed',
+    'docs_apply_failed', 'docs_apply_pending', 'docs_proposal_created', 'docs_revised', 'docs_approved']),
+  proposalId: z.string().min(1).optional()
+}).strict();
+export type DocsActivity = z.infer<typeof docsActivitySchema>;
+
 export const runSystemActivitySchema = z.union([
+  docsActivitySchema,
   z.object({ ...metadata, kind: z.literal('integration'), code: integrationActivityCode, ...integration }).strict(),
   z.object({ ...metadata, kind: z.literal('ci_decision'), code: z.enum(['repair_queued', 'repair_disabled', 'repair_budget_exhausted', 'repair_unverified_provenance']), ...ci }).strict(),
   z.object({ ...metadata, kind: z.literal('ci_guidance'), code: z.literal('repair_needs_guidance'), ...ci }).strict(),

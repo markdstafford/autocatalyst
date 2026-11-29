@@ -1,3 +1,4 @@
+import { runDocDiffProposalPath, runDocDiffProposalSchema } from '@autocatalyst/api-contract';
 import {
   runTestingGuideResultsPath, runTestResultsPath, runTestResultsResponseSchema, saveTestingGuideResultsRequestSchema,
   testingGuideResultsSchema, type SaveTestingGuideResultsRequest
@@ -270,16 +271,24 @@ async function handleControlPlaneServiceError(
     case 'active_run_conflict':
       await reply.status(409).send(errorResponse(activeRunConflictErrorCode, error.message, error.details));
       return;
-    case 'persistence_failed':
+    case 'persistence_failed': {
       logServerFault(request, 500, error, error.code);
-      await reply.status(500).send(errorResponse('internal_error', 'An internal server error occurred.'));
+      const docsApply = (error.details as { code?: string } | undefined)?.code === 'docs_apply_failed';
+      await reply.status(500).send(docsApply
+        ? errorResponse('docs_apply_failed', 'Documentation apply failed.')
+        : errorResponse('internal_error', 'An internal server error occurred.'));
       return;
+    }
     case 'invalid_transition':
       await reply.status(400).send(errorResponse('invalid_transition', error.message, error.details));
       return;
     case 'unknown_test_items':
+    case 'invalid_docs_feedback':
     case 'invalid_feedback_anchor':
       await reply.status(422).send(errorResponse(error.code, error.message, error.details));
+      return;
+    case 'feedback_gate_blocked':
+      await reply.status(409).send(errorResponse('feedback_gate_blocked', error.message, error.details));
       return;
     case 'unsupported_pause':
       await reply.status(409).send(errorResponse('unsupported_pause', error.message, error.details));
@@ -292,9 +301,12 @@ async function handleControlPlaneServiceError(
       await reply.status(502).send(response);
       return;
     }
-    case 'conflict':
-      await reply.status(409).send(errorResponse('conflict', error.message, error.details));
+    case 'conflict': {
+      const code = (error.details as { code?: string } | undefined)?.code;
+      const docsCode = code === 'stale_docs_review' || code === 'stale_docs_base' || code === 'docs_apply_pending';
+      await reply.status(409).send(errorResponse(docsCode ? code : 'conflict', error.message, error.details));
       return;
+    }
     default:
       logServerFault(request, 500, error, error.code);
       await reply.status(500).send(errorResponse('internal_error', 'An internal server error occurred.'));
@@ -988,6 +1000,24 @@ export async function registerControlPlaneRoutes(
           await handleControlPlaneServiceError(request, reply, error);
           return;
         }
+        throw error;
+      }
+    });
+
+    protectedApp.get(runDocDiffProposalPath, {
+      preHandler: authorizePreHandler(dependencies.policy, 'run_doc_diff_proposal.read', (request) => ({
+        kind: 'run_doc_diff_proposal', id: (request.params as { id: string }).id, path: runDocDiffProposalPath
+      }))
+    }, async (request, reply) => {
+      const params = runIdParamsSchema.safeParse(request.params);
+      if (!params.success) return sendValidationError(reply, params.error);
+      const principal = requirePrincipalFromRequest(request);
+      try {
+        if (!dependencies.controlPlane.getRunDocDiffProposal) throw new ControlPlaneServiceError('not_found', 'No active documentation proposal.');
+        const proposal = await dependencies.controlPlane.getRunDocDiffProposal({ runId: params.data.id, tenant: principal.tenantId, principal });
+        return reply.status(200).send(runDocDiffProposalSchema.parse(proposal));
+      } catch (error) {
+        if (error instanceof ControlPlaneServiceError) return handleControlPlaneServiceError(request, reply, error);
         throw error;
       }
     });

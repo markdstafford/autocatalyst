@@ -1,3 +1,4 @@
+import type { DocsTransition } from './docs-review.js';
 import type { CreateRunInput, JsonValue, NonModelPrincipal, Run, RunStep, TestingGuideResult, TrackedIssue } from '@autocatalyst/api-contract';
 
 import { RunTransitionConflictError, type LifecycleRunStepInput, type TestingGuidePassDecision, type RunRepository } from './domain-repositories.js';
@@ -57,11 +58,12 @@ export interface ApplyRunDirectiveInput {
   readonly source?: Run;
   readonly sourceRunStepId?: string;
   readonly testingGuideDecision?: TestingGuidePassDecision;
+  readonly docsTransition?: DocsTransition;
   readonly checkpointResult?: JsonValue;
   readonly destinationCheckpointResult?: JsonValue;
   readonly reason?: string;
   readonly refreshPublication?: true;
-  readonly publicationProvenance?: { readonly pullRequestId: string; readonly headSha: string };
+  readonly publicationProvenance?: { readonly pullRequestId: string; readonly headSha: string; readonly expectedHeadSha?: string };
   readonly clock?: () => string;
 }
 
@@ -162,6 +164,7 @@ export async function applyRunDirective(input: ApplyRunDirectiveInput): Promise<
       runStep: buildEntryRunStep(step, now(input.clock)),
       ...(input.sourceRunStepId !== undefined ? { sourceRunStepId: input.sourceRunStepId }
         : sourceRunStep !== null ? { sourceRunStepId: sourceRunStep.id } : {}),
+      ...(input.docsTransition === undefined ? {} : { docsTransition: input.docsTransition }),
       ...(input.testingGuideDecision !== undefined ? { testingGuideDecision: input.testingGuideDecision } : {}),
       ...(input.publicationProvenance !== undefined ? { publicationProvenance: input.publicationProvenance } : {}),
       ...(input.checkpointResult !== undefined ? { checkpointResult: input.checkpointResult } : {}),

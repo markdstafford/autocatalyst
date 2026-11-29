@@ -1,3 +1,4 @@
+import { docsProducerSchema } from './docs-review.js';
 import type { Run, RunStep } from '@autocatalyst/api-contract';
 
 import { publicationRecoveryStep } from './pr-publication.js';
@@ -98,6 +99,11 @@ const START_OVER_PLAN = (reDispatchStep: string): RecoveryPlan => ({
  * - omitted, pre-commit failure: start over at the phase's first step.
  */
 export function resolveRecoveryPlan(input: ResolveRecoveryPlanInput): RecoveryPlan {
+  if (input.stoppedStep.step === 'docs.update' && docsProducerSchema.safeParse(input.stoppedStep.checkpointResult).success) {
+    return input.explicitMode === 'start_over'
+      ? { mode: 'start_over', reDispatchStep: 'implementation.human_review', baseKind: 'run_branch', existingWorkspaceBehavior: 'keep' }
+      : RESUME_PLAN('docs.update');
+  }
   const definition = getRunStepDefinition(input.stoppedStep.step);
   const phase = definition?.phase ?? null;
   const firstStep = phaseFirstStep(phase);

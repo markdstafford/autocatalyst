@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { docsReviewReferenceSchema } from './docs-review.js';
 import { feedbackAnchorSchema } from './domain-value-objects.js';
 import { feedbackTargetSchema } from './feedback.js';
 import { runSchema } from './run.js';
@@ -10,10 +11,12 @@ export const createRunReplySuccessStatusCode = 200 as const;
 export const runReplyRequestSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('approve'),
+    docsReview: docsReviewReferenceSchema.optional(),
     body: z.string().min(1).optional()
   }).strict(),
   z.object({
     kind: z.literal('feedback'),
+    docsReview: docsReviewReferenceSchema.optional(),
     title: z.string().min(1),
     body: z.string().min(1),
     anchor: feedbackAnchorSchema.optional()
@@ -27,7 +30,8 @@ export const runReplyRequestSchema = z.discriminatedUnion('kind', [
   // comments already raised rather than creating a new item, so the reply response classifies the
   // directive as `revise` with no `createdFeedbackId`.
   z.object({
-    kind: z.literal('request_changes')
+    kind: z.literal('request_changes'),
+    docsReview: docsReviewReferenceSchema.optional()
   }).strict()
 ]);
 

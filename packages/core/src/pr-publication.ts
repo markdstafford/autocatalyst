@@ -25,7 +25,7 @@ export type PublicationIntegration =
   | { readonly kind: 'workspace_unavailable' };
 
 export interface PublicationGitPort {
-  integrate(input: PublicationWorkspace): Promise<PublicationIntegration>;
+  integrate(input: PublicationWorkspace, expectedSource?: string): Promise<PublicationIntegration>;
   readTarget(input: PublicationWorkspace): Promise<string | null>;
   readSource(input: PublicationWorkspace): Promise<string | null>;
   readCandidate(input: PublicationWorkspace): Promise<string | null>;
@@ -123,6 +123,7 @@ export function publicationEpoch(steps: readonly RunStep[]): { count: number; so
   for (let i = 0; i < ordered.length; i++) {
     const step = ordered[i]!;
     const checkpoint = fields(step.checkpointResult);
+    if (step.step === 'docs.human_review' && checkpoint['kind'] === 'docs_publication') break;
     if (checkpoint['kind'] === 'publication_recovery_epoch') reset = true;
     if (step.step === 'failed' && ordered[i - 1]?.step === 'pr.finalize') {
       const stopped = ordered[i + 1];

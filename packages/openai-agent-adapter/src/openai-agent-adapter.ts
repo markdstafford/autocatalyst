@@ -1,3 +1,4 @@
+import { DOCS_UPDATE_SCHEMA_ID } from '@autocatalyst/api-contract';
 import { createTestingGuideTools } from './testing-guide-tools.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -1053,7 +1054,7 @@ function defaultRunAgentSession(input: OpenAIRunSessionInput): OpenAIRunOutcome 
   const capabilities = hasRuntimeSkills
     ? [
         sdkFilesystem(),
-        sdkShell(),
+        ...(input.structuredResult?.capture.schemaId === DOCS_UPDATE_SCHEMA_ID ? [] : [sdkShell()]),
         sdkCompaction(),
         sdkSkills({ skills: input.skillDescriptors.map((s) => ({ ...s })) })
       ]
@@ -1309,10 +1310,11 @@ export function createOpenAIAgentAdapter(
       }
       const reviewedSpec = isReviewedSpecCapture(input.structuredResultCapture);
       const testingGuide = isTestingGuideCapture(input.structuredResultCapture);
-      if (testingGuide) {
+      const docsCompaction = input.structuredResultCapture?.schemaId === DOCS_UPDATE_SCHEMA_ID;
+      if (testingGuide || docsCompaction) {
         const tools = input.runInput.environment.toolPolicy.allowedTools;
         if (tools.length !== 3 || !['Read', 'Glob', 'Grep'].every(tool => tools.includes(tool))) {
-          throw new UnsupportedProviderCapabilityError('tool_policy_unsupported', 'Testing guide requires Read, Glob, and Grep only.');
+          throw new UnsupportedProviderCapabilityError('tool_policy_unsupported', 'This step requires Read, Glob, and Grep only.');
         }
       }
       const openAIOutputTypeStructuredResult = shouldUseOpenAIOutputType(structuredResult, input.telemetryContext.role)
@@ -1399,7 +1401,7 @@ export function createOpenAIAgentAdapter(
         sandboxHandle = await sandboxClientFactory({
           workspace,
           snapshot,
-          ...(reviewedSpec || testingGuide ? { workspaceReadOnly: true } : {}),
+          ...(reviewedSpec || testingGuide || docsCompaction ? { workspaceReadOnly: true } : {}),
           environment: safeEnvironment,
           telemetryContext: input.telemetryContext,
           skillMounts: skillMaterialization.mounts
@@ -1466,7 +1468,7 @@ export function createOpenAIAgentAdapter(
       });
 
       const inferenceMapping = mapInferenceSettings(input.profile);
-      const tools = testingGuide ? createTestingGuideTools(workspace.repoRoot)
+      const tools = testingGuide || docsCompaction ? createTestingGuideTools(workspace.repoRoot)
         : reviewedSpec && input.telemetryContext.role === 'reviewer' ? [] : createProgressTools();
 
       // The manifest the run driver hands to the SandboxAgent mirrors the one the
@@ -1478,7 +1480,7 @@ export function createOpenAIAgentAdapter(
         workspace,
         safeEnvironment,
         skillMaterialization.mounts,
-        reviewedSpec || testingGuide || input.telemetryContext.role === 'reviewer'
+        reviewedSpec || testingGuide || docsCompaction || input.telemetryContext.role === 'reviewer'
       );
       const runManifest = sandboxHandle.manifest ?? manifest;
 

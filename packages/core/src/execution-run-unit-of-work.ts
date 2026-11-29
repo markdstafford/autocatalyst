@@ -195,9 +195,11 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
         : { mode: 'agent' as const };
 
       const privateSpecResult = (input as RunRoleWorkInput).specReview !== undefined;
+      const docsUpdate = input.run.currentStep === 'docs.update';
+      const privateResult = privateSpecResult || docsUpdate;
       const reviewed = options.reviewedAttempt?.(context);
       const guideAuthor = input.run.currentStep === 'implementation.testing_guide';
-      if (modeResolution.mode === 'direct' && (privateSpecResult || reviewed || guideAuthor || input.run.currentStep === 'pr.finalize')) {
+      if (modeResolution.mode === 'direct' && (privateSpecResult || reviewed || guideAuthor || docsUpdate || input.run.currentStep === 'pr.finalize')) {
         return { workResult: { directive: 'fail', reason: 'route_mode_mismatch' } };
       }
       if (modeResolution.mode === 'direct') {
@@ -339,7 +341,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
       let fallback = false;
       let fallbackFrom: string | undefined;
       let attemptId: string | undefined;
-      const freshOnly = guideAuthor || input.run.currentStep === 'pr.finalize';
+      const freshOnly = guideAuthor || docsUpdate || input.run.currentStep === 'pr.finalize';
       let nativeMode: NativeConversationTurn['mode'] | undefined;
       const finish = async (accepted: boolean, checkpoint?: JsonValue, beforeLaunch?: boolean, refusal?: NativeResumeRefusalReason) => {
         if (attemptId && reviewed) await reviewed.finish({ attemptId, accepted: accepted && !signal?.aborted,
@@ -369,7 +371,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
             : { nativeConversation: { mode: 'fresh_only', verifiedNonPersistence: false } as const }
           : {}),
           ...(privateSpecResult && retriesUsed > 0 ? { transportRetry: retriesUsed } : {}) });
-        const tapped = onEvent === undefined || privateSpecResult
+        const tapped = onEvent === undefined || privateResult
           ? events
           : (async function* () {
               for await (const event of events) {
@@ -385,7 +387,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
           consumeResult = await consumeRunnerEvents({
             eventsStore,
             events: tapped,
-            ...(privateSpecResult ? { privateSpecResult: true } : {}),
+            ...(privateResult ? { privateSpecResult: true } : {}),
             runId: input.runId,
             tenant: input.tenant
           });

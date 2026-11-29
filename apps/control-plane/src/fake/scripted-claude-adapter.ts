@@ -29,6 +29,7 @@ export const scriptedClaudeAdapterKey = buildProviderAdapterKey(claudeProviderKi
 
 export interface ScriptedClaudeAdapterDependencies {
   readonly paths: FakeStatePaths;
+  readonly docsResult?: (input: { runId: string; stepId: string; attempt: number }) => unknown;
   readonly logger?: ClaudeAgentAdapterLogger;
   /** Resolve the tracked issue number for a run when it is not in the task inputs. */
   readonly isStillRunning?: (runId: string, step: string) => Promise<boolean>;
@@ -127,7 +128,12 @@ export function createScriptedClaudeAdapter(deps: ScriptedClaudeAdapterDependenc
         ...(issueNumber !== undefined ? { issueNumber } : {}),
         ...(specAuthorPass !== undefined ? { specAuthorPass } : {})
       };
-      const events = failed ? scriptedPrelude(step) : buildScriptedSessionEvents(selection);
+      const docsStepId = taskInputs?.['docsStepId'];
+      const docsAttempt = taskInputs?.['docsAttempt'];
+      const docs = step === 'docs.update' && typeof docsStepId === 'string' && typeof docsAttempt === 'number'
+        ? () => deps.docsResult ? deps.docsResult({ runId, stepId: docsStepId, attempt: docsAttempt })
+          : { agentEdits: [], humanEdits: [], dispositions: [] } : undefined;
+      const events = failed ? scriptedPrelude(step) : buildScriptedSessionEvents(selection, docs);
       const base = createClaudeAgentAdapter({
         ...(deps.logger !== undefined ? { logger: deps.logger } : {}),
         launchClaudeSession: launchScript({

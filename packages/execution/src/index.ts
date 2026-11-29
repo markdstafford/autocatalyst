@@ -43,6 +43,7 @@ export {
   IMPLEMENTER_DISPOSITIONS_SCHEMA_ID,
   PR_FINALIZE_SCHEMA_ID,
   createTestingGuideResultContract,
+  createDocsUpdateResultContract,
   SYSTEM_SPEC_AUTHOR_SPECCED_BY,
   stampSpecAuthorResultIdentity,
   type StepResultContractDefinition,

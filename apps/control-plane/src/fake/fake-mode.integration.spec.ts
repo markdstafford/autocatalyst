@@ -11,7 +11,7 @@ import { asInternalSqliteDatabase, createDrizzleDomainRepositories, createSqlite
 import { readControlPlaneAppConfig } from '../config.js';
 import { createControlPlaneServer, type ControlPlaneServerOptions } from '../server.js';
 import { createControlPlaneClient } from '@autocatalyst/sdk';
-import { DefaultOrchestrator, InMemoryRunEventBus, RunDispatchQueue, type ControlPlaneService } from '@autocatalyst/core';
+import { runWorkflows, DefaultOrchestrator, InMemoryRunEventBus, RunDispatchQueue, type ControlPlaneService } from '@autocatalyst/core';
 import { readLaunchCounter } from './launch-context.js';
 import * as scriptedResults from './scripted-results.js';
 import * as scriptedLaunch from './scripted-launch.js';
@@ -29,6 +29,7 @@ import {
   SPEC_REVISION_INSERT
 } from './constants.js';
 import { failureFile, pullRequestStateFile, resolveFakeStatePaths } from './paths.js';
+import { createScriptedCodeHostExecuteGh } from './scripted-gh.js';
 
 const AUTH = { authorization: 'Bearer fake-mode-token' } as const;
 
@@ -46,8 +47,8 @@ afterEach(async () => {
   }
 });
 
-async function startFakeServer(extra: Partial<ControlPlaneServerOptions> = {}): Promise<Harness> {
-  const stateDir = await mkdtemp(join(tmpdir(), 'ac-fake-'));
+async function startFakeServer(extra: Partial<ControlPlaneServerOptions> = {}, existingStateDir?: string): Promise<Harness> {
+  const stateDir = existingStateDir ?? await mkdtemp(join(tmpdir(), 'ac-fake-'));
   const config = readControlPlaneAppConfig(['--fake-mode', '--fake-state-dir', stateDir], {});
   const app = await createControlPlaneServer({ ...config, ...extra });
   const harness: Harness = { app, stateDir };
@@ -700,4 +701,360 @@ describe('testing guide fake-mode wiring without a listening socket', () => {
       transition.mockRestore();
     }
   }, 30_000);
+});
+
+const docsWorkflow: NonNullable<ControlPlaneServerOptions['workflowResolver']> = () => {
+  const builtin = runWorkflows.feature;
+  const i = builtin.steps.indexOf('pr.finalize');
+  return {
+    ...builtin,
+    phases: [...builtin.phases.slice(0, -1), { id: 'docs', label: 'Docs' }, builtin.phases.at(-1)!],
+    steps: [...builtin.steps.slice(0, i), 'docs.update', 'docs.human_review', ...builtin.steps.slice(i)],
+    transitions: {
+      ...builtin.transitions,
+      'implementation.human_review': { ...builtin.transitions['implementation.human_review'], advance: 'docs.update' },
+      'docs.update': { advance: 'docs.human_review' },
+      'docs.human_review': { advance: 'pr.finalize', revise: 'docs.update' },
+      'pr.human_review': { ...builtin.transitions['pr.human_review'], revise: 'implementation.build' }
+    }
+  };
+};
+
+async function docsWorkspace(stateDir: string, runId: string) {
+  const db = createSqliteDatabase({ path: resolveFakeStatePaths(stateDir).databasePath });
+  try {
+    const repo = await createDrizzleDomainRepositories(db).runWorkspaceMetadata.findByRunId(runId);
+    if (!repo) throw new Error('Missing fixture workspace');
+    const runGit = promisify(execFile);
+    const git = (...args: string[]) => runGit('git', args, { cwd: repo.workspaceRepoRoot });
+    return { git, root: repo.workspaceRepoRoot };
+  } finally { db.close(); }
+}
+
+async function startDocsImplementation(app: FastifyInstance) {
+  const id = await startRunFromIssue(app, await createSecretAndProject(app), 1);
+  await waitForStep(app, id, 'spec.human_review');
+  await approve(app, id);
+  await waitForStep(app, id, 'implementation.human_review');
+  await approve(app, id);
+  return id;
+}
+
+describe('opt-in documentation review', () => {
+  it('applies agent edits, reconciles stale review bases, and publishes a second approved pass to the same PR', async () => {
+    const used = new Map<string, number>();
+    const agentPath = 'context-agent/docs-fixture.md';
+    const humanPath = 'context-human/concepts/docs-fixture.md';
+    const { app, stateDir } = await startFakeServer({
+      workflowResolver: docsWorkflow,
+      fakeDocsResult({ stepId }) {
+        if (!used.has(stepId)) used.set(stepId, used.size + 1);
+        const pass = used.get(stepId);
+        return {
+          agentEdits: pass === 1 ? [{ path: agentPath, operation: 'add', text: 'Agent context\n' }] : [],
+          humanEdits: [{ path: humanPath, operation: pass === 1 ? 'add' : 'replace', text: `Reviewed docs ${pass}\n` }],
+          dispositions: []
+        };
+      }
+    });
+    const client = sdkFor(app);
+    const id = await startDocsImplementation(app);
+    await waitForStep(app, id, 'docs.human_review');
+    const first = await client.getRunDocDiffProposal(id);
+    const { git, root } = await docsWorkspace(stateDir, id);
+    expect(await readFile(join(root, agentPath), 'utf8')).toBe('Agent context\n');
+    await expect(access(join(root, humanPath))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(first.files).toEqual([{ path: humanPath, operation: 'add' }]);
+    expect(first.diff).toContain('+Reviewed docs 1');
+    expect(first.diff).not.toContain(agentPath);
+
+    // Drift is unrelated to the manifest. The exact branch head still matters.
+    await git('commit', '--allow-empty', '-m', 'Operator drift fixture');
+    await expect(client.replyToRun(id, { kind: 'approve', docsReview: first.docsReview })).rejects.toMatchObject({ status: 409 });
+    expect(await client.getRunDocDiffProposal(id)).toEqual(first);
+    expect((await client.listRunSteps(id)).steps.find(step => step.id === first.docsReview.gateStepId)?.systemActivity)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ code: 'docs_review_stale_base', proposalId: first.docsReview.proposalId })]));
+    await git('reset', '--keep', first.reviewBaseRevision);
+    const outcomes = await Promise.allSettled([
+      client.replyToRun(id, { kind: 'approve', docsReview: first.docsReview }),
+      client.replyToRun(id, { kind: 'approve', docsReview: first.docsReview })
+    ]);
+    expect(outcomes.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    await waitForStep(app, id, 'pr.human_review');
+    const firstPr = await client.getRunPullRequest(id);
+    const firstHead = (await git('rev-parse', 'HEAD')).stdout.trim();
+    expect(await readFile(join(root, humanPath), 'utf8')).toBe('Reviewed docs 1\n');
+
+    expect((await client.replyToRun(id, { kind: 'feedback', title: 'Follow up', body: 'Revise the implementation.' })).run.currentStep)
+      .toBe('implementation.build');
+    await waitForStep(app, id, 'implementation.human_review');
+    await writeFile(join(root, 'second-pass-code.txt'), 'New implementation for review.\n');
+    await git('add', 'second-pass-code.txt');
+    await git('commit', '-m', 'Second implementation fixture');
+    await approve(app, id);
+    await waitForStep(app, id, 'docs.human_review');
+    const second = await client.getRunDocDiffProposal(id);
+    expect(second.producerStepId).not.toBe(first.producerStepId);
+    expect(second.implementationRevision).not.toBe(first.implementationRevision);
+    expect((await git('show', `${second.implementationRevision}:second-pass-code.txt`)).stdout).toBe('New implementation for review.\n');
+    const history = (await client.listRunSteps(id)).steps;
+    const secondGate = history.find(step => step.id === second.docsReview.gateStepId);
+    expect(secondGate?.checkpointResult).toMatchObject({ basis: { comparisonSha: firstHead } });
+    expect(history.filter(step => step.step === 'pr.finalize')).toHaveLength(1);
+    await expect(client.replyToRun(id, { kind: 'approve', docsReview: first.docsReview })).rejects.toMatchObject({ status: 409 });
+    await client.replyToRun(id, { kind: 'approve', docsReview: second.docsReview });
+    await waitForStep(app, id, 'pr.human_review');
+    expect((await client.getRunPullRequest(id)).pullRequest.id).toBe(firstPr.pullRequest.id);
+    expect(await readFile(join(root, humanPath), 'utf8')).toBe('Reviewed docs 2\n');
+    expect((await git('show', 'HEAD:second-pass-code.txt')).stdout).toBe('New implementation for review.\n');
+  }, 45_000);
+
+  it('repairs failed CI on the same PR through fresh finalization and review without a docs binding', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'ac-fake-'));
+    const paths = resolveFakeStatePaths(stateDir);
+    const scriptedGh = createScriptedCodeHostExecuteGh(paths);
+    const humanPath = 'context-human/concepts/reviewed.md';
+    const compact = vi.fn(() => ({
+      agentEdits: [],
+      humanEdits: [{ path: humanPath, operation: 'add', text: 'Approved docs.\n' }],
+      dispositions: []
+    }));
+    const checkState: { failedHead?: string } = {};
+    const { app } = await startFakeServer({
+      workflowResolver: docsWorkflow,
+      fakeDocsResult: compact,
+      fakeCiRepair: true,
+      codeHost: {
+        async executeGh(input) {
+          if (input.args[0] !== 'api' || input.args[1] !== 'graphql') return scriptedGh(input);
+          const oid = input.args.find(arg => arg.startsWith('oid='))?.slice(4);
+          const nodes = checkState.failedHead !== undefined && oid === checkState.failedHead ? [{
+            __typename: 'StatusContext', id: 'required_tests', context: 'Tests', state: 'FAILURE',
+            createdAt: '2026-11-25T00:00:00Z', isRequired: true
+          }] : [];
+          return { truncated: false, stdout: JSON.stringify({
+            data: { repository: { object: { oid, statusCheckRollup: { contexts: {
+              nodes, totalCount: nodes.length, pageInfo: { hasNextPage: false, endCursor: null }
+            } } } } }
+          }) };
+        }
+      }
+    }, stateDir);
+    const client = sdkFor(app);
+    const id = await startDocsImplementation(app);
+    await waitForStep(app, id, 'docs.human_review');
+    const proposal = await client.getRunDocDiffProposal(id);
+    await client.replyToRun(id, { kind: 'approve', docsReview: proposal.docsReview });
+    await waitForStep(app, id, 'pr.human_review');
+    const { pullRequest: firstPr } = await client.getRunPullRequest(id);
+    const { git } = await docsWorkspace(stateDir, id);
+    const failedHead = (await git('rev-parse', 'HEAD')).stdout.trim();
+    checkState.failedHead = failedHead;
+    const { steps: before } = await client.listRunSteps(id);
+    expect(before.find(step => step.id === proposal.docsReview.gateStepId)?.checkpointResult).toMatchObject({
+      kind: 'docs_publication', ...proposal.docsReview
+    });
+    const firstGate = before.at(-1)!;
+    expect(firstGate.step).toBe('pr.human_review');
+
+    // The scripted implementation need not change the tree: the fix landed on main.
+    const runGit = promisify(execFile);
+    const targetGit = (...args: string[]) => runGit('git', args, { cwd: paths.hostClone });
+    await writeFile(join(paths.hostClone, 'ci-fix.txt'), 'Required fix on main.\n');
+    await targetGit('add', 'ci-fix.txt');
+    await targetGit('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', 'commit', '-m', 'fix: repair CI');
+    await targetGit('push', 'origin', 'main');
+    await client.reconcilePullRequests();
+    await vi.waitFor(async () => {
+      const latest = (await client.listRunSteps(id)).steps.at(-1);
+      expect(latest?.step).toBe('pr.human_review');
+      expect(latest?.id).not.toBe(firstGate.id);
+    }, { timeout: 10_000 });
+
+    const { steps } = await client.listRunSteps(id);
+    const repairSteps = steps.filter(step => step.occurrence.index > firstGate.occurrence.index);
+    expect(repairSteps.map(step => step.step)).toEqual(['implementation.build', 'pr.finalize', 'pr.human_review']);
+    expect(await client.getRun(id)).toMatchObject({ currentStep: 'pr.human_review', waitingOn: 'human' });
+    expect(compact).toHaveBeenCalledTimes(1);
+    const { pullRequest: repairedPr } = await client.getRunPullRequest(id);
+    expect(repairedPr).toMatchObject({ id: firstPr.id, number: firstPr.number, branch: firstPr.branch, state: 'open' });
+    const repairedHead = (await git('--git-dir', paths.fixtureRemote, 'rev-parse', `refs/heads/${firstPr.branch}`)).stdout.trim();
+    expect(repairedHead).not.toBe(failedHead);
+    expect(repairSteps[1]?.checkpointResult).toMatchObject({
+      kind: 'pull_request_finalize', directive: 'advance',
+      attestation: { reviewOccurrenceId: repairSteps[1]?.id, publishSha: repairedHead }
+    });
+    expect(repairSteps[1]?.checkpointResult).not.toHaveProperty('docsPublication');
+    expect(repairSteps.flatMap(step => step.systemActivity ?? []).map(activity => activity.code)).toEqual(['repair_pushed']);
+    expect((await git('show', `${repairedHead}:ci-fix.txt`)).stdout).toBe('Required fix on main.\n');
+    expect((await git('show', `${repairedHead}:${humanPath}`)).stdout).toBe('Approved docs.\n');
+  }, 45_000);
+
+  it.each([
+    ['empty', { agentEdits: [], humanEdits: [], dispositions: [] }, 'pr.human_review', 'docs_skipped_empty'],
+    ['missing', undefined, 'failed', 'docs_result_missing'],
+    ['invalid', { agentEdits: [], humanEdits: [] }, 'failed', 'docs_result_invalid']
+  ] as const)('distinguishes a %s result in durable run history', async (_kind, result, step, code) => {
+    const { app, stateDir } = await startFakeServer({ workflowResolver: docsWorkflow, fakeDocsResult: () => result });
+    const client = sdkFor(app);
+    const id = await startDocsImplementation(app);
+    await waitForStep(app, id, step);
+    const history = (await client.listRunSteps(id)).steps;
+    const activity = history.flatMap(entry => entry.systemActivity ?? []);
+    expect(activity).toContainEqual(expect.objectContaining({ kind: 'docs', code }));
+    if (step === 'failed') {
+      expect((await client.getRun(id)).failureReason).toBe(code);
+      expect(activity.some(entry => entry.code === 'docs_skipped_empty')).toBe(false);
+    }
+    await expect(client.getRunDocDiffProposal(id)).rejects.toMatchObject({ status: 404 });
+    if (step === 'pr.human_review') {
+      await app.close();
+      const restarted = await startFakeServer({ workflowResolver: docsWorkflow }, stateDir);
+      const after = await sdkFor(restarted.app).listRunSteps(id);
+      expect(after.steps.flatMap(entry => entry.systemActivity ?? [])).toContainEqual(activity.find(entry => entry.code === code));
+    }
+  }, 45_000);
+});
+
+describe('docs review recovery and feedback', () => {
+  it.each(['restore', 'keep'])('parks a drifting host-only empty skip across restart (%s)', async remediation => {
+    const { app, stateDir } = await startFakeServer({ workflowResolver: docsWorkflow, fakeDocsResult: () => ({
+      agentEdits: [{ path: 'context-agent/new.md', operation: 'add', text: 'Maintainer context\n' }],
+      humanEdits: [], dispositions: []
+    }) });
+    const record = DrizzleRunRepository.prototype.recordRunStepTransition;
+    const spy = vi.spyOn(DrizzleRunRepository.prototype, 'recordRunStepTransition').mockImplementation(async function (
+      this: DrizzleRunRepository, input
+    ) {
+      const result = await record.call(this, input);
+      if (input.expectedStep === 'docs.update' && input.currentStep === 'docs.human_review') {
+        const { git } = await docsWorkspace(stateDir, input.runId);
+        await git('commit', '--allow-empty', '-m', 'Drift before host-only skip');
+      }
+      return result;
+    });
+    try {
+      const id = await startDocsImplementation(app);
+      const client = sdkFor(app);
+      await vi.waitFor(async () => {
+        const history = await client.listRunSteps(id);
+        expect(history.steps.flatMap(step => step.systemActivity ?? [])).toContainEqual(expect.objectContaining({ code: 'docs_review_stale_base' }));
+      }, { timeout: 10_000 });
+      const proposal = await client.getRunDocDiffProposal(id);
+      expect(proposal.diff).toBe('');
+      const { git, root } = await docsWorkspace(stateDir, id);
+      const drift = (await git('rev-parse', 'HEAD')).stdout.trim();
+      expect(drift).not.toBe(proposal.reviewBaseRevision);
+      await app.close();
+      const restarted = await startFakeServer({ workflowResolver: docsWorkflow }, stateDir);
+      const after = sdkFor(restarted.app);
+      expect(await after.getRunDocDiffProposal(id)).toEqual(proposal);
+      expect(await readFile(join(root, 'context-agent/new.md'), 'utf8')).toBe('Maintainer context\n');
+      const history = await after.listRunSteps(id);
+      expect(history.steps.some(step => step.step === 'pr.finalize' || step.step === 'failed')).toBe(false);
+      expect(history.steps.flatMap(step => step.systemActivity ?? []).some(entry => entry.code === 'docs_skipped_empty')).toBe(false);
+
+      if (remediation === 'restore') {
+        await git('reset', '--keep', proposal.reviewBaseRevision);
+        await new Promise(resolve => setTimeout(resolve, 150));
+        expect((await after.getRun(id)).currentStep).toBe('docs.human_review');
+        await after.replyToRun(id, { kind: 'approve', docsReview: proposal.docsReview });
+        await waitForStep(restarted.app, id, 'pr.human_review');
+        expect((await after.listRunSteps(id)).steps.flatMap(entry => entry.systemActivity ?? []))
+          .not.toContainEqual(expect.objectContaining({ code: 'docs_skipped_empty' }));
+        return;
+      }
+      const comment = await after.createRunFeedback(id, { target: 'docs', docsReview: proposal.docsReview,
+        title: 'Review comments', body: 'Keep this proposal active.' });
+      await expect(after.replyToRun(id, { kind: 'request_changes', docsReview: proposal.docsReview })).rejects.toMatchObject({ status: 409, response: { error: { code: 'stale_docs_base' } } });
+      expect((await after.listRunFeedback(id)).feedback.find(item => item.id === comment.id)?.status).toBe('open');
+      expect((await git('rev-parse', 'HEAD')).stdout.trim()).toBe(drift);
+
+      // Preserve the different clean head by returning through implementation approval.
+      spy.mockRestore();
+      expect((await after.setRunStep(id, { step: 'implementation.human_review' })).run.currentStep).toBe('implementation.human_review');
+      await expect(after.getRunDocDiffProposal(id)).rejects.toMatchObject({ status: 404 });
+      await expect(after.replyToRun(id, { kind: 'approve', docsReview: proposal.docsReview })).rejects.toMatchObject({ status: 409, response: { error: { code: 'stale_docs_review' } } });
+      expect((await git('rev-parse', 'HEAD')).stdout.trim()).toBe(drift);
+    } finally { spy.mockRestore(); }
+  }, 35_000);
+
+  it('pauses on a new decline even with no human edits and sends an originator reopen to a fresh producer', async () => {
+    const fixture: { feedbackId?: string } = {};
+    let reopened = false;
+    const { app } = await startFakeServer({ workflowResolver: docsWorkflow, fakeDocsResult: () => ({
+      agentEdits: [],
+      humanEdits: fixture.feedbackId ? [] : [{ path: 'context-human/spec.md', operation: 'add', text: 'Proposed overview\n' }],
+      dispositions: fixture.feedbackId ? [{
+        feedbackId: fixture.feedbackId, ...(reopened ? { status: 'fixed', summary: 'Updated the planned wording.' }
+          : { status: 'declined', reason: 'The wording does not describe this change.' })
+      }] : []
+    }) });
+    const id = await startDocsImplementation(app);
+    const client = sdkFor(app);
+    await waitForStep(app, id, 'docs.human_review');
+    const first = await client.getRunDocDiffProposal(id);
+    await expect(client.replyToRun(id, { kind: 'request_changes', docsReview: first.docsReview })).rejects.toMatchObject({ status: 409 });
+    const item = await client.createRunFeedback(id, {
+      target: 'docs', docsReview: first.docsReview, title: 'Review overview', body: 'Adjust the wording.'
+    });
+    fixture.feedbackId = item.id;
+    expect(await client.getRunDocDiffProposal(id)).toEqual(first);
+    const revised = await client.replyToRun(id, { kind: 'request_changes', docsReview: first.docsReview });
+    expect(revised.classification).toEqual({ directive: 'revise', target: 'docs' });
+    await waitForStep(app, id, 'docs.human_review');
+    const empty = await client.getRunDocDiffProposal(id);
+    expect(empty.docsReview).not.toEqual(first.docsReview);
+    expect(empty.implementationRevision).toBe(first.implementationRevision);
+    expect(empty.files).toEqual([]);
+    const declined = (await client.listRunFeedback(id)).feedback.find(entry => entry.id === item.id);
+    expect(declined?.status).toBe('wont_fix');
+    expect(declined?.thread.at(-1)?.body).toBe('The wording does not describe this change.');
+    reopened = true;
+    expect((await client.updateRunFeedback(id, item.id, {
+      status: 'open', body: 'Still needed.', docsReview: empty.docsReview
+    })).status).toBe('open');
+    await waitForStep(app, id, 'docs.human_review');
+    const current = await client.getRunDocDiffProposal(id);
+    expect(current.docsReview).not.toEqual(empty.docsReview);
+    expect((await client.listRunFeedback(id)).feedback.find(entry => entry.id === item.id)?.status).toBe('addressed');
+    await client.replyToRun(id, { kind: 'approve', docsReview: current.docsReview });
+    await waitForStep(app, id, 'pr.human_review');
+    expect((await client.listRunFeedback(id)).feedback.find(entry => entry.id === item.id)?.status).toBe('resolved');
+  }, 35_000);
+
+  it('settles a human apply interrupted after Git updated without authorizing a second writer', async () => {
+    const { app, stateDir } = await startFakeServer({ workflowResolver: docsWorkflow, fakeDocsResult: () => ({
+      agentEdits: [], humanEdits: [{ path: 'context-human/spec.md', operation: 'add', text: 'Approved overview\n' }],
+      dispositions: []
+    }) });
+    const id = await startDocsImplementation(app);
+    await waitForStep(app, id, 'docs.human_review');
+    const client = sdkFor(app);
+    const proposal = await client.getRunDocDiffProposal(id);
+    const record = DrizzleRunRepository.prototype.recordRunStepTransition;
+    const spy = vi.spyOn(DrizzleRunRepository.prototype, 'recordRunStepTransition').mockImplementation(async function (
+      this: DrizzleRunRepository, input
+    ) {
+      if (input.expectedStep === 'docs.human_review' && input.currentStep === 'pr.finalize') throw new Error('Test interruption.');
+      return record.call(this, input);
+    });
+    try {
+      await expect(client.replyToRun(id, { kind: 'approve', docsReview: proposal.docsReview })).rejects.toMatchObject({ status: 500 });
+      const { git } = await docsWorkspace(stateDir, id);
+      const applied = (await git('rev-parse', 'HEAD')).stdout.trim();
+      expect(applied).not.toBe(proposal.reviewBaseRevision);
+      expect(await client.getRunDocDiffProposal(id)).toEqual(proposal);
+      await expect(client.cancelRun(id)).rejects.toMatchObject({ status: 409, response: { error: { code: 'docs_apply_pending' } } });
+      await expect(client.replyToRun(id, { kind: 'approve', docsReview: proposal.docsReview })).rejects.toMatchObject({ status: 409, response: { error: { code: 'docs_apply_pending' } } });
+      spy.mockRestore();
+      await app.close();
+      const restarted = await startFakeServer({ workflowResolver: docsWorkflow }, stateDir);
+      await waitForStep(restarted.app, id, 'pr.human_review');
+      const after = sdkFor(restarted.app);
+      expect((await git('log', '--format=%s')).stdout.match(/docs: Apply approved documentation/gu)).toHaveLength(1);
+      expect((await after.listRunSteps(id)).steps.filter(step => step.step === 'pr.finalize')).toHaveLength(1);
+      await expect(after.getRunDocDiffProposal(id)).rejects.toMatchObject({ status: 404 });
+    } finally { spy.mockRestore(); }
+  }, 35_000);
 });

@@ -53,12 +53,13 @@ function label(entry: RunSystemActivity) {
 }
 
 export function PrSystemActivity({ step }: { step: RunStep }) {
+  const entries = step.systemActivity?.filter(entry => entry.kind !== 'docs');
   const note = step.prCiCoverage === 'ticker_disabled' || step.prCiCoverage === 'tenant_not_covered';
-  if (step.prCiCoverage === undefined && (step.systemActivity?.length ?? 0) === 0) return null;
+  if (step.prCiCoverage === undefined && (entries?.length ?? 0) === 0) return null;
   return <div className="space-y-2 break-words border-l border-border py-1 pl-3 ml-3">
     {step.prCiCoverage === 'enabled' ? <p className="text-subtext">Periodic CI watching is enabled for this run.</p> : null}
     {note ? <p className="text-subtext">Periodic CI watching is off for this run. Check CI on GitHub or ask an operator to enable watching for this tenant.</p> : null}
-    {step.systemActivity?.map(entry => <div key={entry.key} className="space-y-1">
+    {entries?.map(entry => <div key={entry.key} className="space-y-1">
       <p className="font-medium">{label(entry)}</p>
       {entry.kind === 'integration' ? <>
         <p className="text-subtext">

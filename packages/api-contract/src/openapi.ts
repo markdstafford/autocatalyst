@@ -1,3 +1,4 @@
+import { runDocDiffProposalPath, runDocDiffProposalSchema } from './docs-review.js';
 import {
   runTestingGuideResultsPath, runTestResultsPath, runTestResultsResponseSchema,
   saveTestingGuideResultsRequestSchema, testingGuideResultsSchema
@@ -615,6 +616,21 @@ export function generateOpenApiDocument(): OpenApiDocument {
 
   registry.registerPath({
     method: 'get',
+    path: runDocDiffProposalPath.replace(':id', '{id}'),
+    tags: ['runs'],
+    request: { params: RunIdParams },
+    responses: {
+      200: jsonResponse(registry.register('RunDocDiffProposal', runDocDiffProposalSchema), 'Active human-owned documentation diff.'),
+      400: jsonResponse(ErrorResponse, 'Validation error.'),
+      401: jsonResponse(ErrorResponse, 'Unauthorized.'),
+      403: jsonResponse(ErrorResponse, 'Forbidden.'),
+      404: jsonResponse(ErrorResponse, 'Run or active proposal not found.'),
+      500: jsonResponse(ErrorResponse, 'Internal server error.')
+    }
+  });
+
+  registry.registerPath({
+    method: 'get',
     path: runTestingGuidePath.replace(':id', '{id}'),
     tags: ['runs'],
     request: { params: RunIdParams },
@@ -682,12 +698,13 @@ export function generateOpenApiDocument(): OpenApiDocument {
     method: 'post',
     path: runFeedbackPath.replace(':id', '{id}') as '/v1/runs/{id}/feedback',
     tags: ['runs'],
-    summary: 'Create artifact or implementation feedback',
+    summary: 'Create run feedback',
     description:
       'Creates spec feedback. The anchor is optional: omit it for target-level comments. A present ' +
       'spec anchor must be an artifact_range for the current spec artifact whose code-point offsets ' +
       'reproduce its quotedText exactly, or the request is rejected with 422 invalid_feedback_anchor. ' +
-      'Use target implementation with title and body and no anchor to raise feedback without leaving implementation review.',
+      'Use target implementation with title and body and no anchor to raise feedback without leaving implementation review. ' +
+      'Use target docs with the current docsReview reference, title and body to comment without leaving docs review.',
     request: {
       params: RunIdParams,
       body: { content: { 'application/json': { schema: CreateRunFeedbackRequest } } }
@@ -698,7 +715,7 @@ export function generateOpenApiDocument(): OpenApiDocument {
       400: jsonResponse(ErrorResponse, 'Validation error.'),
       403: jsonResponse(ErrorResponse, 'Forbidden.'),
       404: jsonResponse(ErrorResponse, 'Run not found or run has no spec artifact for its work kind.'),
-      409: jsonResponse(ErrorResponse, 'Implementation feedback requires the active implementation review occurrence.'),
+      409: jsonResponse(ErrorResponse, 'Feedback requires the active implementation or docs review occurrence.'),
       422: jsonResponse(ErrorResponse, 'invalid_feedback_anchor. details.reason is one of wrong_kind, wrong_artifact, out_of_range, missing_quoted_text, text_mismatch.')
     }
   });
@@ -745,7 +762,7 @@ export function generateOpenApiDocument(): OpenApiDocument {
     description:
       'Resolves an addressed item (status: resolved) or reopens a wont_fix item (status: open, body ' +
       'required). Only the originating principal may resolve or reopen. Model principals cannot call ' +
-      'this route. The returned item is reconciled like a list read.',
+      'this route. Docs feedback requires the current docsReview reference. Reopening a docs item requests a fresh proposal.',
     request: {
       params: UpdateRunFeedbackParams,
       body: { content: { 'application/json': { schema: UpdateRunFeedbackRequest } } }
@@ -772,7 +789,8 @@ export function generateOpenApiDocument(): OpenApiDocument {
       'request_changes (requires open feedback or, at implementation review, a failed check; classified as a revise directive ' +
       'with no createdFeedbackId). After set-step abandons an implementation input pause, ' +
       'refresh and supply the current pauseStepId with implementation guidance. ' +
-      'A stale or missing required occurrence ID returns 409 (stale_pause).',
+      'A stale or missing required occurrence ID returns 409 (stale_pause). ' +
+      'At docs review, approve, feedback and request_changes require the current docsReview. Docs feedback cannot be anchored.',
     request: {
       params: RunReplyParams,
       body: {
@@ -789,7 +807,7 @@ export function generateOpenApiDocument(): OpenApiDocument {
       403: jsonResponse(ErrorResponse, 'Unauthorized principal or model principal.'),
       404: jsonResponse(ErrorResponse, 'Run not found.'),
       409: jsonResponse(ErrorResponse, 'Run is terminal, not waiting on a human, blocked by feedback, changed step, or unsupported pause. Failed test approval details: { code: "failed_test_items", failedItemIds }.'),
-      422: jsonResponse(ErrorResponse, 'invalid_feedback_anchor for a spec feedback reply.'),
+      422: jsonResponse(ErrorResponse, 'Invalid spec feedback anchor or unsupported docs feedback anchor.'),
       500: jsonResponse(ErrorResponse, 'Unexpected internal failure.')
     }
   });
