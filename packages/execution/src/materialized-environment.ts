@@ -1,4 +1,6 @@
-import type { ExecutionContext, SkillIntent } from '@autocatalyst/api-contract';
+import type { ExecutionContext, ProjectAgentSandbox, SkillIntent } from '@autocatalyst/api-contract';
+
+import type { AgentSandboxAccessMode } from './agent-sandbox-policy.js';
 
 export type MaterializedSkillIntent = SkillIntent;
 
@@ -17,6 +19,8 @@ export interface MaterializedExecutionEnvironment {
   readonly toolPolicy: {
     readonly allowedTools: readonly string[];
     readonly workspaceRoots: readonly string[];
+    readonly accessMode?: AgentSandboxAccessMode;
+    readonly agentSandbox?: Readonly<ProjectAgentSandbox>;
   };
   readonly skills: MaterializedSkillIntent;
   readonly capabilities: {

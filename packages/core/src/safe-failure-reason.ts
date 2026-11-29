@@ -1,4 +1,5 @@
 import {
+  AgentSandboxPolicyUnsupportedError,
   ExecutionMaterializationError,
   ProviderConfigurationError,
   ProviderConnectionError,
@@ -13,6 +14,9 @@ import {
 import { ModelRoutingConfigurationError } from './model-routing-resolver.js';
 
 export function safeFailureReasonFromError(error: unknown): SanitizedFailureReason | undefined {
+  if (error instanceof AgentSandboxPolicyUnsupportedError) {
+    return makeSanitizedFailureReason(error.failureReason);
+  }
   if (isClassifiedProviderFailureError(error)) {
     return error.failureReason;
   }

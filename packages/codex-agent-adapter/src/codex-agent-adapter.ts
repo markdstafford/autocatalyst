@@ -15,6 +15,7 @@ import type {
   StructuredAgentResultCapture
 } from '@autocatalyst/execution';
 import {
+  AgentSandboxPolicyUnsupportedError,
   ClassifiedProviderFailureError,
   PR_FINALIZE_SCHEMA_ID,
   ProviderProtocolError,
@@ -25,6 +26,8 @@ import {
   buildSafeAdapterFailureLogDetail,
   classifyProviderFailure,
   filterSafeClassificationDetails,
+  hasAgentSandboxOptIn,
+  resolveAgentSandboxPolicy,
   runtimeSkillsCatalogRoot,
   writeScratchStepResultFile
 } from '@autocatalyst/execution';
@@ -608,6 +611,20 @@ export function createCodexAgentAdapter(
         input.structuredResultCapture?.schemaId === DOCS_UPDATE_SCHEMA_ID ||
         input.structuredResultCapture?.schemaId === PR_FINALIZE_SCHEMA_ID;
       const sandbox = privateRead ? 'read-only' : sandboxForRole(role);
+      const agentSandbox = resolveAgentSandboxPolicy(
+        env.toolPolicy.agentSandbox, input.telemetryContext.role,
+        sandbox === 'read-only' ? 'read_only' : env.toolPolicy.accessMode
+      );
+      // The ADR and pinned native enforcement evidence are separate prerequisites.
+      // Until both exist, do not send alternate sandbox configuration or submit tools.
+      if (hasAgentSandboxOptIn(agentSandbox)) {
+        const error = new AgentSandboxPolicyUnsupportedError('Codex', agentSandbox);
+        safeLog('warn', 'codex.adapter.agent_sandbox_rejected', {
+          runId, step, role: input.telemetryContext.role, adapterId, category: error.code,
+          network: agentSandbox.network, allowLocalBinding: agentSandbox.allowLocalBinding
+        });
+        throw error;
+      }
       if (!acceptedSandboxValues.has(sandbox)) {
         throw new UnsupportedProviderCapabilityError(
           'tool_policy_unsupported',

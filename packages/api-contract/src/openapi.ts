@@ -65,6 +65,7 @@ import {
   createProjectSuccessStatusCode,
   getProjectSuccessStatusCode,
   listProjectsSuccessStatusCode,
+  projectAgentSandboxSchema,
   projectCollectionPath,
   projectIdParamsSchema,
   projectListResponseSchema,
@@ -224,6 +225,7 @@ export function generateOpenApiDocument(): OpenApiDocument {
   const RunPullRequestRefreshResponse = registry.register('RunPullRequestRefreshResponse', runPullRequestRefreshResponseSchema);
   const PullRequestCheckFailedResponse = registry.register('PullRequestCheckFailedResponse', pullRequestCheckFailedResponseSchema);
   const RunSessionListResponse = registry.register('RunSessionListResponse', runSessionListResponseSchema);
+  registry.register('ProjectAgentSandbox', projectAgentSandboxSchema);
   const CreateProjectRequest = registry.register('CreateProjectRequest', createProjectRequestSchema);
   const UpdateProjectRequest = registry.register('UpdateProjectRequest', updateProjectRequestSchema);
   const Project = registry.register('Project', projectResponseSchema);

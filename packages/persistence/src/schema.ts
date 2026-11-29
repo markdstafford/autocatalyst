@@ -61,6 +61,7 @@ export const projects = sqliteTable('projects', {
   issueTrackerSettingJson: text('issue_tracker_setting_json'),
   codeHostSettingJson: text('code_host_setting_json'),
   credentialRefsJson: text('credential_refs_json').notNull(),
+  agentSandboxJson: text('agent_sandbox_json'),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull()
 });

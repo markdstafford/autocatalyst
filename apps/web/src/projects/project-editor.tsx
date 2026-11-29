@@ -1,7 +1,8 @@
 import {
   createProjectRequestSchema,
   updateProjectRequestSchema,
-  type Project
+  type Project,
+  type ProjectAgentSandbox
 } from '@autocatalyst/api-contract';
 import { useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 
@@ -29,6 +30,11 @@ import { useProjectDirectory } from './project-directory.js';
 const NOT_CONFIGURED = 'unconfigured';
 const providerValue = (provider: string): string => `provider:${provider}`;
 const GITHUB = { value: providerValue('github'), label: 'GitHub' };
+const SANDBOX_NETWORK_OPTIONS: readonly SelectOption<ProjectAgentSandbox['network']>[] = [
+  { value: 'off', label: 'Off' },
+  { value: 'registries', label: 'Package registries only' },
+  { value: 'full', label: 'Full outbound access' }
+];
 export const providerLabel = (provider: string): string => provider === 'github' ? 'GitHub' : provider;
 
 function ProviderSelect({
@@ -164,6 +170,12 @@ export function ProjectEditor({ initialProject, fromRuns, onCreated, onCancel, o
     if (busy.current) return;
     setDraft((current) => ({ ...current, hostRepository: { ...current.hostRepository, [key]: value } }));
     clearErrors((field) => field.startsWith('hostRepository.'));
+  }
+
+  function setSandbox(change: Partial<ProjectAgentSandbox>): void {
+    if (busy.current) return;
+    setDraft((current) => ({ ...current, agentSandbox: { ...current.agentSandbox, ...change } }));
+    clearErrors(() => false);
   }
 
   function changeProvider(key: SettingKey, provider: string | null): void {
@@ -310,6 +322,30 @@ export function ProjectEditor({ initialProject, fromRuns, onCreated, onCancel, o
         {SETTING_KEYS.every((key) => draft[key].provider === null) ? (
           <p className="text-sm text-subtext">Runs cannot read issues or open pull requests for this project.</p>
         ) : null}
+        <FormGroup title="Implementer sandbox">
+          <p className="text-sm text-subtext">
+            Applies to subsequent writable Codex and Claude implementer sessions only. Reviewers and private-read sessions are unaffected.
+          </p>
+          <Select
+            label="Network"
+            options={SANDBOX_NETWORK_OPTIONS}
+            value={draft.agentSandbox.network}
+            onValueChange={(network) => setSandbox({ network })}
+            disabled={saving}
+          />
+          {draft.agentSandbox.network === 'full' ? (
+            <p className="text-sm text-red">
+              Commands and dependency install scripts can send data, including injected secrets, to external hosts.
+            </p>
+          ) : null}
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" disabled={saving}
+              checked={draft.agentSandbox.allowLocalBinding}
+              onChange={(event) => setSandbox({ allowLocalBinding: event.currentTarget.checked })} />
+            Allow local test servers
+          </label>
+          <p className="text-sm text-subtext">Use this for tests on 127.0.0.1, not to publish a service.</p>
+        </FormGroup>
         <SaveStatus result={result} />
         <div className="flex justify-end gap-2">
           <Button

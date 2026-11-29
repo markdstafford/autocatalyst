@@ -22,6 +22,7 @@ import type {
   StructuredAgentResultCapture
 } from '@autocatalyst/execution';
 import {
+  AgentSandboxPolicyUnsupportedError,
   ClassifiedProviderFailureError,
   PR_FINALIZE_SCHEMA_ID,
   ProviderConfigurationError,
@@ -32,6 +33,8 @@ import {
   buildSafeAdapterFailureLogDetail,
   classifyProviderFailure,
   filterSafeClassificationDetails,
+  hasAgentSandboxOptIn,
+  resolveAgentSandboxPolicy,
   projectStepResultSchemaForProvider,
   isReviewedSpecCapture,
   decodeSpecRoleProviderResult,
@@ -385,7 +388,7 @@ async function* realSDKLaunch(
         throw new ProviderConfigurationError('unsupported_required_capability', 'Native conversation settings could not be protected.');
       }
       const settings = configured as Record<string, unknown> | undefined;
-      if (settings?.['sandbox'] !== undefined) {
+      if (settings?.['sandbox'] !== undefined || sdkOpts['sandbox'] !== undefined) {
         throw new ProviderConfigurationError('unsupported_required_capability', 'Native conversation sandbox has conflicting settings.');
       }
       const protectedRoots = historyRoots;
@@ -735,6 +738,19 @@ export function createClaudeAgentAdapter(
       const testingGuide = input.structuredResultCapture?.schemaId === TESTING_GUIDE_SCHEMA_ID;
       const docsCompaction = input.structuredResultCapture?.schemaId === DOCS_UPDATE_SCHEMA_ID;
       const readOnlyTask = testingGuide || docsCompaction || input.structuredResultCapture?.schemaId === PR_FINALIZE_SCHEMA_ID;
+      const agentSandbox = resolveAgentSandboxPolicy(
+        env.toolPolicy.agentSandbox, telemetryContext.role,
+        readOnlyTask || reviewedSpec ? 'read_only' : env.toolPolicy.accessMode
+      );
+      // Do not try an unverified SDK mapping or fall back to a less confined launch.
+      if (hasAgentSandboxOptIn(agentSandbox)) {
+        const error = new AgentSandboxPolicyUnsupportedError('Claude', agentSandbox);
+        safeLog('warn', 'claude.adapter.agent_sandbox_rejected', {
+          runId, step, role: telemetryContext.role, adapterId, category: error.code,
+          network: agentSandbox.network, allowLocalBinding: agentSandbox.allowLocalBinding
+        });
+        throw error;
+      }
       if (readOnlyTask && (baseAllowedTools.length !== 3 ||
         !['Read', 'Glob', 'Grep'].every(tool => baseAllowedTools.includes(tool)))) {
         throw new UnsupportedProviderCapabilityError('tool_policy_unsupported', 'This read-only step requires Read, Glob, and Grep.');

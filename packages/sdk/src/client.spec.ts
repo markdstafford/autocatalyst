@@ -121,6 +121,27 @@ describe('project methods', () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
+  it('round-trips a configured sandbox and a sandbox-only patch through the shared schemas', async () => {
+    const agentSandbox = { network: 'registries', allowLocalBinding: true } as const;
+    const reset = { network: 'off', allowLocalBinding: false } as const;
+    const configured = { ...project, agentSandbox };
+    const mockFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      switch (init?.method) {
+        case 'POST': return Response.json(configured, { status: 201 });
+        case 'PATCH': return Response.json({ ...project, agentSandbox: reset });
+        default: return Response.json(String(url).endsWith('/v1/projects') ? { projects: [configured] } : configured);
+      }
+    });
+    const client = createControlPlaneClient({ baseUrl: 'http://localhost:3000', fetch: mockFetch });
+    const request = { displayName: project.displayName, repoUrl: project.repoUrl, hostRepository: project.hostRepository, agentSandbox };
+    expect((await client.createProject(request)).agentSandbox).toEqual(agentSandbox);
+    expect((await client.getProject(project.id)).agentSandbox).toEqual(agentSandbox);
+    expect((await client.listProjects()).projects[0]?.agentSandbox).toEqual(agentSandbox);
+    expect((await client.updateProject(project.id, { agentSandbox: reset })).agentSandbox).toEqual(reset);
+    expect(JSON.parse(mockFetch.mock.calls[0]?.[1]?.body as string)).toEqual(request);
+    expect(JSON.parse(mockFetch.mock.calls[3]?.[1]?.body as string)).toEqual({ agentSandbox: reset });
+  });
+
   it('surfaces a 422 unknown_credential_reference through the existing ControlPlaneClientError', async () => {
     const handle = 'sec_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef';
     const mockFetch = vi.fn(async () =>

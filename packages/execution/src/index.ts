@@ -164,6 +164,13 @@ export {
 } from './materialized-environment.js';
 
 export {
+  agentSandboxRegistryHosts,
+  hasAgentSandboxOptIn,
+  resolveAgentSandboxPolicy,
+  type AgentSandboxAccessMode
+} from './agent-sandbox-policy.js';
+
+export {
   sanitizeSecretResolutionCause,
   type ExecutionSecretResolver
 } from './secret-resolver.js';
@@ -352,6 +359,7 @@ export type {
 } from './workspace.js';
 
 export {
+  AgentSandboxPolicyUnsupportedError,
   buildSafeAdapterFailureLogDetail,
   classifyProviderFailure,
   filterSafeClassificationDetails,

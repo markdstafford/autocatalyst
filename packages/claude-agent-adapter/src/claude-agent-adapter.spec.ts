@@ -19,6 +19,7 @@ import type {
   StructuredAgentResultCapture
 } from '@autocatalyst/execution';
 import {
+  AgentSandboxPolicyUnsupportedError,
   ClassifiedProviderFailureError,
   PR_FINALIZE_SCHEMA_ID,
   ProviderProtocolError,
@@ -48,6 +49,31 @@ vi.mock('./subscription-auth.js', async importOriginal => ({
 const SECRET_TOKEN = 'sk-ant-secret-12345';
 
 describe('Claude native conversation launch options', () => {
+  it.each([
+    { network: 'off', allowLocalBinding: true },
+    { network: 'registries', allowLocalBinding: false }, { network: 'registries', allowLocalBinding: true },
+    { network: 'full', allowLocalBinding: false }, { network: 'full', allowLocalBinding: true }
+  ] as const)('rejects unverified opt-ins on fresh and reused paths: $network/$allowLocalBinding', agentSandbox => {
+    const { input, recorder } = makeSessionInput();
+    const launch = vi.fn(() => { throw new Error('Unexpected native launch'); });
+    const adapter = createClaudeAgentAdapter({ launchClaudeSession: launch });
+    const { environment } = input.runInput;
+    for (const nativeConversation of [
+      { mode: 'fresh_only', verifiedNonPersistence: false },
+      { mode: 'in_memory', verifyLaunch: async () => true, ready: () => undefined },
+      { mode: 'retained', resumeId: 'old-session', verifyLaunch: async () => true, completed: () => undefined }
+    ] as const) {
+      expect(() => adapter.startSession({
+        ...input, telemetryContext: { ...input.telemetryContext, role: 'implementer' },
+        runInput: { ...input.runInput, nativeConversation, environment: {
+          ...environment, toolPolicy: { ...environment.toolPolicy, accessMode: 'write', agentSandbox }
+        } }
+      })).toThrow(AgentSandboxPolicyUnsupportedError);
+    }
+    expect(recorder.createProcessLaunchConfigCalls).toEqual([]);
+    expect(launch).not.toHaveBeenCalled();
+  });
+
   async function drain(input: AgentProviderSessionInput, query: NonNullable<Parameters<typeof createClaudeAgentAdapter>[0]>['queryClaudeSdk']) {
     const adapter = createClaudeAgentAdapter(query ? { queryClaudeSdk: query } : {});
     const session = await adapter.startSession(input);

@@ -7,6 +7,7 @@ import {
   validationErrorCode,
   type CreateProjectRequest,
   type Project,
+  type ProjectAgentSandbox,
   type ProjectSettingReference,
   type UpdateProjectRequest
 } from '@autocatalyst/api-contract';
@@ -14,6 +15,8 @@ import { ControlPlaneClientError } from '@autocatalyst/sdk';
 
 export const SETTING_KEYS = ['issueTrackerSetting', 'codeHostSetting'] as const;
 export type SettingKey = typeof SETTING_KEYS[number];
+
+const DEFAULT_AGENT_SANDBOX: ProjectAgentSandbox = { network: 'off', allowLocalBinding: false };
 
 export interface SettingDraft {
   readonly provider: string | null;
@@ -28,6 +31,7 @@ export interface ProjectDraft {
   readonly hostRepository: { readonly provider: string; readonly owner: string; readonly name: string };
   readonly issueTrackerSetting: SettingDraft;
   readonly codeHostSetting: SettingDraft;
+  readonly agentSandbox: ProjectAgentSandbox;
 }
 
 export function settingDraft(saved: ProjectSettingReference | null): SettingDraft {
@@ -46,7 +50,8 @@ export function projectDraft(saved?: Project): ProjectDraft {
     repoUrl: saved?.repoUrl ?? '',
     hostRepository: { provider: host?.provider ?? '', owner: host?.owner ?? '', name: host?.name ?? '' },
     issueTrackerSetting: settingDraft(saved?.issueTrackerSetting ?? null),
-    codeHostSetting: settingDraft(saved?.codeHostSetting ?? null)
+    codeHostSetting: settingDraft(saved?.codeHostSetting ?? null),
+    agentSandbox: { ...(saved?.agentSandbox ?? DEFAULT_AGENT_SANDBOX) }
   };
 }
 
@@ -121,6 +126,11 @@ export function prepareSave(draft: ProjectDraft, saved?: Project): { plan?: Save
   const displayName = draft.displayName.trim();
   const issueTrackerSetting = settingRequest(draft.issueTrackerSetting, saved?.issueTrackerSetting ?? null, 'issueTrackerSetting', errors);
   const codeHostSetting = settingRequest(draft.codeHostSetting, saved?.codeHostSetting ?? null, 'codeHostSetting', errors);
+  const previousSandbox = saved?.agentSandbox ?? DEFAULT_AGENT_SANDBOX;
+  const sandboxUpdate = draft.agentSandbox.network !== previousSandbox.network ||
+    draft.agentSandbox.allowLocalBinding !== previousSandbox.allowLocalBinding
+    ? { agentSandbox: draft.agentSandbox }
+    : {};
   if (saved === undefined) {
     const result = createProjectRequestSchema.safeParse({
       displayName,
@@ -131,7 +141,8 @@ export function prepareSave(draft: ProjectDraft, saved?: Project): { plan?: Save
         name: draft.hostRepository.name.trim()
       },
       issueTrackerSetting: issueTrackerSetting ?? null,
-      codeHostSetting: codeHostSetting ?? null
+      codeHostSetting: codeHostSetting ?? null,
+      ...sandboxUpdate
     });
     if (!result.success) return { errors: { ...errors, ...issueFields(result.error.issues) } };
     return { plan: { mode: 'create', request: result.data }, errors };
@@ -140,7 +151,8 @@ export function prepareSave(draft: ProjectDraft, saved?: Project): { plan?: Save
   const patch: UpdateProjectRequest = {
     ...(draft.displayName !== saved.displayName && displayName !== saved.displayName ? { displayName } : {}),
     ...(issueTrackerSetting !== undefined ? { issueTrackerSetting } : {}),
-    ...(codeHostSetting !== undefined ? { codeHostSetting } : {})
+    ...(codeHostSetting !== undefined ? { codeHostSetting } : {}),
+    ...sandboxUpdate
   };
   if (Object.keys(patch).length === 0) return { errors };
   const result = updateProjectRequestSchema.safeParse(patch);

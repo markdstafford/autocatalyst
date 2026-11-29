@@ -17,6 +17,7 @@ import type {
   StructuredAgentResultCapture
 } from '@autocatalyst/execution';
 import {
+  AgentSandboxPolicyUnsupportedError,
   ClassifiedProviderFailureError,
   ProviderConnectionError,
   ProviderProtocolError,
@@ -483,10 +484,35 @@ describe('createCodexAgentAdapter — terminal result file', () => {
 // ---------------------------------------------------------------------------
 
 describe('createCodexAgentAdapter — permissions', () => {
+  it.each([
+    { network: 'off', allowLocalBinding: true },
+    { network: 'registries', allowLocalBinding: false }, { network: 'registries', allowLocalBinding: true },
+    { network: 'full', allowLocalBinding: false }, { network: 'full', allowLocalBinding: true }
+  ] as const)('rejects unverified opt-ins on fresh and reused paths: $network/$allowLocalBinding', agentSandbox => {
+    const { input, recorder } = makeSessionInput({ role: 'implementer' });
+    const { adapter, calls } = makeAdapter([]);
+    const { environment } = input.runInput;
+    for (const nativeConversation of [
+      { mode: 'fresh_only', verifiedNonPersistence: false },
+      { mode: 'in_memory', verifyLaunch: async () => true, ready: () => undefined },
+      { mode: 'retained', resumeId: 'old-thread', verifyLaunch: async () => true, completed: () => undefined }
+    ] as const) {
+      expect(() => adapter.startSession({ ...input, runInput: { ...input.runInput, nativeConversation, environment: {
+        ...environment, toolPolicy: { ...environment.toolPolicy, accessMode: 'write', agentSandbox }
+      } } })).toThrow(AgentSandboxPolicyUnsupportedError);
+    }
+    expect(recorder.createProcessLaunchConfigCalls).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
   it('maps reviewer role to a read-only sandbox and strips write tools', async () => {
     const { input } = makeSessionInput({ role: 'reviewer', allowedTools: ['bash', 'filesystem'] });
+    const { environment } = input.runInput;
     const { adapter, calls } = makeAdapter([{ type: 'result', result: { directive: 'advance' } }]);
-    await collect(adapter.startSession(input).events);
+    await collect(adapter.startSession({ ...input, runInput: { ...input.runInput, environment: {
+      ...environment, toolPolicy: { ...environment.toolPolicy, accessMode: 'write',
+        agentSandbox: { network: 'full', allowLocalBinding: true } }
+    } } }).events);
     expect(calls[0]!.sandbox).toBe('read-only');
     expect(calls[0]!.allowedTools).toContain('read_file');
     expect(calls[0]!.allowedTools).not.toContain('write_file');

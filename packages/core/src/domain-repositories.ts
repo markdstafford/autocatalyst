@@ -23,6 +23,7 @@ import type {
   Message,
   NonModelPrincipal,
   Project,
+  ProjectAgentSandbox,
   Publication,
   PullRequest,
   Run,
@@ -51,6 +52,18 @@ export interface UpdateProjectInput {
   readonly issueTrackerSetting?: Project['issueTrackerSetting'];
   readonly codeHostSetting?: Project['codeHostSetting'];
   readonly credentialRefs?: Project['credentialRefs'];
+  readonly agentSandbox?: ProjectAgentSandbox;
+}
+
+/** Internal read status; never expose this or the source bytes in a project response. */
+export type StoredProjectAgentSandbox =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'valid'; readonly value: ProjectAgentSandbox }
+  | { readonly kind: 'corrupt' };
+
+export interface ProjectWithAgentSandboxState {
+  readonly project: Project;
+  readonly agentSandboxState: StoredProjectAgentSandbox;
 }
 
 export interface ProjectRepository {

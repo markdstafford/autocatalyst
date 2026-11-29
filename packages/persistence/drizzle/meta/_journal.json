@@ -134,6 +134,13 @@
       "when": 1796007600000,
       "tag": "0018_run_workflow_variant",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1796011200000,
+      "tag": "0019_project_agent_sandbox",
+      "breakpoints": true
     }
   ]
 }
