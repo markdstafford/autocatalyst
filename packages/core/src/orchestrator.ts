@@ -59,6 +59,7 @@ import { validatePullRequestFinalizeResult } from './pr-finalize-result-validati
 import {
   ConvergenceCheckpointError,
   buildConvergenceEscalationPause,
+  collectResumedReviewerFeedbackIds,
   getConvergenceEscalationPause
 } from './convergence-checkpoint.js';
 
@@ -1274,6 +1275,9 @@ export class DefaultOrchestrator implements Orchestrator {
       const convergenceEngine = this.#convergenceEngine;
       const workflow = await this.#requireWorkflow({ kind: 'existing_run', run });
       const runSteps = this.#runSteps !== undefined ? await this.#runSteps.listByRun(input.runId) : [];
+      // A terminal repair can leave an implementation.build directly before failed.
+      // Its findings belong to the repair lifecycle, not ordinary build recovery.
+      const repairOutcomes = new Set(repairs.map(row => row.outcomeStepId));
       const runStep = source.runStep ?? {
         id: `${input.runId}_step`,
         runId: input.runId,
@@ -1321,6 +1325,7 @@ export class DefaultOrchestrator implements Orchestrator {
         commitResult: commit,
         signal,
         stillOwns: () => this.#dispatchSourceMatches(source),
+        resumedReviewerFeedbackIds: collectResumedReviewerFeedbackIds(runStep, runSteps.filter(step => !repairOutcomes.has(step.id))),
         ...(() => {
           for (const prior of [...runSteps].reverse()) {
             if (prior.id === runStep.id || prior.step !== 'implementation.build') continue;

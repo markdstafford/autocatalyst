@@ -20,7 +20,7 @@ import { findingDispositionSchema } from '@autocatalyst/api-contract';
 import type { ResultCorrectionRequester, ResultNormalizer, ResultNormalizerRegistry } from '@autocatalyst/execution';
 import { validateReviewerResult } from './reviewer-result-validation.js';
 import type { ModelRoutingResolver } from './model-routing-resolver.js';
-import type { FeedbackRepository, RunStepRepository } from './domain-repositories.js';
+import { FeedbackConcurrentModificationError, type FeedbackRepository, type RunStepRepository } from './domain-repositories.js';
 import type {
   ReviewedRoleDispatcher,
   ReviewedRoleDispatchResult,
@@ -188,24 +188,30 @@ export function createLayeredConvergenceEngine(
   const getPolicy = options.getPolicy ?? getStepConvergencePolicy;
   const clock = options.clock ?? (() => new Date().toISOString());
 
-  // Resolve the reviewer/system feedback the engine authored during convergence. Called only on
-  // full convergence: the loop reached a no-blocking state, so every reviewer finding was either
-  // fixed or declined and the records are settled. Left open they would block implementation.human_review
-  // (the gate matches open|addressed by target, with no author distinction). open -> resolved is a
-  // raw CAS the persistence layer permits; best-effort so a resolution failure cannot crash a run.
+  // Both open and addressed reviewer findings block approval. Full convergence is their
+  // confirmation; human feedback still requires the human gate's separate confirmation.
   const resolveEngineReviewerFeedback = async (
     feedbackIds: Iterable<string>,
-    tenant: string,
-    feedback: LayeredConvergenceEngineOptions['feedback']
+    input: ConvergenceEngineInput,
+    feedback: FeedbackRepository
   ): Promise<void> => {
+    const { runId, tenant } = input;
+    const repair = input.ciRepair !== undefined;
     const systemPrincipal: Principal = { id: 'system', kind: 'system', tenantId: tenant };
+    const blocks = (item: Feedback | null): item is Feedback & { status: 'open' | 'addressed' } =>
+      item !== null && (
+        repair ? item.status === 'open' :
+          (item.status === 'open' || item.status === 'addressed') &&
+          item.runId === runId && item.tenant === tenant && item.target === 'implementation' &&
+          item.thread[0]?.author.kind === 'model' && item.thread[0].author.tenantId === tenant
+      );
     for (const feedbackId of feedbackIds) {
       try {
         const existing = await feedback.findById(feedbackId);
-        if (existing === null || existing.status !== 'open') continue;
+        if (!blocks(existing)) continue;
         await feedback.updateStatusAndAppendThread({
           feedbackId,
-          expectedStatus: 'open',
+          expectedStatus: existing.status,
           nextStatus: 'resolved',
           threadEntry: {
             id: options.idGenerator?.() ?? `thread_reviewer_resolved_${feedbackId}`,
@@ -215,8 +221,12 @@ export function createLayeredConvergenceEngine(
           },
           updatedAt: clock()
         });
-      } catch {
-        // Best-effort.
+      } catch (error) {
+        // Keep the separate CI repair lifecycle unchanged. For a regular build, only
+        // accept a competing status write if it has already removed the blocker.
+        if (repair) continue;
+        if (error instanceof FeedbackConcurrentModificationError && !blocks(await feedback.findById(feedbackId))) continue;
+        throw error;
       }
     }
   };
@@ -955,11 +965,6 @@ export function createLayeredConvergenceEngine(
       }
     }
 
-    // All altitudes accepted. Resolve the reviewer feedback the engine authored so stale open
-    // convergence artifacts do not block the human review gate the run now advances toward.
-    await resolveEngineReviewerFeedback(state.createdReviewerFeedbackIds, input.tenant,
-      guardConvergenceFeedback(options.feedback, input.commitResult));
-
     if (input.signal?.aborted) return cancelledConvergence;
     const checkpoint = buildLayeredCheckpoint({
       step: input.stepDefinition.id,
@@ -974,6 +979,30 @@ export function createLayeredConvergenceEngine(
       currentAltitude,
       acceptedCheckpoints: state.acceptedCheckpoints
     });
+    if (input.ciRepair !== undefined) {
+      await resolveEngineReviewerFeedback(state.createdReviewerFeedbackIds, input,
+        guardConvergenceFeedback(options.feedback, input.commitResult));
+    } else {
+      const ids = new Set([...state.createdReviewerFeedbackIds, ...(input.resumedReviewerFeedbackIds ?? [])]);
+      if (ids.size > 0) {
+        try {
+          const settled = await commitConvergenceEffect(input.commitResult, async () => {
+            if (input.signal?.aborted) return false;
+            await resolveEngineReviewerFeedback(ids, input, options.feedback);
+            return true;
+          });
+          if (!settled) return cancelledConvergence;
+        } catch (error) {
+          options.logger?.warn('layered convergence reviewer feedback settlement failed', {
+            runId: input.runId,
+            step: input.stepDefinition.id,
+            errorName: error instanceof Error ? error.name : typeof error
+          });
+          return { workResult: { directive: 'fail', reason: 'reviewer_feedback_settlement_failed' }, checkpointResult: checkpoint };
+        }
+      }
+    }
+    if (input.signal?.aborted) return cancelledConvergence;
     return {
       workResult: {
         directive: 'advance',
