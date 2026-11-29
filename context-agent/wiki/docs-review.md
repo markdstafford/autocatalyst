@@ -1,10 +1,11 @@
 # Documentation compaction and review
 
-The backend is opt-in. The built-in workflows do not include docs review. The production-path
-workflow fixture is in `apps/control-plane/src/fake/fake-mode.integration.spec.ts` and uses
-`ControlPlaneServerOptions.workflowResolver` and `fakeDocsResult`. Fake mode still invokes the
-scripted provider through structured capture, required-array and disposition checks, the host Git
-port, and SQLite; it does not synthesize approval or infer an empty proposal from missing output.
+New enrollment is off by default. `AUTOCATALYST_ENROLL_DOCS=1` enrolls new feature, enhancement,
+bug, and chore runs only when readiness passes. Both start paths store a `docs_v1` pin with the
+run and its first occurrence. Existing runs and both non-build workflows stay on `legacy`;
+neither rollout changes nor recovery rewrite the pin. Fake mode with enrollment enabled uses
+the scripted provider through structured capture, required-array and disposition checks, the host
+Git port, and SQLite. It does not establish real readiness.
 
 ## Evidence and ownership
 
@@ -26,6 +27,30 @@ port, and SQLite; it does not synthesize approval or infer an empty proposal fro
   repository. Do not substitute a prompt-only method or fabricate upstream bytes. Once released,
   update the immutable selection and catalog and use [the runtime sync and verification
   commands](micromanager-runtime.md). This is separate from configuring the route.
+
+## Rollout and rollback
+
+1. Leave enrollment off until a released Micromanager pin supplies `mm:compaction`. Update the
+   selection and runtime catalog, then verify the source and built assets using
+   [runtime asset verification](micromanager-runtime.md). Do not copy a local substitute into the
+   runtime catalog.
+2. For each admitting tenant, read the active table from `GET /v1/configuration-records`. Patch that
+   record with `PATCH /v1/configuration-records/:id`, kind `model_routing_table`. The
+   `settings.entries` patch replaces the array: preserve every existing entry, and append a unique
+   route such as:
+
+   ```json
+   {"id":"docs-implementer","profileId":"<existing-agent-profile>","route":{"mode":"agent","step":"docs.update","role":"implementer"}}
+   ```
+
+3. In an isolated installation, enable enrollment, approve an implementation through the web
+   app, and verify a real native skill invocation and structured result. Confirm review or a
+   recorded empty skip, then verify the published branch. The preflight checks local configuration,
+   credentials, and provider capabilities; it cannot prove that remote inference will succeed.
+4. Only then enable enrollment on the deployment. Watch safe readiness categories and Docs step
+   failures. Turn the enrollment setting off to stop new pins. Keep the runtime, routes, and
+   UI available so existing `docs_v1` runs can finish. Start/approval refusals require manual retry;
+   a refused approval does not consume the implementation occurrence.
 
 ## Custody and recovery
 
@@ -61,9 +86,20 @@ Pass both IDs on docs replies and lifecycle changes. Standalone docs comments do
 `request_changes` batches open feedback, and a direct feedback reply or originator reopen revises
 once. Re-read the proposal on `stale_docs_review`. History and the run-step SSE checkpoint projection
 distinguish `docs_skipped_empty`, stale review bases, compaction failures and apply holds. The proposal
-read returns 404 after the gate exits. No web workflow activation or human-owned documents changed;
-the rollout can propose updates to the workflow, docs model and central overview through the new gate.
+read returns 404 after the gate exits and 409 when a known stale base or pending apply prevents
+review. Unlike historical Activity, the 409 can clear after exact-base restoration or reconciliation.
+A refresh never accepts a different SHA. Approvals and lifecycle mutations still revalidate the
+reference and applicable Git custody on the server.
+
+Propose the run-detail concept update through the Docs gate; do not edit the concept as part of
+implementation. The intended change is to add **Docs** between Acceptance and Activity while keeping
+all tabs universal. Explain the full current proposal and feedback at the active gate, outcomes and
+Activity after it, and the no-review explanation for legacy/non-build runs.
 
 Focused validation: `pnpm nx test control-plane -- docs-git.spec.ts fake-mode.integration.spec.ts`,
 `pnpm nx test api-contract -- docs-review.spec.ts openapi.spec.ts`, and
 `pnpm nx test persistence -- domain-migrations.spec.ts run-lifecycle-integration.spec.ts`.
+Web validation: `pnpm nx test web -- docs-diff.spec.ts run-docs-pane.spec.tsx` and `pnpm nx e2e web`.
+The build environment verified the existing Micromanager pin; the real-route smoke is pending the
+canonical compaction release. Playwright reaches the browser launch but Chromium exits in the
+restricted sandbox. Rerun the connected suite in a browser-capable environment before activation.

@@ -23,6 +23,7 @@ import type {
 } from '@autocatalyst/execution';
 import {
   ClassifiedProviderFailureError,
+  PR_FINALIZE_SCHEMA_ID,
   ProviderConfigurationError,
   ProviderConnectionError,
   ProviderProtocolError,
@@ -638,6 +639,14 @@ export function createClaudeAgentAdapter(
       : new ClassifiedProviderFailureError(reason, filterSafeClassificationDetails(classificationInput));
   }
 
+  function validateSubscriptionEndpoint(profile: AgentProviderSessionInput['profile']): void {
+    if (subscription && Object.entries(profile.endpoint).some(([key, value]) =>
+      !['requestTimeoutMs', 'maxRetries'].includes(key) && !(key === 'proxyMode' && value === 'disabled')
+    )) {
+      throw new ProviderConfigurationError('invalid_endpoint', 'Subscription profiles cannot use API credentials or gateway alterations.');
+    }
+  }
+
   return {
     supportsSpecReview: true,
     providerKind: claudeProviderKind,
@@ -645,14 +654,34 @@ export function createClaudeAgentAdapter(
     supportedConnectionMechanism: 'process_environment',
     ...(subscription ? { credentialRequirement: 'external' as const } : {}),
 
+    async checkDocsReadiness({ connection, skills, capture }) {
+      const { profile } = connection;
+      validateSubscriptionEndpoint(profile);
+      for (const key of DEFAULT_UNSUPPORTED_INFERENCE_KEYS) {
+        if (!supportedInference.has(key) && (profile.inferenceSettings as Record<string, unknown>)[key] !== undefined &&
+          profile.endpoint.requiredAlterations?.inferenceSettings?.includes(key)) {
+          throw new UnsupportedProviderCapabilityError('inference_setting_unsupported', 'Required Docs inference setting is unsupported.');
+        }
+      }
+      createClaudeStructuredResultDefinition(capture);
+      const materialized = materializeClaudeSkillPlugins(skills.resolved, runtimeSkillsCatalogRoot);
+      try {
+        if (materialized.plugins.length === 0) {
+          throw new UnsupportedProviderCapabilityError('skill_unsupported', 'Docs requires a native skill plugin.');
+        }
+        const launch = await connection.createProcessLaunchConfig({ materializedEnvironment: { variables: {}, secretVariableNames: [] } });
+        if (subscription && !await probeAuth(claudeSubscriptionEnvironment(launch.environment))) {
+          throw new ClassifiedProviderFailureError('provider_auth_failed', { providerKind: claudeProviderKind });
+        }
+      } finally {
+        materialized.cleanup();
+      }
+    },
+
     startSession(input: AgentProviderSessionInput): AgentProviderSession {
       const { runInput, profile, connection, telemetryContext } = input;
       const env = runInput.environment;
-      if (subscription && Object.entries(profile.endpoint).some(([key, value]) =>
-        !['requestTimeoutMs', 'maxRetries'].includes(key) && !(key === 'proxyMode' && value === 'disabled')
-      )) {
-        throw new ProviderConfigurationError('invalid_endpoint', 'Subscription profiles cannot use API credentials or gateway alterations.');
-      }
+      validateSubscriptionEndpoint(profile);
       const runId = env.context.run.id;
       const step = env.context.run.currentStep;
 
@@ -705,7 +734,8 @@ export function createClaudeAgentAdapter(
       const reviewedSpec = isReviewedSpecCapture(input.structuredResultCapture);
       const testingGuide = input.structuredResultCapture?.schemaId === TESTING_GUIDE_SCHEMA_ID;
       const docsCompaction = input.structuredResultCapture?.schemaId === DOCS_UPDATE_SCHEMA_ID;
-      if ((testingGuide || docsCompaction) && (baseAllowedTools.length !== 3 ||
+      const readOnlyTask = testingGuide || docsCompaction || input.structuredResultCapture?.schemaId === PR_FINALIZE_SCHEMA_ID;
+      if (readOnlyTask && (baseAllowedTools.length !== 3 ||
         !['Read', 'Glob', 'Grep'].every(tool => baseAllowedTools.includes(tool)))) {
         throw new UnsupportedProviderCapabilityError('tool_policy_unsupported', 'This read-only step requires Read, Glob, and Grep.');
       }
@@ -901,7 +931,7 @@ export function createClaudeAgentAdapter(
                     // discovered skill into the system prompt.
                     ...(skillPlugins.length > 0 ? { plugins: skillPlugins, skills: 'all' } : {}),
                     ...(reviewedSpec ? { tools: allowedTools, additionalDirectories: [...workspace.workspaceRoots] } : {}),
-                    ...(testingGuide || docsCompaction ? { tools: allowedTools, settingSources: [], mcpServers: {}, strictMcpConfig: true } : {}),
+                    ...(readOnlyTask ? { tools: allowedTools, settingSources: [], mcpServers: {}, strictMcpConfig: true } : {}),
                     ...(structuredResult !== undefined ? { outputFormat: structuredResult.outputFormat } : {})
                   }
                 }

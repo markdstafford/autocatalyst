@@ -1,5 +1,5 @@
 import { createDocsGit } from './docs-git.js';
-import { DOCS_UPDATE_SCHEMA_ID } from '@autocatalyst/api-contract';
+import { DOCS_UPDATE_SCHEMA_ID, docsUpdateResultSchema, type DocsReadinessCategory } from '@autocatalyst/api-contract';
 import { DrizzleDocsStore } from '@autocatalyst/persistence';
 import { createDocsUpdateResultContract, resolveSkills } from '@autocatalyst/execution';
 import { createPrActivityReader } from '@autocatalyst/core';
@@ -54,7 +54,7 @@ import {
   DefaultControlPlaneService,
   DefaultIssueReferenceIntakeResolver,
   DefaultOrchestrator,
-  defaultRunWorkflowResolver,
+  createPinnedRunWorkflowResolver,
   type RunWorkflowResolver,
   createExtensionRegistryCatalog,
   defaultExtensionRegistryCatalog,
@@ -111,6 +111,7 @@ import { loadSpecAuthorPromptInput, SpecAuthoringContextLoadError } from './spec
 import {
   createAgentConnection,
   createAgentRunnerFactory,
+  getAgentProviderAdapterKey,
   createDirectCallFactory,
   cancellationTerminal,
   createExecutionEntryPoint,
@@ -209,6 +210,7 @@ export interface WorkspaceRootOptions {
 }
 
 export interface ControlPlaneServerOptions {
+  readonly enrollDocs?: boolean;
   readonly workflowResolver?: RunWorkflowResolver;
   /** Optional scripted docs completion; only read by fake-mode provider composition. */
   readonly fakeDocsResult?: (input: { runId: string; stepId: string; attempt: number }) => unknown;
@@ -870,28 +872,49 @@ export function createDelegatingExecutionEntryPoint(input: {
         runner,
         materialize: async context => {
           const env = await materializeWithScratch(context);
+          const publicationReview = input.resolvePublicationReview?.(context);
+          if (publicationReview) {
+            if (!entryInput.attemptId || env.workspace.shape !== 'two_roots') {
+              throw new Error('publication_review_workspace_invalid');
+            }
+            const { reviewRoot } = await materializePublicationReviewSnapshot({
+              repoRoot: env.workspace.repoRoot, scratchRoot: env.workspace.scratchRoot, review: publicationReview
+            });
+            const workspaceRoots = [reviewRoot];
+            return {
+              ...env,
+              workspace: { shape: 'scratch_only', scratchRoot: reviewRoot, workspaceRoots },
+              toolPolicy: { ...env.toolPolicy, workspaceRoots },
+              capabilities: { ...env.capabilities, paths: { scratchRoot: reviewRoot } },
+              context: { ...context, task: { ...context.task,
+                prompt: [
+                  context.task.prompt,
+                  'In the provided review workspace, inspect the pinned candidate under source/.',
+                  'Read diff.txt and special-entries.txt alongside source/. If the workspace is mounted, look under /workspace.',
+                  'The host verified the candidate tree. The copy has no Git metadata; do not read the original worktree or earlier review outputs.'
+                ].join('\n')
+              } }
+            };
+          }
           if (!entryInput.attemptId || env.workspace.shape !== 'two_roots') return env;
           const ws = env.workspace;
           const docsSnapshot = context.run.currentStep === 'docs.update' ? context.task.inputs['docsSnapshot'] as
             { occurrenceId: string; candidateSha: string; targetSha: string } | undefined : undefined;
-          const review = input.resolvePublicationReview?.(context) ?? docsSnapshot;
-          if (review) {
-            const snapshot = await materializePublicationReviewSnapshot({ repoRoot: ws.repoRoot, scratchRoot: ws.scratchRoot, review });
-            const resultFile = docsSnapshot ? resolveScratchResultValidationConfig(context, input.registry).resultFile : undefined;
+          if (docsSnapshot) {
+            const snapshot = await materializePublicationReviewSnapshot({ repoRoot: ws.repoRoot, scratchRoot: ws.scratchRoot, review: docsSnapshot });
+            const resultFile = resolveScratchResultValidationConfig(context, input.registry).resultFile;
             const uniqueFile = resultFile ? attemptResultFile(resultFile, entryInput.attemptId) : undefined;
-            const snapshotRoots = docsSnapshot ? [snapshot.sourceRoot, snapshot.reviewRoot] : [snapshot.reviewRoot];
+            const snapshotRoots = [snapshot.sourceRoot, snapshot.reviewRoot];
             return {
               ...env,
-              workspace: { ...ws, repoRoot: snapshot.sourceRoot, workspaceRoots: snapshotRoots,
-                ...(docsSnapshot ? { scratchRoot: snapshot.reviewRoot } : {}) },
+              workspace: { ...ws, repoRoot: snapshot.sourceRoot, scratchRoot: snapshot.reviewRoot, workspaceRoots: snapshotRoots },
               toolPolicy: { ...env.toolPolicy, workspaceRoots: snapshotRoots },
               capabilities: { ...env.capabilities, paths: { repoRoot: snapshot.sourceRoot, scratchRoot: snapshot.reviewRoot } },
               context: { ...context, task: { ...context.task,
                 ...(uniqueFile ? { inputs: { ...context.task.inputs, resultFile: uniqueFile } } : {}),
                 prompt: [
                   context.task.prompt, 'Inspect the candidate source under your current repository root.',
-                  docsSnapshot ? 'Use the approved implementation diff above; the source snapshot includes the current agent-context baseline.'
-                    : 'Read ../diff.txt for the pinned target-to-candidate diff and ../special-entries.txt for symlinks and submodules, which are not followed.',
+                  'Use the approved implementation diff above; the source snapshot includes the current agent-context baseline.',
                   'This review copy has no Git metadata; do not read the original worktree or earlier review outputs.',
                   ...(uniqueFile ? [`The result transport uses ${uniqueFile} in scratch.`] : [])
                 ].join('\n')
@@ -1449,6 +1472,27 @@ export async function createControlPlaneServer(
   // Build the real dispatch unit of work if requested. `options.unitOfWork`
   // always takes precedence.
   let resolvedUnitOfWork: RunUnitOfWork | undefined = options.unitOfWork;
+  const resolveDocsSkills = async (refs: readonly string[]) => {
+    if (fakeDispatchEnabled) return { requested: [], resolved: [] };
+    const skills = await resolveSkills(refs);
+    if (!skills.resolved.some(skill => skill.ref === 'mm:compaction')) {
+      throw new ExecutionContextResolutionError('resolver_unavailable', 'The pinned documentation compaction skill is unavailable.');
+    }
+    return skills;
+  };
+  let preflightDocsProvider: ((input: { tenant: string; runId?: string },
+    skills: Awaited<ReturnType<typeof resolveDocsSkills>>) => Promise<DocsReadinessCategory | null>) | undefined;
+  const checkDocsReadiness = async (input: { tenant: string; runId?: string }): Promise<DocsReadinessCategory | null> => {
+    let category: DocsReadinessCategory | null;
+    const skills = await resolveDocsSkills(['mm:compaction']).catch(() => null);
+    if (skills === null) category = 'skill';
+    else if (!preflightDocsProvider || !options.workspaceRoots) category = 'provider';
+    else category = await preflightDocsProvider(input, skills);
+    if (category !== null) {
+      app.log.warn({ category, tenant: input.tenant, runId: input.runId, step: 'docs.update', role: 'implementer' }, 'Docs readiness check failed.');
+    }
+    return category;
+  };
   // Convergence engine is composed only when we build the real dispatch unit of work.
   // It needs the routing resolver, the execution-aware unit of work (for runWithCheckpoint),
   // and a workspace git port — all of which are only available in the real-dispatch branch.
@@ -1519,6 +1563,44 @@ export async function createControlPlaneServer(
       resolveProfile,
       createConnection: (input) => createConnectionFromAgentConnection(input, secretStore)
     });
+    preflightDocsProvider = async ({ tenant, runId }, skills) => {
+      const dispatch = { tenant, runId: runId ?? 'docs_admission', phase: 'docs', step: 'docs.update', role: 'implementer' };
+      let resolution: AgentProfileResolution;
+      try {
+        resolution = await resolveProfile(dispatch);
+      } catch (error) {
+        if (!(error instanceof ModelRoutingConfigurationError)) return 'provider';
+        switch (error.code) {
+          case 'routing_table_missing':
+          case 'routing_table_ambiguous':
+          case 'route_not_found':
+          case 'duplicate_route':
+          case 'route_mode_mismatch':
+          case 'role_distinct_unsatisfied':
+            return 'route';
+          default:
+            return 'provider';
+        }
+      }
+      const { profile } = resolution;
+      const adapter = adapterRegistry.get(getAgentProviderAdapterKey(profile.providerKind, profile.adapterId));
+      if (!adapter || adapter.supportedConnectionMechanism !== profile.connectionMechanism ||
+          (!fakeDispatchEnabled && !adapter.checkDocsReadiness)) return 'provider';
+      try {
+        const connection = await createConnectionFromAgentConnection({ ...resolution, telemetryContext: dispatch }, secretStore);
+        try {
+          await adapter.checkDocsReadiness?.({ connection, skills, capture: {
+            step: dispatch.step, schemaId: DOCS_UPDATE_SCHEMA_ID, schema: docsUpdateResultSchema,
+            resultFile: 'docs-readiness.json', required: true
+          } });
+        } finally {
+          await connection.close?.();
+        }
+      } catch {
+        return 'provider';
+      }
+      return null;
+    };
     const directCallFactory = createDirectCallFactory({
       adapters: directRegistry,
       resolveProfile: async (directInput) => {
@@ -1642,6 +1724,10 @@ export async function createControlPlaneServer(
       reviewedAttempt: context => reviewedAttempts.get(context),
       logger: safeSessionLogger,
       resolveContext: async (workInput) => {
+        if (workInput.docsUpdate &&
+            await checkDocsReadiness({ tenant: workInput.run.tenant, runId: workInput.runId }) !== null) {
+          throw new ExecutionContextResolutionError('resolver_unavailable', 'Documentation review is not ready.');
+        }
         const workspace = await resolveWorkspaceInputForRun({
           workInput,
           roots: options.workspaceRoots,
@@ -1762,7 +1848,7 @@ export async function createControlPlaneServer(
             if (cumulativeSummary !== undefined || workInput.publicationReview) {
               const workspaceMeta = await domainRepos.runWorkspaceMetadata.findByRunId(workInput.runId);
               const branch = workspaceMeta?.workspaceHandle ?? workInput.run.id;
-              const workspacePath = workInput.publicationReview ? 'pinned review copy' : workspaceMeta?.workspaceRepoRoot ?? '';
+              const workspacePath = workInput.publicationReview ? 'source/ in the pinned review workspace' : workspaceMeta?.workspaceRepoRoot ?? '';
 
               let specArtifactPath: string | undefined;
               if (workInput.run.workKind === 'feature' || workInput.run.workKind === 'enhancement') {
@@ -1802,15 +1888,7 @@ export async function createControlPlaneServer(
           ...(workspace !== undefined ? { workspace } : {}),
           // Reviewer sessions must not receive write-capable tools.
           ...(isReadOnlySession ? { toolPolicy: { allowedTools: ['Read', 'Glob', 'Grep'] as string[] } } : {}),
-          ...(workInput.docsUpdate ? {
-            resolveSkills: fakeDispatchEnabled ? async () => ({ requested: [], resolved: [] }) : async (refs: readonly string[]) => {
-              const skills = await resolveSkills(refs);
-              if (!skills.resolved.some(skill => skill.ref === 'mm:compaction')) {
-                throw new ExecutionContextResolutionError('resolver_unavailable', 'The pinned documentation compaction skill is unavailable.');
-              }
-              return skills;
-            }
-          } : {}),
+          ...(workInput.docsUpdate ? { resolveSkills: resolveDocsSkills } : {}),
           prompt: (input) => {
             if (input.run.currentStep === 'docs.update') return workInput.docsUpdate?.prompt;
             if (input.run.currentStep === 'spec.author') return specAuthorContext?.prompt;
@@ -2143,10 +2221,18 @@ export async function createControlPlaneServer(
     if (project?.tenant !== run.tenant || !options.workspaceRoots) throw new Error('Documentation workspace is unavailable.');
     return project.workspaceRootOverride ?? options.workspaceRoots.workspacesRoot;
   };
+  const docsGit = createDocsGit(async workspace => workspace.allowedRoot!);
+  const resolveDocsWorkspace = async (run: Run) => {
+    const stored = await domainRepos.runWorkspaceMetadata.findByRunId(run.id);
+    if (!stored) throw new Error('Documentation workspace is unavailable.');
+    return { root: stored.workspaceRepoRoot, branch: stored.workspaceHandle, allowedRoot: await docsWorkspaceRoot(run),
+      ...(stored.provisionedBaseSha ? { provisionedBase: stored.provisionedBaseSha } : {}) };
+  };
 
-  const workflowResolver = options.workflowResolver ?? defaultRunWorkflowResolver;
+  const workflowResolver = options.workflowResolver ?? createPinnedRunWorkflowResolver(domainRepos.runs, options.enrollDocs === true);
   const orchestrator = new DefaultOrchestrator({
     workflowResolver,
+    checkDocsReadiness,
     runs: domainRepos.runs,
     conversationIngress,
     events: {
@@ -2171,13 +2257,8 @@ export async function createControlPlaneServer(
     ...(options.workspaceRoots === undefined ? {} : {
       docs: {
         store: docsStore,
-        git: createDocsGit(async workspace => workspace.allowedRoot!),
-        async workspace(run: Run) {
-          const stored = await domainRepos.runWorkspaceMetadata.findByRunId(run.id);
-          if (!stored) throw new Error('Documentation workspace is unavailable.');
-          return { root: stored.workspaceRepoRoot, branch: stored.workspaceHandle, allowedRoot: await docsWorkspaceRoot(run),
-            ...(stored.provisionedBaseSha ? { provisionedBase: stored.provisionedBaseSha } : {}) };
-        }
+        git: docsGit,
+        workspace: resolveDocsWorkspace
       }
     }),
     testResults: domainRepos.testResults,
@@ -2301,6 +2382,14 @@ export async function createControlPlaneServer(
     artifacts: domainRepos.artifacts,
     testingGuides: domainRepos.testingGuides,
     docsStore,
+    async verifyDocsReviewBase(run, branch, sha) {
+      try {
+        const workspace = await resolveDocsWorkspace(run);
+        return workspace.branch === branch && await docsGit.requireBase(workspace, sha) === sha;
+      } catch {
+        return false;
+      }
+    },
     testResults: domainRepos.testResults,
     feedback: domainRepos.feedback,
     runWorkspaceMetadata: domainRepos.runWorkspaceMetadata,

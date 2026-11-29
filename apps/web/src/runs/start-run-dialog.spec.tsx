@@ -364,6 +364,31 @@ describe('StartRunDialog confirmation', () => {
   });
 
   it.each([
+    ['skill', /Skill: Install or sync/u],
+    ['route', /Route: Configure the docs implementer route/u],
+    ['provider', /Provider: Fix the selected provider/u],
+    ['unknown', /Check the documentation review configuration/u]
+  ] as const)('keeps a %s readiness refusal in the dialog until a manual retry', async (category, message) => {
+    const run = makeRun({ projectId: project.id });
+    create.mockRejectedValueOnce(typedError(409, 'docs_not_ready', { category })).mockResolvedValueOnce(makeCreateRunResponse(run));
+    render(<Harness />);
+    await screen.findByText(project.displayName);
+    enter('  #5  ');
+    await screen.findByRole('region', { name: 'Issue preview' });
+    await choose('Work kind', 'chore');
+    await userEvent.click(start());
+    expect((await screen.findByText(message)).textContent).toContain('installation administrator');
+    expect(reference()).toHaveProperty('value', '  #5  ');
+    expect(screen.getByRole('combobox', { name: 'Work kind' }).textContent).toBe('chore');
+    expect(screen.queryByText(/private upstream detail/u)).toBeNull();
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(onCreated).not.toHaveBeenCalled();
+    await userEvent.click(start());
+    expect(create.mock.calls[1]).toEqual(create.mock.calls[0]);
+    expect(onCreated).toHaveBeenCalledWith(run);
+  });
+
+  it.each([
     new Error('private provider failure'),
     typedError(400, 'intake_routing_error', { code: 'work_kind_unresolved' }),
     typedError(400, 'intake_routing_error', { trackerCode: 'tracker_auth_failed' }),

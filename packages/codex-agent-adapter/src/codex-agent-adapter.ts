@@ -16,6 +16,7 @@ import type {
 } from '@autocatalyst/execution';
 import {
   ClassifiedProviderFailureError,
+  PR_FINALIZE_SCHEMA_ID,
   ProviderProtocolError,
   UnsupportedProviderCapabilityError,
   assertSerializableStructuredResult,
@@ -573,6 +574,19 @@ export function createCodexAgentAdapter(
     supportedConnectionMechanism: 'process_environment',
     credentialRequirement: 'external',
 
+    async checkDocsReadiness({ connection, skills }) {
+      buildCodexConfig(connection.profile, supportedInference);
+      if (!acceptedSandboxValues.has('read-only')) {
+        throw new UnsupportedProviderCapabilityError('tool_policy_unsupported', 'Docs requires the read-only sandbox.');
+      }
+      materializeCodexSkills(skills.resolved, runtimeSkillsCatalogRoot);
+      const launch = await connection.createProcessLaunchConfig({ materializedEnvironment: { variables: {}, secretVariableNames: [] } });
+      const secretNames = new Set(launch.secretVariableNames);
+      const env = Object.fromEntries(Object.entries(launch.environment).filter(([name]) => !secretNames.has(name)));
+      const auth = await probeAuth({ env });
+      if (auth.status !== 'authenticated') throw new CodexAuthenticationError(auth.code, codexProviderKind, authMode);
+    },
+
     startSession(input: AgentProviderSessionInput): AgentProviderSession {
       const { runInput, profile, connection } = input;
       const env = runInput.environment;
@@ -591,7 +605,8 @@ export function createCodexAgentAdapter(
       }
       const role = resolveRole(input);
       const privateRead = isReviewedSpecCapture(input.structuredResultCapture) ||
-        input.structuredResultCapture?.schemaId === DOCS_UPDATE_SCHEMA_ID;
+        input.structuredResultCapture?.schemaId === DOCS_UPDATE_SCHEMA_ID ||
+        input.structuredResultCapture?.schemaId === PR_FINALIZE_SCHEMA_ID;
       const sandbox = privateRead ? 'read-only' : sandboxForRole(role);
       if (!acceptedSandboxValues.has(sandbox)) {
         throw new UnsupportedProviderCapabilityError(
@@ -624,7 +639,7 @@ export function createCodexAgentAdapter(
       const cancellation = new AbortController();
 
       const requestedTools = env.toolPolicy.allowedTools;
-      // Codex implements the spec workflow's read/search tools through its native
+      // Codex implements read/search tools through its native
       // shell. Translate the complete policy only when the read-only sandbox is
       // enforced. The native launcher still rejects other policies without shell.
       const usesPrivateReadPolicy =

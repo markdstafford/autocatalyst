@@ -1,13 +1,13 @@
 /**
- * The run detail tab model: the four tab ids and labels in order, the per-run tab
+ * The run detail tab model: tab ids and labels in order, the per-run tab
  * availability, and the kept-tab fallback rule.
  *
  * Pure and React-free so the order, labels, and fallback are unit-tested in isolation
  * and shared by the pane and its tests without duplication. Every run in this feature
- * has all four tabs, but the model accepts a per-run tab list so future item types can
+ * has the same tabs, but the model accepts a per-run tab list so future item types can
  * drop a tab and still reuse the fallback rule.
  */
-export type RunDetailTabId = 'summary' | 'spec' | 'acceptance' | 'activity';
+export type RunDetailTabId = 'summary' | 'spec' | 'acceptance' | 'docs' | 'activity';
 
 export interface RunDetailTab {
   readonly id: RunDetailTabId;
@@ -17,19 +17,20 @@ export interface RunDetailTab {
 /** The tab shown when a kept tab is not available on the current run. */
 export const DEFAULT_TAB_ID: RunDetailTabId = 'summary';
 
-/** The four tabs, in display order: Summary, Spec, Acceptance, Activity. */
+/** Universal run tabs, in display order. */
 export const RUN_DETAIL_TABS: readonly RunDetailTab[] = [
   { id: 'summary', label: 'Summary' },
   { id: 'spec', label: 'Spec' },
   { id: 'acceptance', label: 'Acceptance' },
+  { id: 'docs', label: 'Docs' },
   { id: 'activity', label: 'Activity' }
 ];
 
-/** All four tab ids, in order. */
+/** All tab ids, in order. */
 export const ALL_TAB_IDS: readonly RunDetailTabId[] = RUN_DETAIL_TABS.map((tab) => tab.id);
 
 /**
- * The tabs available on a run. Every run in this feature carries all four; the
+ * The tabs available on a run. Every run carries the same tabs; the
  * signature takes the run so a future item type can narrow the set without changing
  * callers.
  */

@@ -14,14 +14,14 @@ import {
 } from './run-detail-tabs.js';
 
 describe('run detail tab model', () => {
-  it('lists the four tabs in order with their labels', () => {
-    expect(RUN_DETAIL_TABS.map((tab) => tab.id)).toEqual(['summary', 'spec', 'acceptance', 'activity']);
-    expect(RUN_DETAIL_TABS.map((tab) => tab.label)).toEqual(['Summary', 'Spec', 'Acceptance', 'Activity']);
+  it('lists the five tabs in order with their labels', () => {
+    expect(RUN_DETAIL_TABS.map((tab) => tab.id)).toEqual(['summary', 'spec', 'acceptance', 'docs', 'activity']);
+    expect(RUN_DETAIL_TABS.map((tab) => tab.label)).toEqual(['Summary', 'Spec', 'Acceptance', 'Docs', 'Activity']);
   });
 
   it('makes every tab available for a run', () => {
     expect(tabsForRun()).toEqual(ALL_TAB_IDS);
-    expect(ALL_TAB_IDS).toEqual(['summary', 'spec', 'acceptance', 'activity']);
+    expect(ALL_TAB_IDS).toEqual(['summary', 'spec', 'acceptance', 'docs', 'activity']);
   });
 
   it('keeps the kept tab when the run has it', () => {

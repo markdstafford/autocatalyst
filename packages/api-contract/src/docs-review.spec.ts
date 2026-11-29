@@ -1,10 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { docsUpdateResultSchema } from './docs-review.js';
+import { docsNotReadyResponseSchema, docsUpdateResultSchema } from './docs-review.js';
 import { createRunFeedbackRequestSchema } from './feedback.js';
 import { runReplyRequestSchema } from './run-replies.js';
 
 const empty = { agentEdits: [], humanEdits: [], dispositions: [] };
 describe('docs contracts', () => {
+  it('requires a safe readiness category for docs_not_ready', () => {
+    for (const category of ['skill', 'route', 'provider']) {
+      expect(docsNotReadyResponseSchema.safeParse({ error: {
+        code: 'docs_not_ready', message: 'Documentation review is not ready.', details: { category }
+      } }).success).toBe(true);
+    }
+    expect(docsNotReadyResponseSchema.safeParse({ error: {
+      code: 'docs_not_ready', message: 'Not ready', details: { category: 'route', upstream: 'private' }
+    } }).success).toBe(false);
+  });
+
   it('distinguishes an explicit empty result from missing or invalid envelopes', () => {
     expect(docsUpdateResultSchema.parse(empty)).toEqual(empty);
     for (const value of [undefined, {}, { ...empty, dispositions: undefined }, { ...empty, proposalId: 'prohibited' },

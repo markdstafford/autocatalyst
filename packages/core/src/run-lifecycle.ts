@@ -5,7 +5,7 @@ import { RunTransitionConflictError, type LifecycleRunStepInput, type TestingGui
 import { deriveRunTerminal, getRunStepDefinition, type RunStepDefinition } from './run-step-catalog.js';
 import { nextWorkflowStep, type TransitionErrorCode, type TransitionResult } from './run-transition.js';
 import type { RunDirective, RunWorkflowDefinition } from './run-workflows.js';
-import { requestedWorkflowWorkKind, resolveRunWorkflow, type RunWorkflowResolver, type RunWorkflowResolverInput } from './run-workflow-resolver.js';
+import { createPinnedRunWorkflowResolver, requestedWorkflowWorkKind, resolveRunWorkflow, type RunWorkflowResolver, type RunWorkflowResolverInput } from './run-workflow-resolver.js';
 
 export type RunLifecycleErrorCode =
   | 'unknown_work_kind'
@@ -37,6 +37,7 @@ export class RunLifecycleError extends Error {
 }
 
 export interface StartRunLifecycleInput {
+  readonly beforePersist?: (workflow: RunWorkflowDefinition) => Promise<void>;
   readonly runs: RunRepository;
   readonly workflowResolver?: RunWorkflowResolver;
   readonly run: {
@@ -120,8 +121,10 @@ export async function startRunLifecycle(input: StartRunLifecycleInput): Promise<
     ...(input.run.trackedIssue === undefined ? {} : { trackedIssue: input.run.trackedIssue }),
     ...(input.run.testingGuideResult === undefined ? {} : { testingGuideResult: input.run.testingGuideResult })
   };
+  await input.beforePersist?.(workflow);
   try {
-    const recorded = await input.runs.recordRunLifecycleStart({ run, runStep: buildEntryRunStep(step, now(input.clock)) });
+    const recorded = await input.runs.recordRunLifecycleStart({ run, runStep: buildEntryRunStep(step, now(input.clock)),
+      ...(workflow.variant === undefined ? {} : { workflowVariant: workflow.variant }) });
     return { run: recorded.run, workflow, step, runStep: recorded.runStep };
   } catch (error) {
     if (error instanceof RunLifecycleError) {
@@ -139,7 +142,8 @@ export async function applyRunDirective(input: ApplyRunDirectiveInput): Promise<
   if (existing.terminal) {
     throw new RunLifecycleError('terminal_run', `Run '${input.runId}' is terminal.`);
   }
-  const workflow = await requireRunWorkflow({ kind: 'existing_run', run: existing }, input.workflowResolver);
+  const workflow = await requireRunWorkflow({ kind: 'existing_run', run: existing },
+    input.workflowResolver ?? createPinnedRunWorkflowResolver(input.runs, false));
   const transition: TransitionResult =
     input.refreshPublication && existing.currentStep === 'pr.open' && input.directive === 'revise' &&
       workflow.steps.includes('pr.finalize') && workflow.steps.includes('pr.open')

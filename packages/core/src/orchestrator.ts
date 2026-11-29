@@ -1,3 +1,4 @@
+import type { DocsReadinessCategory } from "@autocatalyst/api-contract";
 import { authorDocsCompaction, type DocsCompactionFailure } from './docs-compaction.js';
 import {
   docsActivity, docsDigest, docsGateSchema, docsProducerSchema, docsPublicationSchema,
@@ -109,12 +110,13 @@ import {
 } from './run-lifecycle.js';
 import { deriveRunTerminal, getRunStepDefinition, type RunStepDefinition } from './run-step-catalog.js';
 import type { RunDirective, RunWorkflowDefinition } from './run-workflows.js';
-import { defaultRunWorkflowResolver, type RunWorkflowResolver, type RunWorkflowResolverInput } from './run-workflow-resolver.js';
+import { createPinnedRunWorkflowResolver, type RunWorkflowResolver, type RunWorkflowResolverInput } from './run-workflow-resolver.js';
 import { safeFailureReasonFromError } from './safe-failure-reason.js';
 
 // --- Error types ---
 
 export type OrchestratorErrorCode =
+  | 'docs_not_ready'
   | 'active_run_conflict'
   | 'missing_run'
   | 'terminal_run'
@@ -345,6 +347,7 @@ export interface AutoDispatchOptions {
 
 export interface DefaultOrchestratorOptions {
   readonly workflowResolver?: RunWorkflowResolver;
+  readonly checkDocsReadiness?: (scope: { tenant: string; runId?: string }) => Promise<DocsReadinessCategory | null>;
   readonly runs: RunRepository;
   readonly conversationIngress: ConversationIngressRepository;
   readonly events: RunEventStore;
@@ -420,6 +423,7 @@ function testingPassConflict(error: TestingGuidePassConflictError): Orchestrator
 export class DefaultOrchestrator implements Orchestrator {
   readonly #runs: RunRepository;
   readonly #workflowResolver: RunWorkflowResolver;
+  readonly #checkDocsReadiness: DefaultOrchestratorOptions['checkDocsReadiness'];
   readonly #conversationIngress: ConversationIngressRepository;
   readonly #events: RunEventStore;
   readonly #dispatchQueue: RunDispatchQueue;
@@ -453,7 +457,8 @@ export class DefaultOrchestrator implements Orchestrator {
 
   constructor(options: DefaultOrchestratorOptions) {
     this.#runs = options.runs;
-    this.#workflowResolver = options.workflowResolver ?? defaultRunWorkflowResolver;
+    this.#workflowResolver = options.workflowResolver ?? createPinnedRunWorkflowResolver(options.runs, false);
+    this.#checkDocsReadiness = options.checkDocsReadiness;
     this.#conversationIngress = options.conversationIngress;
     this.#events = options.events;
     this.#dispatchQueue = options.dispatchQueue;
@@ -488,9 +493,11 @@ export class DefaultOrchestrator implements Orchestrator {
         runs: this.#runs,
         workflowResolver: this.#workflowResolver,
         run: input,
+        beforePersist: workflow => this.#requireDocsReadiness(workflow, input.tenant),
         ...(this.#clock !== undefined ? { clock: this.#clock } : {})
       });
     } catch (error) {
+      if (error instanceof OrchestratorError) throw error;
       if (error instanceof RunLifecycleError && error.code !== 'start_persistence_failed') {
         throw this.#mapLifecycleError(error);
       }
@@ -527,6 +534,7 @@ export class DefaultOrchestrator implements Orchestrator {
   ): Promise<OrchestratedConversationResult> {
     const { workKind, tenant, projectId } = input;
     const workflow = await this.#requireWorkflow({ kind: 'new_conversation', workKind, tenant, projectId });
+    await this.#requireDocsReadiness(workflow, tenant);
     const firstStep = workflow.steps[0];
     if (firstStep === undefined) {
       throw new OrchestratorError('persistence_failed', `Workflow '${workflow.id}' has no steps.`);
@@ -579,6 +587,7 @@ export class DefaultOrchestrator implements Orchestrator {
             ? { testingGuideResult: input.testingGuideResult }
             : {})
         },
+        ...(workflow.variant === undefined ? {} : { workflowVariant: workflow.variant }),
         runStep: runStepInput
       });
     } catch (error) {
@@ -2636,6 +2645,10 @@ export class DefaultOrchestrator implements Orchestrator {
       ? await this.#requireWorkflow({ kind: 'existing_run', run: input.run }) : undefined;
     const docsApproval = approvalWorkflow?.transitions['implementation.human_review']?.advance === 'docs.update'
       ? gate ?? await this.#openRunStep(input.run) : null;
+    if (approvalWorkflow?.variant === 'docs_v1') {
+      if (input.principal.kind !== 'human') throw new OrchestratorError('forbidden', 'Only a human may approve implementation into documentation review.');
+      await this.#requireDocsReadiness(approvalWorkflow, input.run.tenant, input.run.id);
+    }
     const docsProducer = approvalWorkflow?.transitions['implementation.human_review']?.advance === 'docs.update'
       ? await this.#pinDocsBasis(input.run, docsApproval, input.principal) : undefined;
     const commit = (directive: 'revise' | 'advance', decision?: TestingGuidePassDecision) => {
@@ -3037,6 +3050,16 @@ export class DefaultOrchestrator implements Orchestrator {
       // Post-commit append failures must not fail the API call — the lifecycle
       // already advanced; we just lose the live stream notification.
       this.#logger?.warn('Failed to append run state transition event after commit.', { runId: args.runId, ...this.#safeCause(error) });
+    }
+  }
+
+  async #requireDocsReadiness(workflow: RunWorkflowDefinition, tenant: string, runId?: string): Promise<void> {
+    if (workflow.variant !== 'docs_v1') return;
+    const category = this.#checkDocsReadiness
+      ? await this.#checkDocsReadiness({ tenant, ...(runId === undefined ? {} : { runId }) })
+      : 'provider';
+    if (category !== null) {
+      throw new OrchestratorError('docs_not_ready', 'Documentation review is not ready.', { details: { category } });
     }
   }
 

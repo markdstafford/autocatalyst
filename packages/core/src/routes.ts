@@ -1,4 +1,4 @@
-import { runDocDiffProposalPath, runDocDiffProposalSchema } from '@autocatalyst/api-contract';
+import { docsNotReadyResponseSchema, runDocDiffProposalPath, runDocDiffProposalSchema } from '@autocatalyst/api-contract';
 import {
   runTestingGuideResultsPath, runTestResultsPath, runTestResultsResponseSchema, saveTestingGuideResultsRequestSchema,
   testingGuideResultsSchema, type SaveTestingGuideResultsRequest
@@ -286,6 +286,11 @@ async function handleControlPlaneServiceError(
     case 'invalid_docs_feedback':
     case 'invalid_feedback_anchor':
       await reply.status(422).send(errorResponse(error.code, error.message, error.details));
+      return;
+    case 'docs_not_ready':
+      await reply.status(409).send(docsNotReadyResponseSchema.parse({ error: {
+        code: error.code, message: error.message, details: error.details
+      } }));
       return;
     case 'feedback_gate_blocked':
       await reply.status(409).send(errorResponse('feedback_gate_blocked', error.message, error.details));

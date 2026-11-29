@@ -13,4 +13,5 @@ superseded_by: null
 - Git, GitHub and SQLite cannot share a transaction. Save the verified Git push receipt before reading the PR again.
 - The receipt keeps the same attempt publishing while the PR reports the old head or provides incomplete evidence. Startup and batch reconciliation can confirm it without replaying work or admitting another repair.
 - Promote provenance and open one fresh gate in the same SQLite transaction, only after an exact PR observation and a recheck of the receipt, publishing claim and old marker. A verified terminal outcome takes precedence over head confirmation.
+- Present pinned review evidence as one attempt-local workspace. If the pin cannot be materialized, fail before launching the finalizer. A provider's working directory or sandbox mount must not point at the mutable worktree or the shared run scratch.
 **Rejected:** Automatically relaunching a stale claim — it can compete with a previously started writer or resend a push.

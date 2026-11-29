@@ -1,4 +1,4 @@
-import { TESTING_GUIDE_SCHEMA_ID, testingGuideAuthorResultSchema } from '@autocatalyst/api-contract';
+import { TESTING_GUIDE_SCHEMA_ID, prFinalizeResultSchema, testingGuideAuthorResultSchema } from '@autocatalyst/api-contract';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdtemp, mkdir, readdir, readFile, symlink, writeFile, rm } from 'node:fs/promises';
@@ -11,7 +11,7 @@ import type { RunItem } from '@openai/agents';
 
 import type { RunnerEvent } from '@autocatalyst/api-contract';
 import type { AgentProviderAdapter, StructuredAgentResultCapture } from '@autocatalyst/execution';
-import { ClassifiedProviderFailureError, ProviderProtocolError } from '@autocatalyst/execution';
+import { ClassifiedProviderFailureError, PR_FINALIZE_SCHEMA_ID, ProviderProtocolError } from '@autocatalyst/execution';
 import type {
   AgentConnection,
   AgentConnectionTelemetryContext,
@@ -2026,6 +2026,47 @@ describe('createOpenAIAgentAdapter — structured result error paths no-leak', (
 // ---------------------------------------------------------------------------
 
 describe('createOpenAIAgentAdapter — reviewer workspace immutability (behavioral)', () => {
+  it('mounts the pinned publication source and evidence together for final review', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'ac-publication-review-'));
+    const scratchRoot = path.join(tmp, 'review');
+    await mkdir(path.join(scratchRoot, 'source'), { recursive: true });
+    try {
+      await writeFile(path.join(scratchRoot, 'source', 'README.md'), 'Pinned candidate');
+      await writeFile(path.join(scratchRoot, 'diff.txt'), '+Pinned candidate');
+      await writeFile(path.join(scratchRoot, 'special-entries.txt'), '');
+      const verdict = { directive: 'advance', findings: [] };
+      const inspect: OpenAIRunAgentSession = async ({ session }) => {
+        const readFile = session.readFile?.bind(session);
+        if (!readFile) throw new Error('Expected sandbox file inspection.');
+        const read = async (file: string) => new TextDecoder().decode(await readFile({ path: '/workspace/review/' + file }));
+        expect(await read('source/README.md')).toBe('Pinned candidate');
+        expect(await read('diff.txt')).toBe('+Pinned candidate');
+        expect(await read('special-entries.txt')).toBe('');
+        return { items: [], result: Promise.resolve({ directive: 'advance', output: verdict }) };
+      };
+      const runAgentSession = vi.fn(inspect);
+      const adapter = createOpenAIAgentAdapter({ runAgentSession, sandboxWorkspaceBaseDir: tmp });
+      const input = makeSessionInput('scratch_only', { scratchRoot });
+      const session = await adapter.startSession({
+        ...input,
+        telemetryContext: { ...input.telemetryContext, step: 'pr.finalize', role: 'reviewer' },
+        structuredResultCapture: {
+          step: 'pr.finalize', schemaId: PR_FINALIZE_SCHEMA_ID, schema: prFinalizeResultSchema,
+          resultFile: 'pr-finalize-result-sess_test.json', required: true
+        }
+      });
+      try {
+        await collectEvents(session.events);
+        expect(runAgentSession).toHaveBeenCalledOnce();
+        expect(JSON.parse(await readFile(path.join(scratchRoot, 'pr-finalize-result-sess_test.json'), 'utf8'))).toEqual(verdict);
+      } finally {
+        await session.close?.();
+      }
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
   it('opens reviewer sandboxes when the repo contains ignored pnpm node_modules symlinks', async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), 'ac-reviewer-symlinks-'));
     const repoRoot = path.join(tmp, 'repo');

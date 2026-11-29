@@ -13,6 +13,7 @@ import {
   type WorkspaceConversationWriter
 } from '@autocatalyst/execution';
 import { allowsRetention, type PrepareFreshConversation, type RetentionBuild, type VerifiedLaunch } from './reviewed-conversation.js';
+import { publicationReviewDirectoryPrefix } from './publication-git.js';
 
 type Provider = 'codex' | 'claude';
 const exec = promisify(execFile);
@@ -127,9 +128,15 @@ export function createNativeHistoryLaunch(host: Host, qualify: (build: Retention
       });
       roots.push(resolved);
     }
-    if (ws.shape === 'two_roots') {
-      // pr.finalize substitutes a candidate copy for repoRoot, but not scratchRoot.
-      const parent = await realpath(dirname(ws.scratchRoot));
+    const scratch = ws.shape === 'none' ? undefined : ws.scratchRoot;
+    // Pinned Docs and finalization sessions get attempt-local scratch below the run scratch.
+    // History custody is beside the run scratch, never beside the attempt.
+    const step = environment.context.run.currentStep;
+    const runScratch = scratch && (step === 'pr.finalize' || step === 'docs.update') &&
+      basename(scratch).startsWith(publicationReviewDirectoryPrefix) && basename(dirname(scratch)) === 'scratch'
+      ? dirname(scratch) : ws.shape === 'two_roots' ? scratch : undefined;
+    if (runScratch) {
+      const parent = await realpath(dirname(runScratch));
       const custody = join(parent, privateConversationDirectory);
       if (homes.length || await lstat(custody).then(() => true, (error: NodeJS.ErrnoException) => {
         if (error.code === 'ENOENT') return false;

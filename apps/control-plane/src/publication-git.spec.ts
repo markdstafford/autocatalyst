@@ -4,12 +4,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
+import type { ExecutionContext, RunnerEvent } from '@autocatalyst/api-contract';
+import { writeScratchStepResultFile, type Runner } from '@autocatalyst/execution';
 import { DefaultOrchestrator, InMemoryRunEventBus, RunDispatchQueue, applyRunDirective, createCodeHostRegistry,
   createPrActivityReader, startRunLifecycle } from '@autocatalyst/core';
 import { asInternalSqliteDatabase, DrizzleConversationIngressRepository, DrizzleRepairRepository, createDrizzleDomainRepositories,
   createSqliteDatabase, migrateSqliteDatabase } from '@autocatalyst/persistence';
 import { createPublicationGit, materializePublicationReviewSnapshot } from './publication-git.js';
 import { createRunWorkspaceGitPort } from './run-workspace-git-port.js';
+import { createDelegatingExecutionEntryPoint } from './server.js';
 
 const exec = promisify(execFile);
 async function fixture(test: (ctx: Awaited<ReturnType<typeof setup>>) => Promise<void>) {
@@ -77,6 +80,84 @@ describe('publication Git', () => {
     await expect(materializePublicationReviewSnapshot({
       repoRoot, scratchRoot, review: { occurrenceId: review.occurrenceId, targetSha: target, candidateSha: rejected }
     })).rejects.toThrow('publication_review_source_invalid');
+  }));
+
+  it('launches the finalizer with only the pinned review workspace and validates its result there', async () => fixture(async f => {
+    const targetSha = await git(f.work, 'rev-parse', 'HEAD');
+    const candidateSha = await f.commit(f.work, 'pinned.txt', 'approved candidate');
+    const treeSha = await git(f.work, 'rev-parse', `${candidateSha}^{tree}`);
+    await writeFile(join(f.work, 'pinned.txt'), 'mutable working copy');
+    const repoRoot = join(f.root, 'repo');
+    const scratchRoot = join(f.root, 'scratch');
+    await rename(f.work, repoRoot);
+    await mkdir(scratchRoot);
+    await writeFile(join(scratchRoot, 'old-result.json'), '{}');
+    const context: ExecutionContext = {
+      run: { id: 'run_1', workKind: 'feature', currentStep: 'pr.finalize', tenant: 'tenant_1' },
+      task: { prompt: 'Review the pinned candidate.', inputs: {} },
+      workspaceIntent: { shape: 'none' },
+      secretBindings: [],
+      toolPolicy: { allowedTools: ['Read', 'Glob', 'Grep'], workspaceScope: 'declared_workspace' },
+      skills: { requested: [], resolved: [] },
+      capabilityRequirements: {
+        shell: { kind: 'bash', required: false }, paths: { canonicalWorkspacePaths: false }, lsp: { requested: false }
+      }
+    };
+    const run = vi.fn<Runner['run']>(async function* ({ environment, structuredResultCapture }): AsyncIterable<RunnerEvent> {
+      const workspace = environment.workspace;
+      expect(workspace.shape).toBe('scratch_only');
+      if (workspace.shape !== 'scratch_only') throw new Error('Expected isolated review workspace.');
+      const reviewRoot = workspace.scratchRoot;
+      expect(workspace.workspaceRoots).toEqual([reviewRoot]);
+      expect(environment.toolPolicy.workspaceRoots).toEqual([reviewRoot]);
+      expect(environment.capabilities.paths).toEqual({ scratchRoot: reviewRoot });
+      expect(environment.context.task.prompt).toContain('Read diff.txt and special-entries.txt alongside source/');
+      expect(await readFile(join(reviewRoot, 'source', 'pinned.txt'), 'utf8')).toBe('approved candidate');
+      expect(await readFile(join(reviewRoot, 'diff.txt'), 'utf8')).toContain('+approved candidate');
+      expect(await readFile(join(reviewRoot, 'special-entries.txt'), 'utf8')).toBe('');
+      await expect(readFile(join(reviewRoot, 'source', '.git'))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(readFile(join(reviewRoot, 'old-result.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+      const resultFile = structuredResultCapture?.resultFile;
+      expect(resultFile).toBe('pr-finalize-result-sess_test.json');
+      if (!resultFile) throw new Error('Expected structured result capture.');
+      const written = await writeScratchStepResultFile({
+        environment, resultFile, value: { directive: 'advance', findings: [] }
+      });
+      expect(written.status).toBe('written');
+      yield {
+        id: 'evt_final', type: 'runner_terminal_result', runId: context.run.id, step: 'pr.finalize',
+        importance: 'normal', createdAt: new Date().toISOString(), result: { directive: 'advance' }
+      };
+    });
+    const entryPoint = createDelegatingExecutionEntryPoint({
+      factory: { createRunner: async () => ({ run, close: async () => ({ status: 'closed' }) }) },
+      resolvePublicationReview: () => ({ occurrenceId: 'review-1', candidateSha, targetSha, treeSha }),
+      materialize: async () => ({
+        context,
+        workspace: {
+          shape: 'two_roots', repoRoot, scratchRoot, branchName: f.input.branch, provisionedBaseRef: 'origin/main',
+          workspaceRoots: [repoRoot, scratchRoot]
+        },
+        environment: { variables: {}, secretVariableNames: [] },
+        toolPolicy: { allowedTools: context.toolPolicy.allowedTools, workspaceRoots: [repoRoot, scratchRoot] },
+        skills: context.skills,
+        capabilities: {
+          shell: { kind: 'bash', available: false }, paths: { repoRoot, scratchRoot }, lsp: { requested: false, available: false }
+        }
+      })
+    });
+    const execute = async (attemptId?: string) => {
+      const events = [];
+      for await (const event of entryPoint.execute({ context, ...(attemptId ? { attemptId } : {}) })) events.push(event);
+      return events;
+    };
+    await expect(execute()).rejects.toThrow('publication_review_workspace_invalid');
+    expect(run).not.toHaveBeenCalled();
+    expect(await execute('sess_test')).toContainEqual(expect.objectContaining({
+      type: 'runner_terminal_result', result: { directive: 'advance', result: { directive: 'advance', findings: [] } }
+    }));
+    expect(run).toHaveBeenCalledTimes(1);
+    await expect(readFile(join(scratchRoot, 'pr-finalize-result-sess_test.json'))).rejects.toMatchObject({ code: 'ENOENT' });
   }));
 
   it('pins and integrates the current target and refuses to overwrite a divergent source', async () => fixture(async f => {

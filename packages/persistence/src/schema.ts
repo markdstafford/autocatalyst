@@ -108,6 +108,7 @@ export const messages = sqliteTable('messages', {
 ]);
 
 export const runs = sqliteTable('runs', {
+  workflowVariant: text('workflow_variant', { enum: ['legacy', 'docs_v1'] }).notNull().default('legacy'),
   id: text('id').primaryKey(),
   topicId: text('topic_id').notNull().references(() => topics.id),
   ownerJson: text('owner_json').notNull(),
@@ -123,6 +124,7 @@ export const runs = sqliteTable('runs', {
   updatedAt: text('updated_at').notNull()
 }, (table) => [
   index('runs_topic_created_idx').on(table.topicId, table.createdAt),
+  check('runs_workflow_variant_check', sql`${table.workflowVariant} IN ('legacy', 'docs_v1')`),
   uniqueIndex('runs_one_active_per_topic').on(table.topicId).where(sql`${table.terminal} = 0`)
 ]);
 

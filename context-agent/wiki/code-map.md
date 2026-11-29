@@ -12,7 +12,7 @@ Last updated: 2026-11-29 (Documentation compaction and review, #219).
 > How agents navigate the codebase. Keep this current: whenever you add, move, or significantly
 > change a module, update the relevant section in the same change.
 
-## Documentation compaction and review (#219)
+## Documentation compaction, review, and opt-in enrollment (#219–220)
 
 - [Docs review operations](docs-review.md) map the opt-in workflow, scripted fixture, status codes,
   protected Git applies, stale-base remediation, and upstream Micromanager dependency.
@@ -26,7 +26,22 @@ Last updated: 2026-11-29 (Documentation compaction and review, #219).
   proposals, journal custody, typed activity storage, and a full provisioned-base commit pin.
 - `packages/api-contract/src/docs-review.ts` defines `autocatalyst.docs_update.v1` and the proposal
   read contract. The service, routes and SDK expose the active proposal; the existing step history
-  and SSE checkpoint stream expose content-free docs outcomes. Built-in workflow data is unchanged.
+  and SSE checkpoint stream expose content-free docs outcomes. Review reads return a typed hold
+  until a pending apply is reconciled or the exact stale base is restored.
+- `run-workflows.ts` composes `docs_v1` from the legacy definition. Migration
+  `0018_run_workflow_variant.sql` defaults existing runs to `legacy`; both start transactions pin
+  the variant. `createPinnedRunWorkflowResolver` uses enrollment only before creation, then
+  reads the internal pin for projections and transitions.
+- `apps/control-plane/src/server.ts` checks skill, tenant route, connection credentials, and
+  adapter-local capabilities at admission, entry, and dispatch. Provider adapter
+  `checkDocsReadiness` validates native delivery without model inference.
+- `apps/web/src/runs/run-docs-pane.tsx` renders the universal Docs tab; `use-docs-review.ts`
+  scopes reads and actions to the selected authenticated review occurrence. `docs-diff.ts`
+  validates unified hunks against the manifest before any action. `docs-review-state.ts` maps
+  feedback blocks, holds, and durable Docs outcome labels.
+- Connected flow: `apps/web/e2e/docs-review.spec.ts` uses the built app and
+  `e2e/fixtures/docs-server.mjs` to script only the Docs producer; assertions read the published
+  fake Git remote.
 
 ## Implementation review test results (#164)
 
@@ -221,6 +236,8 @@ Last updated: 2026-11-29 (Documentation compaction and review, #219).
 - The pinned review snapshot checks credential-like filename patterns at token boundaries. Ordinary filenames such as `task-decomposition.md` must still materialize.
 
 - `apps/control-plane/src/publication-git.ts` applies containment, clean/idle branch verification, pinned integration and host push guards. `packages/core/src/pr-publication.ts` defines binding, attestation, receipt and initial recovery rules; `orchestrator.ts` and `pr-open-handler.ts` apply them to existing workflow IDs.
+- When a publication pin is present, `server.ts:createDelegatingExecutionEntryPoint` gives each finalizer one fresh, read-only review workspace, not the run's repo or scratch root. `source/`, `diff.txt`, and `special-entries.txt` are siblings in that workspace; the host validates the attempt-scoped result there. Claude starts in that root with Read/Glob/Grep only. Codex maps the read tools to its read-only shell. The OpenAI sandbox mounts the root beneath `/workspace`. See `publication-git.spec.ts` for the dispatch regression.
+- `apps/control-plane/src/native-history-launch.ts` locates private history beside the run scratch, not beside a pinned review's nested attempt root. The control-plane Codex wire integration checks actual subprocess startup in that attempt root for both initial publication and CI repair; the built fake-mode entrypoint test checks the captured result there over HTTP.
 - `packages/github-code-host-adapter/src/github-required-checks.ts` validates complete exact-head evidence. `packages/core/src/pr-lifecycle.ts` bounds reconciliation, including confirmation of pending pushes independent of tenant-scoped admission. `pr-ci-repair.ts` defines occurrence ownership and receipt-backed confirmation; `pr-repair-worker.ts` implements claim, guidance, final review, receipt recording and restart recovery. `packages/persistence/src/pr-ci-repair-repository.ts` and migration 0012 own atomic state and provenance.
 - `packages/api-contract/src/run-system-activity.ts`, `packages/core/src/pr-system-activity.ts`, and `apps/web/src/runs/pr-system-activity.tsx` expose and display typed evidence without new routes or SSE event types. `use-run-detail.ts` selects the current durable guidance pause; `run-detail-pane.tsx` reuses one form for spec and CI repair guidance. See [PR publication and repair](pr-publication.md) for state and operator gotchas.
 

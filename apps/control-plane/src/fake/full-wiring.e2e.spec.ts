@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { access, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -267,8 +267,30 @@ describe('production entrypoint fake-mode wiring (spawned child process)', () =>
     expect(generated).toMatchObject({ status: 'addressed', body: 'Lowercase output.' });
     expect(feedback).toContainEqual(expect.objectContaining({ id: general.id, status: 'addressed' }));
     await expectGuideHistory(client, runId, 2);
+    const paths = resolveFakeStatePaths(stateDir);
+    const hostRepo = FAKE_FIXTURE_PROJECT.hostRepository;
+    const scratch = join(paths.workspacesRoot, hostRepo.owner, hostRepo.name, runId, 'scratch');
+    await writeFile(join(scratch, 'old-result.json'), '{}');
     await client.replyToRun(runId, { kind: 'approve', body: 'Approved implementation.' });
     await waitForStep(client, runId, 'pr.human_review');
+    // A rebuilt production process must use the pinned attempt root, even with older scratch output.
+    const [review] = (await readdir(scratch)).filter(name => name.startsWith('publication-review-'));
+    expect(review).toEqual(expect.any(String));
+    const reviewRoot = join(scratch, review!);
+    const codePath = 'fake-implementer-round-1.txt';
+    const reviewedCode = await readFile(join(reviewRoot, 'source', codePath), 'utf8');
+    expect(await readFile(join(reviewRoot, 'diff.txt'), 'utf8')).toContain('+' + reviewedCode);
+    expect(await readFile(join(reviewRoot, 'special-entries.txt'), 'utf8')).toBe('');
+    const [finalizer] = (await client.listRunSessions(runId)).sessions.filter(session => session.step === 'pr.finalize');
+    expect(finalizer).toMatchObject({ role: 'reviewer', outcome: 'succeeded' });
+    const resultFile = 'pr-finalize-result-' + finalizer!.id + '.json';
+    expect(JSON.parse(await readFile(join(reviewRoot, resultFile), 'utf8'))).toMatchObject({ directive: 'advance' });
+    await expect(access(join(reviewRoot, 'source', '.git'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(access(join(reviewRoot, 'old-result.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(access(join(scratch, resultFile))).rejects.toMatchObject({ code: 'ENOENT' });
+    const { pullRequest } = await client.getRunPullRequest(runId);
+    expect((await execFileAsync('git', ['--git-dir', paths.fixtureRemote, 'show',
+      `refs/heads/${pullRequest.branch}:${codePath}`])).stdout).toBe(reviewedCode);
     const { testResults } = await client.listRunTestResults(runId);
     expect(testResults).toHaveLength(2);
     const [failed, passed] = testResults;
@@ -282,9 +304,7 @@ describe('production entrypoint fake-mode wiring (spawned child process)', () =>
       .every(item => item.status === 'resolved')).toBe(true);
 
     // Flip the PR state file to merged and reconcile; the run reaches done.
-    const { pullRequest } = await client.getRunPullRequest(runId);
     expect(pullRequest.number).toBe(101);
-    const paths = resolveFakeStatePaths(stateDir);
     await writeFile(pullRequestStateFile(paths, pullRequest.number), 'merged\n', 'utf-8');
     await client.reconcilePullRequests();
 

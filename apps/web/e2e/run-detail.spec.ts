@@ -199,7 +199,7 @@ test.describe('run detail pane', () => {
       };
 
       const assertPinnedWhileTabScrolls = async (): Promise<void> => {
-        for (const tab of ['Summary', 'Spec', 'Acceptance', 'Activity']) {
+        for (const tab of ['Summary', 'Spec', 'Acceptance', 'Docs', 'Activity']) {
           await page.getByRole('tab', { name: tab }).click();
           // Base UI keeps inactive panels mounted but `inert`; the active panel is the only
           // non-inert tabpanel. Let the tab switch settle before measuring.

@@ -11,7 +11,8 @@ import { asInternalSqliteDatabase, createDrizzleDomainRepositories, createSqlite
 import { readControlPlaneAppConfig } from '../config.js';
 import { createControlPlaneServer, type ControlPlaneServerOptions } from '../server.js';
 import { createControlPlaneClient } from '@autocatalyst/sdk';
-import { runWorkflows, DefaultOrchestrator, InMemoryRunEventBus, RunDispatchQueue, type ControlPlaneService } from '@autocatalyst/core';
+import { DefaultOrchestrator, InMemoryRunEventBus, RunDispatchQueue, type ControlPlaneService } from '@autocatalyst/core';
+import * as execution from '@autocatalyst/execution';
 import { readLaunchCounter } from './launch-context.js';
 import * as scriptedResults from './scripted-results.js';
 import * as scriptedLaunch from './scripted-launch.js';
@@ -328,11 +329,11 @@ function sdkFor(app: FastifyInstance) {
     baseUrl: 'http://fake.test', bearerToken: 'fake-mode-token',
     fetch: async (url, init) => {
       const response = await app.inject({
-        url: String(url), method: (init?.method ?? 'GET') as 'GET' | 'POST' | 'PATCH' | 'PUT',
+        url: String(url), method: (init?.method ?? 'GET') as 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
         headers: Object.fromEntries(new Headers(init?.headers)),
         ...(typeof init?.body === 'string' ? { payload: init.body } : {})
       });
-      return new Response(response.body, { status: response.statusCode });
+      return new Response(response.statusCode === 204 ? null : response.body, { status: response.statusCode });
     }
   });
 }
@@ -703,23 +704,6 @@ describe('testing guide fake-mode wiring without a listening socket', () => {
   }, 30_000);
 });
 
-const docsWorkflow: NonNullable<ControlPlaneServerOptions['workflowResolver']> = () => {
-  const builtin = runWorkflows.feature;
-  const i = builtin.steps.indexOf('pr.finalize');
-  return {
-    ...builtin,
-    phases: [...builtin.phases.slice(0, -1), { id: 'docs', label: 'Docs' }, builtin.phases.at(-1)!],
-    steps: [...builtin.steps.slice(0, i), 'docs.update', 'docs.human_review', ...builtin.steps.slice(i)],
-    transitions: {
-      ...builtin.transitions,
-      'implementation.human_review': { ...builtin.transitions['implementation.human_review'], advance: 'docs.update' },
-      'docs.update': { advance: 'docs.human_review' },
-      'docs.human_review': { advance: 'pr.finalize', revise: 'docs.update' },
-      'pr.human_review': { ...builtin.transitions['pr.human_review'], revise: 'implementation.build' }
-    }
-  };
-};
-
 async function docsWorkspace(stateDir: string, runId: string) {
   const db = createSqliteDatabase({ path: resolveFakeStatePaths(stateDir).databasePath });
   try {
@@ -740,13 +724,108 @@ async function startDocsImplementation(app: FastifyInstance) {
   return id;
 }
 
+async function createDocsRoutingTable(app: FastifyInstance) {
+  const client = sdkFor(app);
+  const { records } = await client.listConfigurationRecords();
+  const profile = records.find(record => record.kind === 'provider_profile');
+  if (!profile) throw new Error('Missing fake provider profile.');
+  const entries = ['spec.author', 'implementation.build', 'implementation.testing_guide', 'pr.finalize']
+    .map(step => ({ id: step, route: { mode: 'agent' as const, step, defaultForStep: true as const }, profileId: profile.id }));
+  const table = await client.createConfigurationRecord({ tenant: FAKE_TENANT, kind: 'model_routing_table', settings: { active: true, entries } });
+  const repair = (target = app) => sdkFor(target).updateConfigurationRecord(table.id, {
+    kind: 'model_routing_table', settings: { active: true, entries: [...entries, {
+      id: 'docs-implementer', route: { mode: 'agent', step: 'docs.update', role: 'implementer' }, profileId: profile.id
+    }] }
+  });
+  return { repair, id: table.id };
+}
+
+const routeRefusal = { status: 409, response: { error: { code: 'docs_not_ready', details: { category: 'route' } } } };
+
 describe('opt-in documentation review', () => {
+  it('refuses real enrollment when the canonical skill is not available', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'ac-no-skill-'));
+    const { fakeMode: _fake, ...config } = readControlPlaneAppConfig(['--fake-mode', '--fake-state-dir', stateDir], {});
+    const resolveSkills = vi.spyOn(execution, 'resolveSkills').mockResolvedValue({ requested: [], resolved: [] });
+    const app = await createControlPlaneServer({ ...config, enrollDocs: true, realRunnerDispatch: { enabled: true } });
+    harnesses.push({ app, stateDir });
+    try {
+      const projectId = await createSecretAndProject(app);
+      const client = sdkFor(app);
+      await expect(client.createConversationWithFirstRun({
+        projectId, identity: 'no-skill', topic: { title: 'Missing skill' },
+        submission: { kind: 'free_form', workKind: 'chore', body: 'Update the fixture.' }
+      })).rejects.toMatchObject({ status: 409, response: { error: { code: 'docs_not_ready', details: { category: 'skill' } } } });
+    } finally {
+      resolveSkills.mockRestore();
+    }
+  });
+
+  it('refuses enrollment atomically and keeps the approval readiness check after enrollment is turned off', async () => {
+    const { app, stateDir } = await startFakeServer({ enrollDocs: true });
+    const client = sdkFor(app);
+    const projectId = await createSecretAndProject(app);
+    const routing = await createDocsRoutingTable(app);
+    const response = await app.inject({ method: 'POST', url: '/v1/conversations', headers: AUTH, payload: {
+      projectId, identity: 'route-refusal', topic: { title: 'Route refusal' },
+      submission: { kind: 'issue_reference', body: 'Work on issue 1', issue: { number: 1 } }
+    } });
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toMatchObject(routeRefusal.response);
+    const db = createSqliteDatabase({ path: resolveFakeStatePaths(stateDir).databasePath });
+    const sqlite = asInternalSqliteDatabase(db).client;
+    try {
+      for (const table of ['conversations', 'topics', 'runs', 'run_steps']) {
+        expect(sqlite.prepare(`SELECT count(*) AS total FROM ${table}`).get()).toEqual({ total: 0 });
+      }
+    } finally { db.close(); }
+
+    await routing.repair();
+    // A matching route is not readiness: the dispatch connection must resolve
+    // the credential. Change the stored fixture profile after table validation.
+    const profile = (await client.listConfigurationRecords()).records.find(record => record.kind === 'provider_profile')!;
+    const credentialDb = createSqliteDatabase({ path: resolveFakeStatePaths(stateDir).databasePath });
+    try {
+      const raw = asInternalSqliteDatabase(credentialDb).client;
+      const update = raw.prepare('UPDATE configuration_records SET settings_json = ? WHERE id = ?');
+      update.run(JSON.stringify({ ...profile.settings, credentialSecretHandle: 'missing-fixture-credential' }), profile.id);
+      const refused = app.inject({ method: 'POST', url: '/v1/conversations', headers: AUTH, payload: {
+        projectId, identity: 'credential-refusal', topic: { title: 'Credential refusal' },
+        submission: { kind: 'issue_reference', body: 'Work on issue 1', issue: { number: 1 } }
+      } });
+      expect((await refused).json()).toEqual({ error: {
+        code: 'docs_not_ready', message: 'Documentation review is not ready.', details: { category: 'provider' }
+      } });
+      expect(raw.prepare('SELECT count(*) AS total FROM runs').get()).toEqual({ total: 0 });
+      update.run(JSON.stringify(profile.settings), profile.id);
+    } finally { credentialDb.close(); }
+    const id = await startRunFromIssue(app, projectId, 1);
+    await waitForStep(app, id, 'spec.human_review');
+    await approve(app, id);
+    await waitForStep(app, id, 'implementation.human_review');
+    const before = await client.listRunSteps(id);
+    await client.deleteConfigurationRecord(routing.id);
+    const broken = await createDocsRoutingTable(app);
+    await app.close();
+    const restarted = await startFakeServer({}, stateDir);
+    const after = sdkFor(restarted.app);
+    expect((await after.getRunWorkflow(id)).phases.map(phase => phase.id)).toContain('docs');
+    await expect(after.replyToRun(id, { kind: 'approve' })).rejects.toMatchObject(routeRefusal);
+    expect(await after.listRunSteps(id)).toEqual(before);
+    await broken.repair(restarted.app);
+    expect((await after.replyToRun(id, { kind: 'approve' })).run.currentStep).toBe('docs.update');
+    await waitForStep(restarted.app, id, 'pr.human_review');
+    expect((await after.listRunSteps(id)).steps.flatMap(step => step.systemActivity ?? [])).toContainEqual(
+      expect.objectContaining({ kind: 'docs', code: 'docs_skipped_empty' })
+    );
+  }, 35_000);
+
   it('applies agent edits, reconciles stale review bases, and publishes a second approved pass to the same PR', async () => {
     const used = new Map<string, number>();
     const agentPath = 'context-agent/docs-fixture.md';
     const humanPath = 'context-human/concepts/docs-fixture.md';
     const { app, stateDir } = await startFakeServer({
-      workflowResolver: docsWorkflow,
+      enrollDocs: true,
       fakeDocsResult({ stepId }) {
         if (!used.has(stepId)) used.set(stepId, used.size + 1);
         const pass = used.get(stepId);
@@ -771,7 +850,7 @@ describe('opt-in documentation review', () => {
     // Drift is unrelated to the manifest. The exact branch head still matters.
     await git('commit', '--allow-empty', '-m', 'Operator drift fixture');
     await expect(client.replyToRun(id, { kind: 'approve', docsReview: first.docsReview })).rejects.toMatchObject({ status: 409 });
-    expect(await client.getRunDocDiffProposal(id)).toEqual(first);
+    await expect(client.getRunDocDiffProposal(id)).rejects.toMatchObject({ status: 409, response: { error: { code: 'stale_docs_base' } } });
     expect((await client.listRunSteps(id)).steps.find(step => step.id === first.docsReview.gateStepId)?.systemActivity)
       .toEqual(expect.arrayContaining([expect.objectContaining({ code: 'docs_review_stale_base', proposalId: first.docsReview.proposalId })]));
     await git('reset', '--keep', first.reviewBaseRevision);
@@ -784,6 +863,9 @@ describe('opt-in documentation review', () => {
     const firstPr = await client.getRunPullRequest(id);
     const firstHead = (await git('rev-parse', 'HEAD')).stdout.trim();
     expect(await readFile(join(root, humanPath), 'utf8')).toBe('Reviewed docs 1\n');
+    const published = (branch: string, path: string) => promisify(execFile)('git',
+      ['--git-dir', resolveFakeStatePaths(stateDir).fixtureRemote, 'show', `refs/heads/${branch}:${path}`]);
+    expect((await published(firstPr.pullRequest.branch, humanPath)).stdout).toBe('Reviewed docs 1\n');
 
     expect((await client.replyToRun(id, { kind: 'feedback', title: 'Follow up', body: 'Revise the implementation.' })).run.currentStep)
       .toBe('implementation.build');
@@ -791,6 +873,11 @@ describe('opt-in documentation review', () => {
     await writeFile(join(root, 'second-pass-code.txt'), 'New implementation for review.\n');
     await git('add', 'second-pass-code.txt');
     await git('commit', '-m', 'Second implementation fixture');
+    const routing = await createDocsRoutingTable(app);
+    const implementationGate = await client.listRunSteps(id);
+    await expect(client.replyToRun(id, { kind: 'approve' })).rejects.toMatchObject(routeRefusal);
+    expect(await client.listRunSteps(id)).toEqual(implementationGate);
+    await routing.repair();
     await approve(app, id);
     await waitForStep(app, id, 'docs.human_review');
     const second = await client.getRunDocDiffProposal(id);
@@ -807,6 +894,8 @@ describe('opt-in documentation review', () => {
     expect((await client.getRunPullRequest(id)).pullRequest.id).toBe(firstPr.pullRequest.id);
     expect(await readFile(join(root, humanPath), 'utf8')).toBe('Reviewed docs 2\n');
     expect((await git('show', 'HEAD:second-pass-code.txt')).stdout).toBe('New implementation for review.\n');
+    expect((await published(firstPr.pullRequest.branch, humanPath)).stdout).toBe('Reviewed docs 2\n');
+    expect((await published(firstPr.pullRequest.branch, 'second-pass-code.txt')).stdout).toBe('New implementation for review.\n');
   }, 45_000);
 
   it('repairs failed CI on the same PR through fresh finalization and review without a docs binding', async () => {
@@ -821,7 +910,7 @@ describe('opt-in documentation review', () => {
     }));
     const checkState: { failedHead?: string } = {};
     const { app } = await startFakeServer({
-      workflowResolver: docsWorkflow,
+      enrollDocs: true,
       fakeDocsResult: compact,
       fakeCiRepair: true,
       codeHost: {
@@ -895,7 +984,7 @@ describe('opt-in documentation review', () => {
     ['missing', undefined, 'failed', 'docs_result_missing'],
     ['invalid', { agentEdits: [], humanEdits: [] }, 'failed', 'docs_result_invalid']
   ] as const)('distinguishes a %s result in durable run history', async (_kind, result, step, code) => {
-    const { app, stateDir } = await startFakeServer({ workflowResolver: docsWorkflow, fakeDocsResult: () => result });
+    const { app, stateDir } = await startFakeServer({ enrollDocs: true, fakeDocsResult: () => result });
     const client = sdkFor(app);
     const id = await startDocsImplementation(app);
     await waitForStep(app, id, step);
@@ -909,7 +998,7 @@ describe('opt-in documentation review', () => {
     await expect(client.getRunDocDiffProposal(id)).rejects.toMatchObject({ status: 404 });
     if (step === 'pr.human_review') {
       await app.close();
-      const restarted = await startFakeServer({ workflowResolver: docsWorkflow }, stateDir);
+      const restarted = await startFakeServer({}, stateDir);
       const after = await sdkFor(restarted.app).listRunSteps(id);
       expect(after.steps.flatMap(entry => entry.systemActivity ?? [])).toContainEqual(activity.find(entry => entry.code === code));
     }
@@ -918,7 +1007,7 @@ describe('opt-in documentation review', () => {
 
 describe('docs review recovery and feedback', () => {
   it.each(['restore', 'keep'])('parks a drifting host-only empty skip across restart (%s)', async remediation => {
-    const { app, stateDir } = await startFakeServer({ workflowResolver: docsWorkflow, fakeDocsResult: () => ({
+    const { app, stateDir } = await startFakeServer({ enrollDocs: true, fakeDocsResult: () => ({
       agentEdits: [{ path: 'context-agent/new.md', operation: 'add', text: 'Maintainer context\n' }],
       humanEdits: [], dispositions: []
     }) });
@@ -940,33 +1029,36 @@ describe('docs review recovery and feedback', () => {
         const history = await client.listRunSteps(id);
         expect(history.steps.flatMap(step => step.systemActivity ?? [])).toContainEqual(expect.objectContaining({ code: 'docs_review_stale_base' }));
       }, { timeout: 10_000 });
-      const proposal = await client.getRunDocDiffProposal(id);
-      expect(proposal.diff).toBe('');
+      await expect(client.getRunDocDiffProposal(id)).rejects.toMatchObject({ status: 409, response: { error: { code: 'stale_docs_base' } } });
+      const gate = (await client.listRunSteps(id)).steps.find(step => step.step === 'docs.human_review')!;
+      const checkpoint = gate.checkpointResult as { proposalId: string; basis: { baseline: string } };
+      const reference = { proposalId: checkpoint.proposalId, gateStepId: gate.id };
       const { git, root } = await docsWorkspace(stateDir, id);
       const drift = (await git('rev-parse', 'HEAD')).stdout.trim();
-      expect(drift).not.toBe(proposal.reviewBaseRevision);
+      expect(drift).not.toBe(checkpoint.basis.baseline);
       await app.close();
-      const restarted = await startFakeServer({ workflowResolver: docsWorkflow }, stateDir);
+      const restarted = await startFakeServer({}, stateDir);
       const after = sdkFor(restarted.app);
-      expect(await after.getRunDocDiffProposal(id)).toEqual(proposal);
+      await expect(after.getRunDocDiffProposal(id)).rejects.toMatchObject({ status: 409, response: { error: { code: 'stale_docs_base' } } });
       expect(await readFile(join(root, 'context-agent/new.md'), 'utf8')).toBe('Maintainer context\n');
       const history = await after.listRunSteps(id);
       expect(history.steps.some(step => step.step === 'pr.finalize' || step.step === 'failed')).toBe(false);
       expect(history.steps.flatMap(step => step.systemActivity ?? []).some(entry => entry.code === 'docs_skipped_empty')).toBe(false);
 
       if (remediation === 'restore') {
-        await git('reset', '--keep', proposal.reviewBaseRevision);
+        await git('reset', '--keep', checkpoint.basis.baseline);
+        expect((await after.getRunDocDiffProposal(id)).diff).toBe('');
         await new Promise(resolve => setTimeout(resolve, 150));
         expect((await after.getRun(id)).currentStep).toBe('docs.human_review');
-        await after.replyToRun(id, { kind: 'approve', docsReview: proposal.docsReview });
+        await after.replyToRun(id, { kind: 'approve', docsReview: reference });
         await waitForStep(restarted.app, id, 'pr.human_review');
         expect((await after.listRunSteps(id)).steps.flatMap(entry => entry.systemActivity ?? []))
           .not.toContainEqual(expect.objectContaining({ code: 'docs_skipped_empty' }));
         return;
       }
-      const comment = await after.createRunFeedback(id, { target: 'docs', docsReview: proposal.docsReview,
+      const comment = await after.createRunFeedback(id, { target: 'docs', docsReview: reference,
         title: 'Review comments', body: 'Keep this proposal active.' });
-      await expect(after.replyToRun(id, { kind: 'request_changes', docsReview: proposal.docsReview })).rejects.toMatchObject({ status: 409, response: { error: { code: 'stale_docs_base' } } });
+      await expect(after.replyToRun(id, { kind: 'request_changes', docsReview: reference })).rejects.toMatchObject({ status: 409, response: { error: { code: 'stale_docs_base' } } });
       expect((await after.listRunFeedback(id)).feedback.find(item => item.id === comment.id)?.status).toBe('open');
       expect((await git('rev-parse', 'HEAD')).stdout.trim()).toBe(drift);
 
@@ -974,7 +1066,7 @@ describe('docs review recovery and feedback', () => {
       spy.mockRestore();
       expect((await after.setRunStep(id, { step: 'implementation.human_review' })).run.currentStep).toBe('implementation.human_review');
       await expect(after.getRunDocDiffProposal(id)).rejects.toMatchObject({ status: 404 });
-      await expect(after.replyToRun(id, { kind: 'approve', docsReview: proposal.docsReview })).rejects.toMatchObject({ status: 409, response: { error: { code: 'stale_docs_review' } } });
+      await expect(after.replyToRun(id, { kind: 'approve', docsReview: reference })).rejects.toMatchObject({ status: 409, response: { error: { code: 'stale_docs_review' } } });
       expect((await git('rev-parse', 'HEAD')).stdout.trim()).toBe(drift);
     } finally { spy.mockRestore(); }
   }, 35_000);
@@ -982,7 +1074,7 @@ describe('docs review recovery and feedback', () => {
   it('pauses on a new decline even with no human edits and sends an originator reopen to a fresh producer', async () => {
     const fixture: { feedbackId?: string } = {};
     let reopened = false;
-    const { app } = await startFakeServer({ workflowResolver: docsWorkflow, fakeDocsResult: () => ({
+    const { app } = await startFakeServer({ enrollDocs: true, fakeDocsResult: () => ({
       agentEdits: [],
       humanEdits: fixture.feedbackId ? [] : [{ path: 'context-human/spec.md', operation: 'add', text: 'Proposed overview\n' }],
       dispositions: fixture.feedbackId ? [{
@@ -1024,7 +1116,7 @@ describe('docs review recovery and feedback', () => {
   }, 35_000);
 
   it('settles a human apply interrupted after Git updated without authorizing a second writer', async () => {
-    const { app, stateDir } = await startFakeServer({ workflowResolver: docsWorkflow, fakeDocsResult: () => ({
+    const { app, stateDir } = await startFakeServer({ enrollDocs: true, fakeDocsResult: () => ({
       agentEdits: [], humanEdits: [{ path: 'context-human/spec.md', operation: 'add', text: 'Approved overview\n' }],
       dispositions: []
     }) });
@@ -1044,12 +1136,12 @@ describe('docs review recovery and feedback', () => {
       const { git } = await docsWorkspace(stateDir, id);
       const applied = (await git('rev-parse', 'HEAD')).stdout.trim();
       expect(applied).not.toBe(proposal.reviewBaseRevision);
-      expect(await client.getRunDocDiffProposal(id)).toEqual(proposal);
+      await expect(client.getRunDocDiffProposal(id)).rejects.toMatchObject({ status: 409, response: { error: { code: 'docs_apply_pending' } } });
       await expect(client.cancelRun(id)).rejects.toMatchObject({ status: 409, response: { error: { code: 'docs_apply_pending' } } });
       await expect(client.replyToRun(id, { kind: 'approve', docsReview: proposal.docsReview })).rejects.toMatchObject({ status: 409, response: { error: { code: 'docs_apply_pending' } } });
       spy.mockRestore();
       await app.close();
-      const restarted = await startFakeServer({ workflowResolver: docsWorkflow }, stateDir);
+      const restarted = await startFakeServer({}, stateDir);
       await waitForStep(restarted.app, id, 'pr.human_review');
       const after = sdkFor(restarted.app);
       expect((await git('log', '--format=%s')).stdout.match(/docs: Apply approved documentation/gu)).toHaveLength(1);

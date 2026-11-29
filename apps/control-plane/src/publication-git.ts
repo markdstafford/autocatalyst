@@ -7,6 +7,7 @@ import { fullGitSha, type PublicationGitPort, type PublicationReviewSnapshot, ty
 
 const exec = promisify(execFile);
 const timeoutMs = 25_000;
+export const publicationReviewDirectoryPrefix = 'publication-review-';
 const operationMarkers = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer', 'BISECT_START', 'index.lock'];
 
 function ref(branch: string): string {
@@ -49,7 +50,7 @@ export async function materializePublicationReviewSnapshot(input: {
   if (!Buffer.from(utf8List, 'utf8').equals(rawList)) throw new Error('publication_review_source_invalid');
   const list = utf8List.split('\0').filter(Boolean);
   const diff = await git('diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', target, candidate, '--');
-  const reviewRoot = await mkdtemp(join(scratch, 'publication-review-'));
+  const reviewRoot = await mkdtemp(join(scratch, publicationReviewDirectoryPrefix));
   const sourceRoot = join(reviewRoot, 'source');
   await mkdir(sourceRoot, { mode: 0o700 });
   let total = 0;

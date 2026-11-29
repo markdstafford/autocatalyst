@@ -716,11 +716,12 @@ describe('createCodexAgentAdapter — structured results', () => {
       const stale = '{"stale":"spec authoring output"}';
       await writeFile(path.join(scratchRoot, 'step-result.json'), stale, 'utf8');
       const finalize = { directive: 'advance', findings: [] };
-      await runWithCapture(
+      const { calls } = await runWithCapture(
         [{ type: 'result', structuredOutput: finalize, result: { directive: 'advance' } }],
         makeCapture('autocatalyst.pr_finalize.v1', 'pr-finalize-result.json', 'pr.finalize'),
-        { scratchRoot }
+        { scratchRoot, role: 'reviewer', allowedTools: ['Read', 'Glob', 'Grep'] }
       );
+      expect(calls[0]).toMatchObject({ cwd: scratchRoot, sandbox: 'read-only', allowedTools: ['shell'] });
       expect(JSON.parse(await readFile(path.join(scratchRoot, 'pr-finalize-result.json'), 'utf8'))).toEqual(finalize);
       // The stale step-result.json is untouched.
       expect(await readFile(path.join(scratchRoot, 'step-result.json'), 'utf8')).toBe(stale);

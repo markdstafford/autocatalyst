@@ -111,6 +111,12 @@ export interface AgentProviderSession {
 }
 
 export interface AgentProviderAdapter {
+  /** Validate local delivery and provider requirements without running inference. */
+  checkDocsReadiness?(input: {
+    readonly connection: AgentConnection;
+    readonly skills: RunnerRunInput['environment']['skills'];
+    readonly capture: StructuredAgentResultCapture;
+  }): Promise<void>;
   /** Enforces read-only access to both roots and captures verdicts outside model tools. */
   readonly supportsSpecReview?: true;
   /** External authentication is owned and validated by the adapter, e.g. an approved local account. */

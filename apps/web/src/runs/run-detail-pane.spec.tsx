@@ -46,11 +46,11 @@ describe('RunDetailPane', () => {
     expect(region.getAttribute('data-pane-run-id')).toBe('run-7');
   });
 
-  it('shows the header and the four tabs in order', () => {
+  it('shows the header and the five tabs in order', () => {
     renderPane(makeRun({ id: 'run-1', issueTitle: 'Add the pane', workKind: 'feature' }));
     expect(screen.getByTestId('pane-run-title').textContent).toBe('Add the pane');
     const tabs = screen.getAllByRole('tab');
-    expect(tabs.map((tab) => tab.textContent)).toEqual(['Summary', 'Spec', 'Acceptance', 'Activity']);
+    expect(tabs.map((tab) => tab.textContent)).toEqual(['Summary', 'Spec', 'Acceptance', 'Docs', 'Activity']);
   });
 
   it('shows the Summary facts on the default tab', async () => {

@@ -1,7 +1,8 @@
+import type { RunRepository } from './domain-repositories.js';
 import type { Run } from '@autocatalyst/api-contract';
 
 import { isKnownRunStepId, runStepCatalog, type RunPhase, type RunStepId } from './run-step-catalog.js';
-import { getRunWorkflowForWorkKind, isKnownRunWorkflowId, type RunWorkflowDefinition } from './run-workflows.js';
+import { getRunWorkflowForWorkKind, isKnownRunWorkflowId, supportsDocsWorkflow, type RunWorkflowDefinition } from './run-workflows.js';
 
 export type RunWorkflowResolverInput =
   | { readonly kind: 'new_conversation'; readonly workKind: string; readonly tenant: string; readonly projectId: string }
@@ -21,8 +22,20 @@ export function requestedWorkflowWorkKind(input: RunWorkflowResolverInput): stri
   return input.kind === 'existing_run' ? input.run.workKind : input.workKind;
 }
 
-export const defaultRunWorkflowResolver: RunWorkflowResolver = (input) =>
-  getRunWorkflowForWorkKind(requestedWorkflowWorkKind(input));
+export const defaultRunWorkflowResolver = createPinnedRunWorkflowResolver({}, false);
+
+export function createPinnedRunWorkflowResolver(
+  runs: Pick<RunRepository, 'findWorkflowVariant'>,
+  enrollDocs: boolean
+): RunWorkflowResolver {
+  return async input => {
+    const kind = requestedWorkflowWorkKind(input);
+    const variant = input.kind === 'existing_run'
+      ? await runs.findWorkflowVariant?.(input.run.id) ?? 'legacy'
+      : enrollDocs && supportsDocsWorkflow(kind) ? 'docs_v1' : 'legacy';
+    return getRunWorkflowForWorkKind(kind, variant);
+  };
+}
 
 export const runWorkflowStopSteps = ['canceled', 'failed'] as const;
 const stopSteps: ReadonlySet<string> = new Set(runWorkflowStopSteps);

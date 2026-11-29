@@ -40,7 +40,7 @@ import { createConversationWithFirstRunResponseSchema, feedbackResponseSchema, i
 import { runActionResponseSchema, renameRunRequestSchema, type RunActionResponse, type RenameRunRequest, type SetRunStepRequest } from '@autocatalyst/api-contract';
 import type { ReconcilePullRequestsResponse } from '@autocatalyst/api-contract';
 
-import { defaultRunWorkflowResolver, resolveRunWorkflow, type RunWorkflowResolver } from './run-workflow-resolver.js';
+import { createPinnedRunWorkflowResolver, resolveRunWorkflow, type RunWorkflowResolver } from './run-workflow-resolver.js';
 import { projectRunWorkflow } from './run-workflow-projection.js';
 
 import {
@@ -91,6 +91,7 @@ export type ControlPlaneServiceErrorCode =
   | 'unknown_test_items'
   | 'invalid_feedback_anchor'
   | 'invalid_docs_feedback'
+  | 'docs_not_ready'
   | 'feedback_gate_blocked'
   | 'unsupported_pause'
   | typeof pullRequestCheckFailedErrorCode;
@@ -340,6 +341,7 @@ export interface DefaultControlPlaneServiceOptions {
   readonly artifacts: ArtifactRepository;
   readonly testingGuides?: TestingGuideRepository;
   readonly docsStore?: DocsStore;
+  readonly verifyDocsReviewBase?: (run: Run, branch: string, sha: string) => Promise<boolean>;
   readonly testResults?: TestResultRepository;
   readonly feedback: FeedbackRepository;
   readonly runWorkspaceMetadata: RunWorkspaceMetadataRepository;
@@ -406,7 +408,8 @@ function mapOrchestratorErrorCode(code: OrchestratorErrorCode): ControlPlaneServ
     case 'missing_run':
       return 'not_found';
     case 'active_run_conflict':
-      return 'active_run_conflict';
+    case 'docs_not_ready':
+      return code;
     default:
       return 'persistence_failed';
   }
@@ -536,6 +539,7 @@ export class DefaultControlPlaneService implements ControlPlaneService {
   readonly #policy: PolicyDecisionPoint;
   readonly #artifacts: ArtifactRepository;
   readonly #docsStore: DocsStore | undefined;
+  readonly #verifyDocsReviewBase: DefaultControlPlaneServiceOptions['verifyDocsReviewBase'];
   readonly #testingGuides: TestingGuideRepository | undefined;
   readonly #testResults: TestResultRepository | undefined;
   readonly #feedback: FeedbackRepository;
@@ -553,13 +557,14 @@ export class DefaultControlPlaneService implements ControlPlaneService {
     this.#orchestrator = options.orchestrator;
     this.#runs = options.runs;
     this.#topics = options.topics;
-    this.#workflowResolver = options.workflowResolver ?? defaultRunWorkflowResolver;
+    this.#workflowResolver = options.workflowResolver ?? createPinnedRunWorkflowResolver(options.runs, false);
     this.#runSteps = options.runSteps;
     this.#events = options.events;
     this.#policy = options.policy;
     this.#artifacts = options.artifacts;
     this.#testingGuides = options.testingGuides;
     this.#docsStore = options.docsStore;
+    this.#verifyDocsReviewBase = options.verifyDocsReviewBase;
     this.#testResults = options.testResults;
     this.#feedback = options.feedback;
     this.#runWorkspaceMetadata = options.runWorkspaceMetadata;
@@ -651,8 +656,8 @@ export class DefaultControlPlaneService implements ControlPlaneService {
             cause: error
           });
         }
-        if (error.code === 'active_run_conflict') {
-          throw new ControlPlaneServiceError('active_run_conflict', error.message, {
+        if (error.code === 'active_run_conflict' || error.code === 'docs_not_ready') {
+          throw new ControlPlaneServiceError(error.code, error.message, {
             details: error.details,
             cause: error
           });
@@ -896,6 +901,15 @@ export class DefaultControlPlaneService implements ControlPlaneService {
     }
     const current = await this.#runSteps.findById(step.id);
     if (!current || current.endedAt !== null) throw new ControlPlaneServiceError('not_found', 'No active documentation proposal.');
+    if (await this.#docsStore.pending(input)) {
+      throw new ControlPlaneServiceError('conflict', 'Documentation apply is held for reconciliation.', { details: { code: 'docs_apply_pending' } });
+    }
+    // Durable Activity is an audit trail, not a live lock. Check the *exact*
+    // stored review base when a hold was recorded, without accepting a new base.
+    if (current.systemActivity?.some(entry => entry.code === 'docs_review_stale_base') &&
+        !await this.#verifyDocsReviewBase?.(run, proposal.branch, proposal.reviewBaseSha)) {
+      throw new ControlPlaneServiceError('conflict', 'The documentation review base has changed.', { details: { code: 'stale_docs_base' } });
+    }
     return runDocDiffProposalSchema.parse({
       docsReview: { gateStepId: step.id, proposalId: proposal.id }, producerStepId: proposal.producerStepId,
       implementationRevision: proposal.implementationSha, reviewBaseRevision: proposal.reviewBaseSha,

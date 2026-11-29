@@ -43,6 +43,7 @@ export interface ControlPlaneAppConfig {
   readonly clientDirectory?: string;
   /** Present and enabled only when the control plane runs in deterministic fake mode. */
   readonly fakeMode?: FakeModeConfig;
+  readonly enrollDocs?: boolean;
 }
 
 const DEFAULT_RUN_CONCURRENCY = 2;
@@ -290,6 +291,7 @@ export function readControlPlaneAppConfig(
   const clientDirectory = parseClientDirectory(argv, env);
 
   return {
+    ...(parseBooleanEnv(env['AUTOCATALYST_ENROLL_DOCS'], 'AUTOCATALYST_ENROLL_DOCS') ? { enrollDocs: true } : {}),
     port: parsePort(portValue),
     databasePath: parseDatabasePath(databasePathValue),
     bearerToken: parseBearerToken(bearerTokenValue),

@@ -1,6 +1,6 @@
 /**
  * The Run detail pane: a side complementary region that reflects the selected run with a
- * header, a stable four-tab model (Summary, Spec, Acceptance, Activity), the Summary
+ * header, a stable tab model (Summary, Spec, Acceptance, Docs, Activity), the Summary
  * facts, and live status changes from the control-plane event stream.
  *
  * The selected run is the single source of truth from the run list state (the `run`
@@ -25,6 +25,9 @@ import { AcceptanceGuide } from '../features/acceptance/acceptance-guide.js';
 import type { Mark } from '../features/acceptance/acceptance-state.js';
 import { RunDetailAcceptanceOverlay } from './run-detail-acceptance-overlay.js';
 import { useRunDetailFooterOptional } from './run-detail-footer.js';
+import { RunDocsPane } from './run-docs-pane.js';
+import { canDecideGate } from './gate-decision.js';
+import { docsActivityCopy, latestDocsOutcome } from './docs-review-state.js';
 import { RunDetailHeader } from './run-detail-header.js';
 import { RunActivity } from './run-activity.js';
 import { RunProgress } from './run-progress.js';
@@ -235,6 +238,9 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
   const expandLabel = showSpecExpand ? getAction('expand-spec').name : 'Expand';
 
   const panelClass = 'min-h-0 flex-1 overflow-auto pb-4 pt-3';
+  const docsOutcome = detail.activity.workflow.value?.phases.some(phase => phase.id === 'docs') &&
+    !run.currentStep.startsWith('implementation.') && run.currentStep !== 'docs.human_review'
+    ? latestDocsOutcome(detail.activity.steps.value) : undefined;
   return (
     <>
       <div data-testid="pane-bar" className="flex h-pane-bar shrink-0 items-center justify-end gap-2 border-b border-border px-3">
@@ -284,7 +290,12 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
           }}
         >
           <TabPanel value="summary" className={panelClass}>
-            <RunProgress run={run} workflow={detail.activity.workflow.value} attempts={detail.activity.steps.value} />
+            <RunProgress run={run} workflow={detail.activity.workflow.value} attempts={detail.activity.steps.value}
+              {...(canDecideGate(run, 'docs.human_review') ? { onDocs: () => setKeptTabId('docs') } : {})} />
+            {docsOutcome ? <p className="mb-4 text-sm text-subtext">
+              {docsActivityCopy[docsOutcome.code]}{' · '}
+              <button type="button" className="text-primary underline" onClick={() => setKeptTabId('activity')}>View Activity</button>
+            </p> : null}
             <RunDetailSummary
               run={run}
               pullRequest={detail.pullRequest}
@@ -311,6 +322,9 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
           <TabPanel value="acceptance" className={panelClass}>
             {!acceptanceExpanded ? <AcceptanceGuide detail={acceptance} viewRef={paneGuide}
               hasPullRequest={detail.pullRequest.status === 'success' && detail.pullRequest.value !== null} /> : null}
+          </TabPanel>
+          <TabPanel value="docs" className={panelClass}>
+            <RunDocsPane run={run} detail={detail} onActivity={() => setKeptTabId('activity')} />
           </TabPanel>
           <TabPanel value="activity" className={panelClass} keepMounted>
             <RunActivity run={run} activity={detail.activity} sessions={detail.sessions} active={visibleTab === 'activity'} />

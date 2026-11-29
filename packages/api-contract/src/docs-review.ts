@@ -1,5 +1,18 @@
 import { z } from 'zod';
 
+export const docsNotReadyErrorCode = 'docs_not_ready' as const;
+export const docsReadinessDetailsSchema = z.object({
+  category: z.enum(['skill', 'route', 'provider'])
+}).strict();
+export type DocsReadinessCategory = z.infer<typeof docsReadinessDetailsSchema>['category'];
+export const docsNotReadyResponseSchema = z.object({
+  error: z.object({
+    code: z.literal(docsNotReadyErrorCode),
+    message: z.string().min(1),
+    details: docsReadinessDetailsSchema
+  })
+});
+
 export const DOCS_UPDATE_SCHEMA_ID = 'autocatalyst.docs_update.v1';
 export const DOCS_MAX_EDITS = 100;
 export const DOCS_MAX_TEXT_BYTES = 1024 * 1024;
