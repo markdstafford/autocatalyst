@@ -2968,13 +2968,16 @@ describe('production reviewed Codex reuse', () => {
         await writeFile(join(root, 'package.json'), '{"type":"commonjs"}');
         const providerTrace = join(root, 'provider-turns.jsonl');
         const authorPid = join(root, 'author.pid');
+        const publicationTrace = join(root, 'publication-reviews.jsonl');
 
         // A disposable App Server wire fixture; the control-plane and Codex
         // adapter take the same path they take with the signed-in executable.
         await writeFile(join(root, 'codex'), '#!' + process.execPath + '\n' + String.raw`
 if (process.argv.includes('--version')) { console.log('codex-cli 0.171.0'); process.exit(); }
 const fs = require('node:fs');
+const path = require('node:path');
 const trace = ${JSON.stringify(providerTrace)}, authorPid = ${JSON.stringify(authorPid)};
+const publicationTrace = ${JSON.stringify(publicationTrace)};
 const spec = ${spec};
 const firstAccepted = spec ? 1 : 0;
 let model, calls = 0;
@@ -2989,14 +2992,30 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     const expected = !spec && params.model === 'fixture-author' ? 'workspace-write' : 'read-only';
     if (!params.ephemeral || params.sandbox !== expected) process.exit(13);
     model = params.model;
+    if (model === 'fixture-finalizer' && (params.cwd !== process.cwd() ||
+        params.approvalPolicy !== 'never' ||
+        JSON.stringify(params.config['sandbox_workspace_write.writable_roots']) !== JSON.stringify([params.cwd]))) process.exit(14);
     reply({ thread: { id: 'private-thread-' + process.pid }, model, modelProvider: 'openai', sandbox: { type: expected === 'read-only' ? 'readOnly' : 'workspaceWrite' } });
   } else if (method === 'turn/start') {
     const position = fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').trim().split('\n').length : 0;
     const ids = [...new Set(params.input[0].text.match(/fb_[a-z0-9_-]+/g) || [])];
     const author = model === 'fixture-author';
-    fs.appendFileSync(trace, JSON.stringify({ role: author ? 'implementer' : 'reviewer', pid: process.pid }) + '\n');
     let result;
-    if (author) {
+    if (model === 'fixture-finalizer') {
+      const cwd = process.cwd();
+      const code = fs.readFileSync('source/fixture-code.txt', 'utf8');
+      const diff = fs.readFileSync('diff.txt', 'utf8');
+      if (!path.basename(cwd).startsWith('publication-review-') ||
+          fs.statSync('diff.txt').mode & 0o222 || fs.statSync('special-entries.txt').mode & 0o222 ||
+          fs.statSync('source/fixture-code.txt').mode & 0o222 ||
+          fs.readFileSync('special-entries.txt', 'utf8') !== '' ||
+          fs.existsSync('source/.git') || fs.existsSync('old-result.json') ||
+          !diff.includes('+' + code) || !params.input[0].text.includes('Read diff.txt and special-entries.txt alongside source/') ||
+          params.sandboxPolicy?.type !== 'readOnly' || params.sandboxPolicy?.networkAccess !== false) process.exit(15);
+      fs.appendFileSync(publicationTrace, JSON.stringify({ cwd, code }) + '\n');
+      result = { directive: 'advance', titleSubject: 'exercise fixture continuity', validationSummary: [], findings: [] };
+    } else if (author) {
+      fs.appendFileSync(trace, JSON.stringify({ role: 'implementer', pid: process.pid }) + '\n');
       if (position === firstAccepted) fs.writeFileSync(authorPid, String(process.pid));
       if (!spec) fs.writeFileSync('fixture-code.txt',
         params.input[0].text.includes('Repair only the observed required CI failure') ? 'repaired\n' : 'initial\n');
@@ -3005,9 +3024,12 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
         dispositions: (spec && position === 0 ? ['unrequested'] : ids).map(feedbackId => ({
           feedbackId, disposition: 'fixed', summary: 'Clarified the scope.'
         })) };
-    } else result = calls === 0
-      ? { status: 'findings', findings: [{ scope: 'document', title: 'Clarify scope', body: 'The fixture must clarify scope.', severity: 'blocker' }] }
-      : { status: 'satisfied' };
+    } else {
+      fs.appendFileSync(trace, JSON.stringify({ role: 'reviewer', pid: process.pid }) + '\n');
+      result = calls === 0
+        ? { status: 'findings', findings: [{ scope: 'document', title: 'Clarify scope', body: 'The fixture must clarify scope.', severity: 'blocker' }] }
+        : { status: 'satisfied' };
+    }
     const complete = () => {
       const turnId = 'turn-' + (++calls);
       const threadId = params.threadId;
@@ -3037,9 +3059,16 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
             });
             entries.push({ id: role, profileId, route: { mode: 'agent', step, role } });
             if (!spec && role === 'reviewer') entries.push(
-              { id: 'guide', profileId, route: { mode: 'agent', step: 'implementation.testing_guide', role: 'implementer' } },
-              { id: 'final', profileId, route: { mode: 'agent', step: 'pr.finalize', role: 'reviewer' } }
+              { id: 'guide', profileId, route: { mode: 'agent', step: 'implementation.testing_guide', role: 'implementer' } }
             );
+          }
+          if (!spec) {
+            const { id: profileId } = await configurations.create({
+              tenant: hardcodedDevelopmentPrincipal.tenantId, kind: 'provider_profile',
+              providerKind: 'codex', adapterId: 'codex-app-server-business',
+              settings: { profileName: 'final-review', model: { provider: 'openai', model: 'fixture-finalizer' } }
+            });
+            entries.push({ id: 'final', profileId, route: { mode: 'agent', step: 'pr.finalize', role: 'reviewer' } });
           }
         } finally { fixtureDb.close(); }
         let service: ControlPlaneService | undefined;
@@ -3048,7 +3077,6 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
         // The Codex build reviewer cannot implement the existing Read/Glob/Grep-only
         // policy. Keep that policy intact and use a fixture reviewer for build.
         let reviews = 0;
-        let finalReviews = 0;
         let branch: string | undefined;
         let failedHead: string | undefined;
         const prUrl = 'https://github.com/integration/host-repo/pull/1';
@@ -3065,11 +3093,8 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
                 let result: object;
                 if (step === 'implementation.testing_guide') {
                   result = { instructions: 'Check the fixture.', items: [{ text: 'Read the fixture file.' }] };
-                } else if (step === 'pr.finalize') {
-                  finalReviews++;
-                  expect(input.runInput.nativeConversation?.mode).toBe('fresh_only');
-                  result = { directive: 'advance', titleSubject: 'exercise fixture continuity', validationSummary: [], findings: [] };
                 } else {
+                  expect(step).toBe('implementation.build');
                   const round = ++reviews;
                   result = round === 1
                     ? { status: 'findings', findings: [{ title: 'Clarify scope', body: 'The fixture must clarify scope.', severity: 'blocker' }] }
@@ -3160,10 +3185,13 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
           expect(sessions.filter((session: { step: string }) => session.step === step)).toHaveLength(turns.length);
           if (!spec && !killIdle) {
             const beforeApproval = createSqliteDatabase({ path: databasePath });
+            let scratchRoot: string;
             try {
               const metadata = await createDrizzleDomainRepositories(beforeApproval).runWorkspaceMetadata.findByRunId(runId);
               branch = metadata?.workspaceHandle;
               expect(branch).toEqual(expect.any(String));
+              scratchRoot = join(metadata!.workspaceRepoRoot, '..', 'scratch');
+              await writeFile(join(scratchRoot, 'old-result.json'), '{}');
             } finally { beforeApproval.close(); }
             const approve = await app.inject({ method: 'POST', url: `/v1/runs/${runId}/replies`, headers,
               payload: { kind: 'approve', body: 'Approved.' } });
@@ -3178,7 +3206,20 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
             const adoption = logs.find(row => row['event'] === 'reviewed_conversation_reuse' &&
               row['role'] === 'implementer' && row['reason'] === 'repair_adopted' && row['decision'] === 'resume_submitted');
             expect(adoption).toMatchObject({ conversationId: selected!['conversationId'] });
-            expect(finalReviews).toBe(2);
+            const finalReviews: { cwd: string; code: string }[] = (await readFile(publicationTrace, 'utf8'))
+              .trim().split('\n').map(line => JSON.parse(line));
+            expect(finalReviews.map(({ code }) => code)).toEqual(['initial\n', 'repaired\n']);
+            expect(new Set(finalReviews.map(({ cwd }) => cwd)).size).toBe(2);
+            const finalSessions = (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/sessions`, headers }))
+              .json().sessions.filter((session: { step: string }) => session.step === 'pr.finalize');
+            expect(finalSessions).toHaveLength(2);
+            for (const { cwd } of finalReviews) {
+              expect(join(cwd, '..')).toBe(scratchRoot);
+              const [resultFile] = (await readdir(cwd)).filter(name => name.startsWith('pr-finalize-result-'));
+              expect(resultFile).toEqual(expect.any(String));
+              expect(JSON.parse(await readFile(join(cwd, resultFile!), 'utf8'))).toMatchObject({ directive: 'advance' });
+            }
+            expect((await readdir(scratchRoot)).some(name => name.startsWith('pr-finalize-result-'))).toBe(false);
             expect((await execFileAsync('git', ['show', `refs/heads/${branch}:fixture-code.txt`], { cwd: source })).stdout).toBe('repaired\n');
             const pr = (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/pull-request`, headers })).json().pullRequest;
             expect(pr).toMatchObject({ url: prUrl, branch, state: 'open' });

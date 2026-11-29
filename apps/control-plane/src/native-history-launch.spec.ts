@@ -268,9 +268,26 @@ describe('production native history composition', () => {
       const runRoot = join(workspaceRoot, 'run_final');
       const ws = environment.workspace;
       if (ws.shape !== 'two_roots') throw new Error('Expected two roots.');
-      expect(await fresh({ ...environment, workspace: { ...ws, repoRoot: join(ws.scratchRoot, 'review', 'source') } }, profile))
-        .toEqual({ mode: 'fresh_only', verifiedNonPersistence: false,
-          protectedHistoryRoots: [host.homes.codex, host.homes.claude, join(runRoot, privateConversationDirectory)] });
+      const reviewRoot = join(ws.scratchRoot, 'publication-review-test');
+      const { context } = environment;
+      const isolated = { ...environment,
+        context: { ...context, run: { ...context.run, currentStep: 'pr.finalize' } },
+        workspace: { shape: 'scratch_only' as const, scratchRoot: reviewRoot, workspaceRoots: [reviewRoot] }
+      };
+      expect(await fresh(isolated, profile)).toEqual({ mode: 'fresh_only', verifiedNonPersistence: false,
+        protectedHistoryRoots: [host.homes.codex, host.homes.claude, join(runRoot, privateConversationDirectory)] });
+      const localOnly = createNativeHistoryLaunch({ supervisor: undefined, homes: { codex: undefined, claude: undefined } });
+      await mkdir(join(runRoot, privateConversationDirectory));
+      const freshLocalOnly = localOnly.protectFresh(async () => ({ mode: 'fresh_only', verifiedNonPersistence: false }));
+      expect((await freshLocalOnly(isolated, profile))?.protectedHistoryRoots)
+        .toEqual([join(runRoot, privateConversationDirectory)]);
+      const sourceRoot = join(reviewRoot, 'source');
+      expect((await freshLocalOnly({
+        ...environment,
+        context: { ...context, run: { ...context.run, currentStep: 'docs.update' } },
+        workspace: { ...ws, scratchRoot: reviewRoot, repoRoot: sourceRoot, workspaceRoots: [sourceRoot, reviewRoot] }
+      }, profile))?.protectedHistoryRoots)
+        .toEqual([join(runRoot, privateConversationDirectory)]);
       await expect(fresh({ ...environment, environment: {
         ...environment.environment, variables: { CODEX_HOME: host.homes.codex }
       } }, profile)).rejects.toThrow('Fresh native login is not isolated');
