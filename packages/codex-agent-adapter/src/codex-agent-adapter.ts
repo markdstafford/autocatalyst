@@ -1,4 +1,4 @@
-import { DOCS_UPDATE_SCHEMA_ID, TESTING_GUIDE_SCHEMA_ID } from '@autocatalyst/api-contract';
+import { DOCS_UPDATE_SCHEMA_ID, TESTING_GUIDE_SCHEMA_ID, verifiedAgentSandboxRuntime } from '@autocatalyst/api-contract';
 import type { CodexAccountingAnomaly } from './codex-usage.js';
 import { access, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -10,6 +10,7 @@ import type {
   AgentProviderSessionInput,
   AgentProviderSessionMetadata,
   AgentTokenUsage,
+  CandidateAgentSandbox,
   ProcessLaunchConfig,
   ProviderCapabilityDegradation,
   StructuredAgentResultCapture
@@ -95,6 +96,7 @@ export interface CodexNativeEvent {
 }
 
 export interface CodexSessionLaunchOptions {
+  readonly agentSandbox?: CandidateAgentSandbox;
   readonly conversation?: import('@autocatalyst/execution').NativeConversationTurn;
   readonly onUsage?: (usage: AgentTokenUsage, anomalies?: readonly CodexAccountingAnomaly[]) => void;
   readonly prompt: string;
@@ -615,9 +617,9 @@ export function createCodexAgentAdapter(
         env.toolPolicy.agentSandbox, input.telemetryContext.role,
         sandbox === 'read-only' ? 'read_only' : env.toolPolicy.accessMode
       );
-      // The ADR and pinned native enforcement evidence are separate prerequisites.
-      // Until both exist, do not send alternate sandbox configuration or submit tools.
-      if (hasAgentSandboxOptIn(agentSandbox)) {
+      const optIn = hasAgentSandboxOptIn(agentSandbox);
+      const verifiedRuntime = optIn ? verifiedAgentSandboxRuntime(adapterId, agentSandbox) : undefined;
+      if (optIn && !verifiedRuntime) {
         const error = new AgentSandboxPolicyUnsupportedError('Codex', agentSandbox);
         safeLog('warn', 'codex.adapter.agent_sandbox_rejected', {
           runId, step, role: input.telemetryContext.role, adapterId, category: error.code,
@@ -778,6 +780,7 @@ export function createCodexAgentAdapter(
           const instructions = instructionParts.join('\n\n');
 
           const native = launch({
+            ...(verifiedRuntime ? { agentSandbox: { policy: agentSandbox, verifiedRuntime } } : {}),
             ...(runInput.nativeConversation ? { conversation: runInput.nativeConversation } : {}),
             prompt,
             instructions,
@@ -886,6 +889,9 @@ export function createCodexAgentAdapter(
           const safeDetail = buildSafeAdapterFailureLogDetail(err, profile.providerKind);
           const failureCode = typeof safeDetail.code === 'string' ? safeDetail.code : undefined;
           safeLog('error', 'codex.adapter.session_failed', {
+            ...(err instanceof AgentSandboxPolicyUnsupportedError ? {
+              category: err.code, role, network: agentSandbox.network, allowLocalBinding: agentSandbox.allowLocalBinding
+            } : {}),
             runId,
             step,
             adapterId,

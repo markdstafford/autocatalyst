@@ -1,5 +1,6 @@
 import {
   createProjectRequestSchema,
+  unverifiedAgentSandboxAdapters,
   updateProjectRequestSchema,
   type Project,
   type ProjectAgentSandbox
@@ -144,6 +145,7 @@ export function ProjectEditor({ initialProject, fromRuns, onCreated, onCancel, o
   }, []);
 
   const { plan, errors } = prepareSave(draft, saved);
+  const unverifiedAdapters = unverifiedAgentSandboxAdapters(draft.agentSandbox);
   const saving = result.phase === 'saving';
   const canSave = plan !== undefined && !Object.keys(errors).length && !saving;
   const fieldError = (name: FieldName, showLocal = true): string | undefined =>
@@ -345,6 +347,11 @@ export function ProjectEditor({ initialProject, fromRuns, onCreated, onCancel, o
             Allow local test servers
           </label>
           <p className="text-sm text-subtext">Use this for tests on 127.0.0.1, not to publish a service.</p>
+          {unverifiedAdapters.length > 0 ? (
+            <p className="text-sm text-red">
+              This selection will fail writable implementer runs on these unverified adapters: {unverifiedAdapters.join(', ')}.
+            </p>
+          ) : null}
         </FormGroup>
         <SaveStatus result={result} />
         <div className="flex justify-end gap-2">

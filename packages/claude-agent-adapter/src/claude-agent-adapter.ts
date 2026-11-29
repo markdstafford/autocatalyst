@@ -1,4 +1,4 @@
-import { DOCS_UPDATE_SCHEMA_ID, TESTING_GUIDE_SCHEMA_ID } from '@autocatalyst/api-contract';
+import { DOCS_UPDATE_SCHEMA_ID, TESTING_GUIDE_SCHEMA_ID, verifiedAgentSandboxRuntime } from '@autocatalyst/api-contract';
 import { createHash } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 
@@ -15,6 +15,7 @@ import type {
   AgentProviderSessionInput,
   AgentProviderSessionMetadata,
   AgentTokenUsage,
+  CandidateAgentSandbox,
   ProcessLaunchConfig,
   ProviderCapabilityDegradation,
   ProviderSchemaProjection,
@@ -23,6 +24,7 @@ import type {
 } from '@autocatalyst/execution';
 import {
   AgentSandboxPolicyUnsupportedError,
+  agentSandboxRegistryHosts,
   ClassifiedProviderFailureError,
   PR_FINALIZE_SCHEMA_ID,
   ProviderConfigurationError,
@@ -44,6 +46,7 @@ import {
 } from '@autocatalyst/execution';
 
 import { claudeSubscriptionEnvironment, claudeSubscriptionIdentity, probeClaudeSubscription } from './subscription-auth.js';
+import { readClaudeLaunchBuild, readClaudeSdkVersion } from './claude-launch-build.js';
 
 import { materializeClaudeSkillPlugins } from './skill-materialization.js';
 
@@ -94,6 +97,7 @@ export interface ClaudeNativeEvent {
 }
 
 export interface ClaudeSessionLaunchOptions {
+  readonly agentSandbox?: CandidateAgentSandbox;
   readonly ownSkills?: () => () => void;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
@@ -329,7 +333,8 @@ class ClaudeLiveQuery {
 // while still making the adapter package own its provider SDK dependency.
 export async function* realSDKLaunch(
   opts: ClaudeSessionLaunchOptions,
-  queryOverride?: ClaudeSdkQuery
+  queryOverride?: ClaudeSdkQuery,
+  observeProbeMessage?: (message: Record<string, unknown>) => void
 ): AsyncIterable<ClaudeNativeEvent> {
   opts.signal?.throwIfAborted();
   // All SDK options come from the runner. Do this even without protected
@@ -379,6 +384,47 @@ export async function* realSDKLaunch(
     ...(opts.structuredResult !== undefined ? { outputFormat: opts.structuredResult.outputFormat } : {})
   };
 
+  const requested = opts.agentSandbox?.policy;
+  if (requested && hasAgentSandboxOptIn(requested)) {
+    const unsupported = () => new AgentSandboxPolicyUnsupportedError('Claude', requested);
+    if (!opts.allowedTools?.includes('Bash') || !opts.cwd) throw unsupported();
+    if (opts.options?.['managedSettings'] !== undefined ||
+        opts.options?.['spawnClaudeCodeProcess'] !== undefined ||
+        (opts.options?.['pathToClaudeCodeExecutable'] !== undefined &&
+          (opts.options['pathToClaudeCodeExecutable'] !== 'claude' || settings?.['forceLoginMethod'] !== 'claudeai'))) {
+      throw unsupported();
+    }
+    if (sdk) {
+      const authentication = settings?.['forceLoginMethod'] === 'claudeai' ? 'subscription' : 'api_key';
+      try {
+        const runtime = await readClaudeLaunchBuild(authentication, opts.env ?? {});
+        if (!runtime || await readClaudeSdkVersion() !== '0.3.177' ||
+            (opts.agentSandbox?.verifiedRuntime && runtime !== opts.agentSandbox.verifiedRuntime)) throw unsupported();
+        // The SDK inspector uses the parent's config directory. Never inspect a
+        // different home/config directory than the one the child would load.
+        const env = sdkOpts['env'] as NodeJS.ProcessEnv | undefined;
+        for (const name of ['HOME', 'CLAUDE_CONFIG_DIR']) {
+          if (env?.[name] !== undefined && env[name] !== process.env[name]) throw unsupported();
+        }
+        const resolved = await sdk.resolveSettings({ cwd: opts.cwd, settingSources: [] });
+        if (!Array.isArray(resolved.sources) || resolved.sources.some(source =>
+          source.source === 'managed' || Object.keys(source.settings).length > 0)) throw unsupported();
+      } catch { throw unsupported(); }
+    }
+    // An allowedTools entry can pre-authorize a tool, not hide other built-ins.
+    sdkOpts['tools'] = opts.allowedTools.filter(tool => ['Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep'].includes(tool));
+    sdkOpts['allowedTools'] = sdkOpts['tools'];
+    sdkOpts['settingSources'] = [];
+    sdkOpts['strictMcpConfig'] = true;
+    sdkOpts['mcpServers'] = {};
+    sdkOpts['permissionMode'] = 'dontAsk';
+    sdkOpts['allowDangerouslySkipPermissions'] = false;
+  }
+  const network = requested && hasAgentSandboxOptIn(requested) ? {
+    allowedDomains: requested.network === 'off' ? [] : requested.network === 'full' ? ['*'] : [...agentSandboxRegistryHosts],
+    allowLocalBinding: requested.allowLocalBinding
+  } : undefined;
+
   if (opts.conversation) {
     delete sdkOpts['resume'];
     delete sdkOpts['resumeSessionAt'];
@@ -405,7 +451,8 @@ export async function* realSDKLaunch(
         },
         sandbox: {
           enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
-          filesystem: { denyRead: protectedRoots, denyWrite: protectedRoots }
+          filesystem: { denyRead: protectedRoots, denyWrite: protectedRoots },
+          ...(network ? { network } : {})
         }
       };
     }
@@ -424,6 +471,11 @@ export async function* realSDKLaunch(
     } else if (memory || (opts.conversation.mode === 'fresh_only' && opts.conversation.verifiedNonPersistence)) {
       sdkOpts['persistSession'] = false;
     }
+  }
+  if (network && !historyRoots) {
+    sdkOpts['settings'] = {
+      ...settings, sandbox: { enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false, network }
+    };
   }
   const queryAbort = !memory && opts.signal ? new AbortController() : undefined;
   const stop = () => queryAbort?.abort();
@@ -468,6 +520,7 @@ export async function* realSDKLaunch(
       prompt: opts.prompt, options: queryAbort ? { ...sdkOpts, abortController: queryAbort } : sdkOpts
     });
     for await (const msg of messages) {
+      observeProbeMessage?.(msg);
       if ((retention || memory) && msg['type'] === 'system' && msg['subtype'] === 'init') {
         const id = msg['session_id'];
         if (typeof id !== 'string' || !id || (root !== undefined && id !== root) ||
@@ -744,8 +797,9 @@ export function createClaudeAgentAdapter(
         env.toolPolicy.agentSandbox, telemetryContext.role,
         readOnlyTask || reviewedSpec ? 'read_only' : env.toolPolicy.accessMode
       );
-      // Do not try an unverified SDK mapping or fall back to a less confined launch.
-      if (hasAgentSandboxOptIn(agentSandbox)) {
+      const optIn = hasAgentSandboxOptIn(agentSandbox);
+      const verifiedRuntime = optIn ? verifiedAgentSandboxRuntime(adapterId, agentSandbox) : undefined;
+      if (optIn && !verifiedRuntime) {
         const error = new AgentSandboxPolicyUnsupportedError('Claude', agentSandbox);
         safeLog('warn', 'claude.adapter.agent_sandbox_rejected', {
           runId, step, role: telemetryContext.role, adapterId, category: error.code,
@@ -921,6 +975,7 @@ export function createClaudeAgentAdapter(
 
           cancellation.signal.throwIfAborted();
           const native = launch({
+            ...(verifiedRuntime ? { agentSandbox: { policy: agentSandbox, verifiedRuntime } } : {}),
             signal: cancellation.signal,
             ...(runInput.nativeConversation ? { conversation: runInput.nativeConversation } : {}),
             onUsage: (usage, anomalies) => {
@@ -1037,6 +1092,7 @@ export function createClaudeAgentAdapter(
           if (
             classified === undefined &&
             !(err instanceof NativeResumeRefused) &&
+            !(err instanceof AgentSandboxPolicyUnsupportedError) &&
             runInput.nativeConversation?.mode !== 'retained' &&
             !isNonRetryableStructuredError(err) &&
             proxyEvidenceQualifies(proxyEvidence)
@@ -1051,6 +1107,9 @@ export function createClaudeAgentAdapter(
           const failureCode = typeof safeDetail.code === 'string' ? safeDetail.code : undefined;
           const diagnosticScalars = safeDiagnosticScalars(err);
           safeLog('error', 'claude.adapter.session_failed', {
+            ...(err instanceof AgentSandboxPolicyUnsupportedError ? {
+              category: err.code, role: telemetryContext.role, network: agentSandbox.network, allowLocalBinding: agentSandbox.allowLocalBinding
+            } : {}),
             runId,
             step,
             adapterId,

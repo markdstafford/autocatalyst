@@ -108,6 +108,7 @@ describe('Projects page and editor', () => {
     expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Add project' }));
     expect(provider('Network').textContent).toBe('Off');
     expect(localBinding().checked).toBe(false);
+    expect(screen.queryByText(/This selection will fail writable implementer runs/u)).toBeNull();
     for (const title of ['Issue tracker', 'Code host']) {
       expect(provider(`${title} provider`).textContent).toBe('Not configured');
       expect(credential(title).disabled).toBe(true);
@@ -149,6 +150,8 @@ describe('Projects page and editor', () => {
     expect(button('Save').disabled).toBe(true);
     await user.click(localBinding());
     expect(provider('Network').textContent).toBe('Off');
+    expect(screen.getByText(/This selection will fail writable implementer runs on these unverified adapters/u).textContent)
+      .toContain('claude-agent-sdk');
     await choose(user, 'Network', 'Full outbound access');
     expect(localBinding().checked).toBe(true);
     expect(screen.getByText(/dependency install scripts can send data.*injected secrets/u)).toBeDefined();
@@ -191,6 +194,7 @@ describe('Projects page and editor', () => {
     expect(button('Save').disabled).toBe(true);
     await choose(user, 'Network', 'Off');
     await user.click(localBinding());
+    expect(screen.queryByText(/This selection will fail writable implementer runs/u)).toBeNull();
     await user.click(button('Save'));
     await waitFor(() => expect(feedback().textContent).toBe('Saved'));
     expect(client.updateProject).toHaveBeenCalledExactlyOnceWith(PROJECT.id, {

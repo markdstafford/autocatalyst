@@ -21,6 +21,7 @@ export interface MaterializedExecutionEnvironment {
     readonly workspaceRoots: readonly string[];
     readonly accessMode?: AgentSandboxAccessMode;
     readonly agentSandbox?: Readonly<ProjectAgentSandbox>;
+    readonly agentSandboxMapping?: { readonly revision: number; readonly registryHosts?: readonly string[] };
   };
   readonly skills: MaterializedSkillIntent;
   readonly capabilities: {

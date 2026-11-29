@@ -5,7 +5,8 @@ import { promisify } from 'node:util';
 import { readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
-import { NativeResumeRefused, ProviderConnectionError, ProviderProtocolError, UnsupportedProviderCapabilityError, protectedHistoryRoots, runtimeSkillsCatalogRoot } from '@autocatalyst/execution';
+import { AgentSandboxPolicyUnsupportedError, NativeResumeRefused, ProviderConnectionError, ProviderProtocolError, UnsupportedProviderCapabilityError, agentSandboxRegistryHosts, hasAgentSandboxOptIn, protectedHistoryRoots, runtimeSkillsCatalogRoot } from '@autocatalyst/execution';
+import type { ProjectAgentSandbox } from '@autocatalyst/api-contract';
 import type { NativeConversationProcess, NativeResumeRefusalReason } from '@autocatalyst/execution';
 
 import { CodexUsage } from './codex-usage.js';
@@ -13,6 +14,7 @@ import { CodexAuthenticationError, type CodexAuthProbe, type CodexAuthMode } fro
 import type { CodexNativeEvent, CodexSessionLaunch } from './codex-agent-adapter.js';
 
 export const CODEX_SUPPORTED_VERSION = '0.171.0';
+export const codexSandboxRuntime = (): string => `codex:${CODEX_SUPPORTED_VERSION}:${process.platform}:${process.arch}`;
 type RecordValue = Record<string, unknown>;
 function record(value: unknown): RecordValue {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as RecordValue : {};
@@ -226,13 +228,57 @@ export function codexSandboxPolicy(sandbox: 'read-only' | 'workspace-write', roo
     : { type: 'workspaceWrite', writableRoots: [...roots], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true };
 }
 
+/** Candidate config for Codex 0.171.0; release qualification is separate from config acceptance. */
+function candidateCodexNetwork(policy: Readonly<ProjectAgentSandbox>): RecordValue {
+  return {
+    enabled: true,
+    allow_local_binding: policy.allowLocalBinding,
+    allow_upstream_proxy: false,
+    dangerously_allow_non_loopback_proxy: false,
+    // The pinned parser rejects a bare wildcard deny. Use an exact loopback
+    // allowlist, not an empty table whose default could be unrestricted.
+    domains: policy.network === 'off' ? { '127.0.0.1': 'allow' } : policy.network === 'full' ? { '*': 'allow' } :
+      Object.fromEntries(agentSandboxRegistryHosts.map(host => [host, 'allow']))
+  };
+}
+
+function codexSandboxOverride(config: RecordValue): boolean {
+  return Object.keys(config).some(key =>
+    /^(?:permissions|default_permissions|profiles?|sandbox(?:[_.]|$)|network(?:[_.]|$))/u.test(key)
+  );
+}
+
+async function assertNoCodexSandboxOverrides(client: CodexAppServerClient, cwd: string): Promise<void> {
+  const [{ requirements }, { layers }] = await Promise.all([
+    client.rpc('configRequirements/read', {}),
+    client.rpc('config/read', { includeLayers: true, cwd })
+  ]);
+  // Even a clean app-server reports the runner's own forced ChatGPT login
+  // requirement and an empty system layer. No additional admin policy qualifies.
+  const onlyRunnerRequirements = requirements === null || (requirements !== undefined &&
+    typeof requirements === 'object' && !Array.isArray(requirements) &&
+    Object.entries(requirements).every(([key, value]) => value === null ||
+      (key === 'allowedLoginMethods' && Array.isArray(value) && value.length === 1 && value[0] === 'chatgpt')));
+  if (!onlyRunnerRequirements || !Array.isArray(layers) || layers.some(layer => {
+    const entry = record(layer);
+    const name = record(entry['name'])['type'];
+    const rawConfig = entry['config'];
+    if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) return true;
+    const config = record(rawConfig);
+    if (name === 'system') return Object.keys(config).length > 0;
+    // Managed or unknown sources cannot qualify by an echoed profile name.
+    if (!['packagedDefaults', 'user', 'project', 'sessionFlags'].includes(String(name))) return true;
+    return codexSandboxOverride(config);
+  })) throw failure();
+}
+
 class CodexLiveThread {
   baseline: ReturnType<CodexUsage['baseline']> | undefined;
   constructor(readonly client: CodexAppServerClient, readonly fingerprint: string, readonly thread: RecordValue) {}
   close(): void { this.client.close(); }
 }
 
-export function codexSessionLaunch(binary: string): CodexSessionLaunch {
+export function codexSessionLaunch(binary: string, observeProbeCommand?: (item: RecordValue) => void): CodexSessionLaunch {
   return async function* (options): AsyncIterable<CodexNativeEvent> {
     if (options.allowedTools !== undefined && !options.allowedTools.includes('shell')) {
       throw new UnsupportedProviderCapabilityError('tool_policy_unsupported', 'Codex requires a tool policy permitting its native shell.');
@@ -249,17 +295,24 @@ export function codexSessionLaunch(binary: string): CodexSessionLaunch {
     const historyRoots = protectedHistoryRoots(requestedProtection, workspaces);
     if ((requestedProtection && !historyRoots) || (retention && (!historyRoots || !retention.verifyAccount ||
         !await retention.verifyLaunch()))) throw failure();
+    const policy = options.agentSandbox?.policy;
+    const candidate = policy && hasAgentSandboxOptIn(policy) ? policy : undefined;
+    const sandboxFailure = candidate ? new AgentSandboxPolicyUnsupportedError('Codex', candidate) : undefined;
+    if (sandboxFailure && (options.sandbox !== 'workspace-write' || !options.cwd || codexSandboxOverride(options.config ?? {}) ||
+        (options.agentSandbox?.verifiedRuntime && options.agentSandbox.verifiedRuntime !== codexSandboxRuntime()))) {
+      throw sandboxFailure;
+    }
     const permissionId = 'autocatalyst-retained';
     const permissionBase = options.sandbox === 'read-only' ? ':read-only' : ':workspace';
-    const protectedProfile = historyRoots ? {
+    const protectedProfile = historyRoots || candidate ? {
       default_permissions: permissionId,
       permissions: { [permissionId]: {
         extends: permissionBase,
-        network: { enabled: false },
+        network: candidate ? candidateCodexNetwork(candidate) : { enabled: false },
         filesystem: {
           ':tmpdir': 'read', ':slash_tmp': 'read',
           ...Object.fromEntries(workspaces.map(root => [root, options.sandbox === 'read-only' ? 'read' : 'write'])),
-          ...Object.fromEntries(historyRoots.map(root => [root, 'deny']))
+          ...Object.fromEntries((historyRoots ?? []).map(root => [root, 'deny']))
         }
       } }
     } : undefined;
@@ -267,7 +320,9 @@ export function codexSessionLaunch(binary: string): CodexSessionLaunch {
       ...(protectedProfile ? { experimentalApi: true } : {}),
       ...(retention?.supervisedProcess ? { supervisedProcess: retention.supervisedProcess } : {}),
       env: { ...options.env, ...retention?.scopeEnvironment }, timeoutMs: options.timeoutMs ?? 600_000,
-      ...(options.signal !== undefined ? { signal: options.signal } : {}) });
+      ...(options.signal !== undefined ? { signal: options.signal } : {}) }).catch(error => {
+        throw !options.signal?.aborted && sandboxFailure ? sandboxFailure : error;
+      });
     let accounting: CodexUsage | undefined;
     let liveThread: CodexLiveThread | undefined;
     let submitted = false;
@@ -277,6 +332,7 @@ export function codexSessionLaunch(binary: string): CodexSessionLaunch {
       const isolation = await checkAccount(client, options.auth.mode, retention?.verifyAccount, account => {
         accountFingerprint = codexAccountFingerprint(account);
       });
+      if (candidate) await assertNoCodexSandboxOverrides(client, options.cwd!);
       if (memory && (!accountFingerprint || options.auth.accountFingerprint !== accountFingerprint)) {
         throw new NativeResumeRefused('account_changed', false);
       }
@@ -324,7 +380,7 @@ export function codexSessionLaunch(binary: string): CodexSessionLaunch {
         );
         if (!options.cwd || response['cwd'] !== options.cwd || response['approvalPolicy'] !== 'never' ||
             permission['id'] !== permissionId || permission['extends'] !== permissionBase ||
-            sandbox['networkAccess'] !== false || wrongWorkspacePolicy ||
+            sandbox['networkAccess'] !== Boolean(candidate) || wrongWorkspacePolicy ||
             (resumeId && thread['id'] !== resumeId)) throw failure();
       }
       accounting = new CodexUsage(thread['id'], { provider: 'openai', model: options.model }, Boolean(resumeId || previous), previous?.baseline);
@@ -365,6 +421,7 @@ export function codexSessionLaunch(binary: string): CodexSessionLaunch {
           if (packet['method'] === 'item/completed' && item['type'] === 'agentMessage' && typeof item['text'] === 'string') {
             finalText = item['text']; yield { type: 'agent_message', content: finalText };
           } else if (['commandExecution', 'fileChange', 'mcpToolCall'].includes(String(item['type']))) {
+            if (packet['method'] === 'item/completed' && item['type'] === 'commandExecution') observeProbeCommand?.(item);
             yield { type: 'tool_call', tool: { name: String(item['type']) }, completed: packet['method'] === 'item/completed' };
           }
         } else if (packet['method'] === 'turn/completed') {
@@ -387,6 +444,8 @@ export function codexSessionLaunch(binary: string): CodexSessionLaunch {
         if (client.unavailable) throw new NativeResumeRefused(client.unavailable, false);
         if (previous && error instanceof CodexAuthenticationError) throw new NativeResumeRefused('account_changed', false);
       }
+      if (sandboxFailure && !submitted && !options.signal?.aborted &&
+          !(error instanceof NativeResumeRefused) && !(error instanceof CodexAuthenticationError)) throw sandboxFailure;
       if (error instanceof NativeResumeRefused || error instanceof CodexAuthenticationError || error instanceof ProviderProtocolError ||
           error instanceof ProviderConnectionError || (error instanceof Error && error.name === 'AbortError')) throw error;
       throw failure();

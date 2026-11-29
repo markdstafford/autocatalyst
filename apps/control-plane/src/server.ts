@@ -135,6 +135,9 @@ import {
   PR_FINALIZE_SCHEMA_ID,
   ProviderConfigurationError,
   resolveAgentSandboxPolicy,
+  agentSandboxMappingRevision,
+  agentSandboxRegistryHosts,
+  hasAgentSandboxOptIn,
   type AgentSandboxAccessMode,
   type AgentConnection,
   type AgentConnectionTelemetryContext,
@@ -1716,7 +1719,13 @@ export async function createControlPlaneServer(
         app.log.info({ ...fields, event: 'agent_sandbox_policy_selected' }, 'Selected agent sandbox policy.');
         return {
           ...env,
-          toolPolicy: { ...env.toolPolicy, ...(accessMode ? { accessMode } : {}), agentSandbox }
+          toolPolicy: {
+            ...env.toolPolicy, ...(accessMode ? { accessMode } : {}), agentSandbox,
+            ...(hasAgentSandboxOptIn(agentSandbox) ? { agentSandboxMapping: {
+              revision: agentSandboxMappingRevision,
+              ...(agentSandbox.network === 'registries' ? { registryHosts: agentSandboxRegistryHosts } : {})
+            } } : {})
+          }
         };
       },
       resolveRole: (step) => step === 'pr.finalize' ? 'reviewer' : 'implementer',

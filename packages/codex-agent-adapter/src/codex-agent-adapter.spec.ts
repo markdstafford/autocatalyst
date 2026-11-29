@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os, { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 
 import type { ResolvedSkill, RunnerEvent } from '@autocatalyst/api-contract';
@@ -18,6 +18,7 @@ import type {
 } from '@autocatalyst/execution';
 import {
   AgentSandboxPolicyUnsupportedError,
+  PR_FINALIZE_SCHEMA_ID,
   ClassifiedProviderFailureError,
   ProviderConnectionError,
   ProviderProtocolError,
@@ -40,6 +41,15 @@ import { CodexAuthenticationError, type CodexAuthProbe } from './codex-auth.js';
 // ---------------------------------------------------------------------------
 
 const SECRET_TOKEN = 'sk-codex-secret-xyz';
+const verification = vi.hoisted(() => ({ enabled: false }));
+vi.mock('@autocatalyst/api-contract', async importOriginal => {
+  const actual = await importOriginal<typeof import('@autocatalyst/api-contract')>();
+  return {
+    ...actual,
+    verifiedAgentSandboxRuntime: (...args: Parameters<typeof actual.verifiedAgentSandboxRuntime>) =>
+      verification.enabled ? 'fixture-runtime' : actual.verifiedAgentSandboxRuntime(...args)
+  };
+});
 
 function makeProfile(overrides?: Partial<ResolvedAgentRunnerProfile>): ResolvedAgentRunnerProfile {
   return {
@@ -484,6 +494,42 @@ describe('createCodexAgentAdapter — terminal result file', () => {
 // ---------------------------------------------------------------------------
 
 describe('createCodexAgentAdapter — permissions', () => {
+  it('sends verified policies only for explicitly writable implementers', async () => {
+    const caps = [undefined, ...(['off', 'registries', 'full'] as const).flatMap(network =>
+      [false, true].map(allowLocalBinding => ({ network, allowLocalBinding })))];
+    const inspected = new Error('Inspected launch');
+    verification.enabled = true;
+    try {
+      for (const role of ['implementer', 'reviewer', 'private', undefined] as const) {
+        let baseline: string | undefined;
+        for (const policy of caps) {
+          const { input } = makeSessionInput({ ...(role ? { role: role === 'private' ? 'implementer' : role } : {}),
+            allowedTools: role === 'private' ? ['Read', 'Glob', 'Grep'] : ['bash'] });
+          const { environment } = input.runInput;
+          const launchCodexSession = vi.fn((_options: CodexSessionLaunchOptions) => { throw inspected; });
+          const { adapter } = makeAdapter([], { launchCodexSession });
+          await expect(collect(adapter.startSession({
+            ...input, ...(role === 'private' ? {
+              structuredResultCapture: makeCapture(PR_FINALIZE_SCHEMA_ID, 'pr-finalize-result.json', 'pr.finalize')
+            } : {}),
+            runInput: { ...input.runInput, environment: { ...environment, toolPolicy: {
+              ...environment.toolPolicy, accessMode: 'write', ...(policy ? { agentSandbox: policy } : {})
+            } } }
+          }).events)).rejects.toBe(inspected);
+          const actual = launchCodexSession.mock.calls[0]?.[0];
+          expect(actual?.sandbox).toBe(role === 'reviewer' || role === 'private' ? 'read-only' : 'workspace-write');
+          if (!policy) baseline = JSON.stringify(actual);
+          if (role === 'implementer' && policy && (policy.network !== 'off' || policy.allowLocalBinding)) {
+            expect(actual?.agentSandbox).toEqual({ policy, verifiedRuntime: 'fixture-runtime' });
+          } else {
+            expect(actual).not.toHaveProperty('agentSandbox');
+            expect(JSON.stringify(actual)).toBe(baseline);
+          }
+        }
+      }
+    } finally { verification.enabled = false; }
+  });
+
   it.each([
     { network: 'off', allowLocalBinding: true },
     { network: 'registries', allowLocalBinding: false }, { network: 'registries', allowLocalBinding: true },

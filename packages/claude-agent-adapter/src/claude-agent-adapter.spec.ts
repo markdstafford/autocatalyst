@@ -48,8 +48,97 @@ vi.mock('./subscription-auth.js', async importOriginal => ({
 }));
 
 const SECRET_TOKEN = 'sk-ant-secret-12345';
+const verification = vi.hoisted(() => ({ enabled: false }));
+vi.mock('@autocatalyst/api-contract', async importOriginal => {
+  const actual = await importOriginal<typeof import('@autocatalyst/api-contract')>();
+  return {
+    ...actual,
+    verifiedAgentSandboxRuntime: (...args: Parameters<typeof actual.verifiedAgentSandboxRuntime>) =>
+      verification.enabled ? 'fixture-runtime' : actual.verifiedAgentSandboxRuntime(...args)
+  };
+});
+
+const sandboxCases = [undefined, ...(['off', 'registries', 'full'] as const).flatMap(network =>
+  [false, true].map(allowLocalBinding => ({ network, allowLocalBinding })))];
 
 describe('Claude native conversation launch options', () => {
+  it('sends verified policies only for explicitly writable implementers', async () => {
+    const inspected = new Error('Inspected launch');
+    verification.enabled = true;
+    try {
+      for (const role of ['implementer', 'reviewer', 'private', undefined] as const) {
+        let baseline: string | undefined;
+        for (const policy of sandboxCases) {
+          const { input } = makeSessionInput({ allowedTools: role === 'private' || role === 'reviewer'
+            ? ['Read', 'Glob', 'Grep'] : ['bash'] });
+          const { environment } = input.runInput;
+          const launchClaudeSession = vi.fn((_options: ClaudeSessionLaunchOptions) => { throw inspected; });
+          const adapter = createClaudeAgentAdapter({ launchClaudeSession });
+          const session = await adapter.startSession({
+            ...input, telemetryContext: { ...input.telemetryContext, ...(role ? { role: role === 'private' ? 'implementer' : role } : {}) },
+            ...(role === 'private' ? { structuredResultCapture: {
+              step: 'pr.finalize', schemaId: PR_FINALIZE_SCHEMA_ID, schema: prFinalizeResultSchema,
+              resultFile: 'pr-finalize-result.json', required: true
+            } } : {}),
+            runInput: { ...input.runInput, environment: { ...environment, toolPolicy: {
+              ...environment.toolPolicy, accessMode: 'write', ...(policy ? { agentSandbox: policy } : {})
+            } } }
+          });
+          await expect(collect(session.events)).rejects.toBe(inspected);
+          const actual = launchClaudeSession.mock.calls[0]?.[0];
+          if (role === 'reviewer' || role === 'private') expect(actual?.allowedTools).toEqual(['Read', 'Glob', 'Grep']);
+          if (!policy) baseline = JSON.stringify(actual);
+          if (role === 'implementer' && policy && (policy.network !== 'off' || policy.allowLocalBinding)) {
+            expect(actual?.agentSandbox).toEqual({ policy, verifiedRuntime: 'fixture-runtime' });
+          } else {
+            expect(actual).not.toHaveProperty('agentSandbox');
+            expect(JSON.stringify(actual)).toBe(baseline);
+          }
+        }
+      }
+    } finally { verification.enabled = false; }
+  });
+
+  it('encodes the exact sandbox settings on fresh and retained paths, preserving default bytes and history denies', async () => {
+    const domains = { off: [], registries: ['registry.npmjs.org', 'crates.io', 'index.crates.io', 'static.crates.io'], full: ['*'] };
+    const history = '/fixture/history';
+    for (const conversation of [
+      undefined,
+      { mode: 'fresh_only', verifiedNonPersistence: true, protectedHistoryRoots: [history] },
+      { mode: 'retained', protectedHistoryRoots: [history],
+        resumeId: 'old-session', verifyLaunch: async () => true, lookupRootSession: async () => true, completed: () => undefined }
+    ] as const) {
+      let baseline: string | undefined;
+      for (const policy of sandboxCases) {
+        const calls: Array<Record<string, unknown> | undefined> = [];
+        const query = async function* ({ options }: { options?: Record<string, unknown> }) {
+          calls.push(options);
+          yield { type: 'system', subtype: 'init', session_id: 'old-session' };
+          yield { type: 'result', subtype: 'success', session_id: 'old-session', result: 'OK' };
+        };
+        for await (const event of realSDKLaunch({ prompt: 'Probe', cwd: '/fixture/repo', allowedTools: ['Bash'],
+          ...(conversation ? { conversation } : {}), ...(policy ? { agentSandbox: { policy, verifiedRuntime: 'fixture-runtime' } } : {})
+        }, query)) void event;
+        expect(calls).toHaveLength(1);
+        if (!policy) baseline = JSON.stringify(calls[0]);
+        if (policy && (policy.network !== 'off' || policy.allowLocalBinding)) {
+          expect(calls[0]).toMatchObject({ settingSources: [], tools: ['Bash'], strictMcpConfig: true, mcpServers: {},
+            settings: { sandbox: { enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
+              network: { allowedDomains: domains[policy.network], allowLocalBinding: policy.allowLocalBinding },
+              ...(conversation ? { filesystem: { denyRead: [history], denyWrite: [history] } } : {})
+            } } });
+          if (conversation) {
+            expect(calls[0]).toMatchObject({ settings: { permissions: { deny: expect.arrayContaining([
+              'Read(//fixture/history/**)', 'Edit(//fixture/history/**)'
+            ]) } } });
+          }
+        } else {
+          expect(JSON.stringify(calls[0])).toBe(baseline);
+        }
+      }
+    }
+  });
+
   it.each([
     { source: 'settings.sandbox', options: { settings: { sandbox: { enabled: false } } } },
     { source: 'sandbox', options: { sandbox: { enabled: false } } },

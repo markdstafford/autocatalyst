@@ -25,12 +25,17 @@ Last updated: 2026-11-29 (Project implementer sandbox settings, #225).
 - `apps/control-plane/src/server.ts` binds the project read and explicit dispatcher role/access
   to each context, then sets `toolPolicy.agentSandbox` before native conversation preparation.
   Reviewed-conversation compatibility already hashes the full materialized tool policy.
-- `packages/execution/src/agent-sandbox-policy.ts` owns role capping and the exact registry host
-  list. Both adapters reject any non-default opt-in before provider launch; the safe failure
-  reason passes through `execution/src/failure-reasons.ts` and `core/src/safe-failure-reason.ts`.
-  Claude rejects competing sandbox settings at SDK launch, including fresh launches without
-  protected history roots. `tools/sandbox-policy-probe.mjs` supplies the host and in-session
-  probes for [the macOS verification checklist](project-agent-sandbox.md).
+- `packages/execution/src/agent-sandbox-policy.ts` owns role capping, the exact registry hosts,
+  and mapping revision hashed into reviewed launch compatibility. The browser-safe
+  `api-contract/src/project-agent-sandbox-verification.ts` lists live-qualified policy/runtime
+  tuples per adapter (all empty initially); the adapters and editor use the same release data.
+- `codex-app-server.ts` composes a candidate permission profile and checks sandbox projection
+  and competing layers before the turn. `realSDKLaunch` composes Claude's candidate network
+  settings while preserving history protection, avoiding competing settings and tools. Both
+  include the native rules in in-memory launch fingerprints.
+- `tools/verify-agent-sandbox.mjs` calls native launchers directly in a disposable environment
+  and records the exact command's tool output. It does not use service dispatch or add entries
+  to the verification set. See [the macOS verification checklist](project-agent-sandbox.md).
 
 ## Documentation compaction, review, and opt-in enrollment (#219–220)
 

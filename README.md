@@ -88,8 +88,9 @@ Conversations retained before this upgrade fail the new tool-policy compatibilit
 check once and start fresh rather than reuse old permissions.
 
 If the selected provider cannot enforce a request, **Run detail → Summary** shows
-the provider and both values. Native opt-ins remain blocked until verified on the
-pinned runtimes. See the [macOS verification checklist](context-agent/wiki/project-agent-sandbox.md).
+the provider and both values. The editor lists unverified adapters for the selected
+combination. Writable implementer runs routed to those adapters fail before tools run.
+See the [macOS verification checklist](context-agent/wiki/project-agent-sandbox.md).
 To repair a corrupt saved setting, send an authenticated
 `PATCH /v1/projects/:id` with an explicit replacement, for example:
 

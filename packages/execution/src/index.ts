@@ -165,6 +165,8 @@ export {
 
 export {
   agentSandboxRegistryHosts,
+  agentSandboxMappingRevision,
+  type CandidateAgentSandbox,
   hasAgentSandboxOptIn,
   resolveAgentSandboxPolicy,
   type AgentSandboxAccessMode
