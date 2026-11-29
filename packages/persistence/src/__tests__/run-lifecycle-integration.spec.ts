@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
-import { applyRunDirective, startRunLifecycle } from '@autocatalyst/core';
+import { applyRunDirective, createPinnedRunWorkflowResolver, startRunLifecycle } from '@autocatalyst/core';
 
 import {
+  asInternalSqliteDatabase,
   createDrizzleDomainRepositories,
   createSqliteDatabase,
   migrateSqliteDatabase,
@@ -26,6 +27,67 @@ async function createTopicFixture(repos: ReturnType<typeof createDrizzleDomainRe
 }
 
 describe('feature run lifecycle integration', () => {
+  it('upgrades legacy runs at every PR occurrence without asking for a Docs binding', async () => {
+    await withTempDatabasePath(async path => {
+      const db = createSqliteDatabase({ path });
+      try {
+        await migrateSqliteDatabase(db);
+        const repos = createDrizzleDomainRepositories(db);
+        const original = await Promise.all(['pr.finalize', 'pr.open', 'pr.human_review'].map(async step => {
+          const topic = await createTopicFixture(repos);
+          return repos.runs.recordRunLifecycleStart({
+            run: { topicId: topic.id, owner, tenant: owner.tenantId, workKind: 'feature', currentStep: step, terminal: false },
+            runStep: { phase: 'pr', step, role: 'none', startedAt: '2026-01-01T00:00:00.000Z', endedAt: null, durationMs: null }
+          });
+        }));
+        // Model the database just before 0018: all historical rows still exist.
+        const sqlite = asInternalSqliteDatabase(db).client;
+        sqlite.exec('ALTER TABLE runs DROP COLUMN workflow_variant');
+        sqlite.exec('DELETE FROM __drizzle_migrations WHERE created_at = (SELECT MAX(created_at) FROM __drizzle_migrations)');
+        await migrateSqliteDatabase(db);
+        const resolver = createPinnedRunWorkflowResolver(repos.runs, true);
+        for (const { run, runStep } of original) {
+          expect(await repos.runs.findWorkflowVariant?.(run.id)).toBe('legacy');
+          expect(await repos.runSteps.listByRun(run.id)).toEqual([runStep]);
+          const steps = ['pr.finalize', 'pr.open', 'pr.human_review', 'done'];
+          for (const next of steps.slice(steps.indexOf(run.currentStep) + 1)) {
+            const moved = await applyRunDirective({ runs: repos.runs, workflowResolver: resolver, runId: run.id, directive: 'advance' });
+            expect(moved.run.currentStep).toBe(next);
+            expect(moved.workflow.steps).not.toContain('docs.update');
+          }
+        }
+        expect(() => sqlite.prepare("UPDATE runs SET workflow_variant = 'invalid'").run()).toThrow(/CHECK/u);
+      } finally { db.close(); }
+    });
+  });
+
+  it.each(['feature', 'enhancement', 'bug', 'chore', 'question', 'file_issue'])(
+    'persists the enrollment for an existing-topic %s start and ignores rollout changes', async workKind => {
+      await withTempDatabasePath(async path => {
+        const db = createSqliteDatabase({ path });
+        try {
+          await migrateSqliteDatabase(db);
+          const repos = createDrizzleDomainRepositories(db);
+          const topic = await createTopicFixture(repos);
+          const started = await startRunLifecycle({
+            runs: repos.runs, workflowResolver: createPinnedRunWorkflowResolver(repos.runs, true),
+            run: { topicId: topic.id, owner, tenant: owner.tenantId, workKind }
+          });
+          const eligible = workKind !== 'question' && workKind !== 'file_issue';
+          expect(await repos.runs.findWorkflowVariant?.(started.run.id)).toBe(eligible ? 'docs_v1' : 'legacy');
+          const workflow = await createPinnedRunWorkflowResolver(repos.runs, false)({ kind: 'existing_run', run: started.run });
+          expect(workflow?.id).toBe(workKind);
+          expect(workflow?.steps.includes('docs.update')).toBe(eligible);
+          if (eligible) {
+            expect(workflow?.transitions['implementation.human_review']).toMatchObject({ advance: 'docs.update', revise: 'implementation.build' });
+            expect(workflow?.transitions['docs.human_review']).toEqual({ advance: 'pr.finalize', revise: 'docs.update' });
+            expect(workflow?.transitions['pr.human_review']?.revise).toBe('implementation.build');
+          }
+        } finally { db.close(); }
+      });
+    }
+  );
+
   it('drives a feature run from intake to done with advance and revise', async () => {
     await withTempDatabasePath(async (databasePath) => {
       const database = createSqliteDatabase({ path: databasePath });

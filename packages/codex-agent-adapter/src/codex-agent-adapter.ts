@@ -573,6 +573,19 @@ export function createCodexAgentAdapter(
     supportedConnectionMechanism: 'process_environment',
     credentialRequirement: 'external',
 
+    async checkDocsReadiness({ connection, skills }) {
+      buildCodexConfig(connection.profile, supportedInference);
+      if (!acceptedSandboxValues.has('read-only')) {
+        throw new UnsupportedProviderCapabilityError('tool_policy_unsupported', 'Docs requires the read-only sandbox.');
+      }
+      materializeCodexSkills(skills.resolved, runtimeSkillsCatalogRoot);
+      const launch = await connection.createProcessLaunchConfig({ materializedEnvironment: { variables: {}, secretVariableNames: [] } });
+      const secretNames = new Set(launch.secretVariableNames);
+      const env = Object.fromEntries(Object.entries(launch.environment).filter(([name]) => !secretNames.has(name)));
+      const auth = await probeAuth({ env });
+      if (auth.status !== 'authenticated') throw new CodexAuthenticationError(auth.code, codexProviderKind, authMode);
+    },
+
     startSession(input: AgentProviderSessionInput): AgentProviderSession {
       const { runInput, profile, connection } = input;
       const env = runInput.environment;

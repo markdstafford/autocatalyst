@@ -6,6 +6,7 @@ import type { RunActivityBuffer } from './run-activity-buffer.js';
 import { groupActivity, placeSessions, projectActivity, type ActivityRow, type ActivityState } from './run-activity-path.js';
 import type { ActivityFacts, SessionsFact } from './run-detail-facts.js';
 import { formatDurationMs, formatNanoUsd, summaryTokens } from './run-summary-totals.js';
+import { docsActivities, docsActivityCopy, docsStepLabel } from './docs-review-state.js';
 import { Tooltip } from '../ui/tooltip.js';
 
 const markers = {
@@ -91,7 +92,7 @@ function AttemptRow({ row, now, current, buffer, recordedSessions, sessionsStatu
   const header = (
     <>
       <Icon size={14} className={`shrink-0 ${color}`} aria-hidden="true" />
-      <span className="min-w-0 break-words font-mono">{row.step}</span>
+      <span className="min-w-0 break-words font-mono">{docsStepLabel(row.step)}</span>
       {attempt && attempt.occurrence.attempt > 1 ? <span className="shrink-0 text-xs text-subtext">Attempt {attempt.occurrence.attempt}</span> : null}
       {row.state === 'historical-stop' ? null : <span className="text-subtext">{label}</span>}
       {attempt ? <span id={timeId} data-testid="attempt-time" className="ml-auto shrink-0 tabular-nums text-subtext">
@@ -106,7 +107,7 @@ function AttemptRow({ row, now, current, buffer, recordedSessions, sessionsStatu
       {attempt && row.disclose ? (
         <>
           <button type="button" aria-expanded={open}
-            aria-label={`${row.step}${attempt.occurrence.attempt > 1 ? ` Attempt ${attempt.occurrence.attempt}` : ''} ${label}`}
+            aria-label={`${docsStepLabel(row.step)}${attempt.occurrence.attempt > 1 ? ` Attempt ${attempt.occurrence.attempt}` : ''} ${label}`}
             aria-describedby={timeId} className={`${lineClass} hover:bg-hover focus-visible:ring-1 focus-visible:ring-focus`}
             onClick={() => onToggle(!open)}>
             <ChevronRight size={14} aria-hidden="true" className={open ? 'rotate-90 text-subtext' : 'text-subtext'} />
@@ -139,6 +140,9 @@ function AttemptRow({ row, now, current, buffer, recordedSessions, sessionsStatu
         </>
       ) : <div className={lineClass}>{header}</div>}
       {attempt ? <PrSystemActivity step={attempt} /> : null}
+      {docsActivities(attempt).map(entry => (
+        <p key={entry.key} className="ml-3 border-l border-border py-1 pl-3 text-subtext">{docsActivityCopy[entry.code]}</p>
+      ))}
     </li>
   );
 }

@@ -10,7 +10,10 @@ type WorkflowTransitionSlots = Readonly<Partial<Record<RunDirective, RunStepId |
 export type WorkflowTransitionTable = Readonly<Partial<Record<RunStepId, WorkflowTransitionSlots | undefined>>>;
 export type RunArtifactKind = 'feature_spec' | 'enhancement_spec' | 'bug_triage';
 
+export type RunWorkflowVariant = 'legacy' | 'docs_v1';
+
 export interface RunWorkflowDefinition {
+  readonly variant?: RunWorkflowVariant;
   readonly id: RunWorkflowId;
   readonly workKind: string;
   readonly artifactKind?: RunArtifactKind;
@@ -100,6 +103,30 @@ export const runWorkflows: Readonly<Record<RunWorkflowId, RunWorkflowDefinition>
   question: { id: 'question', workKind: 'question', phases: [], steps: questionSteps, transitions: advanceTransitions(questionSteps) }
 };
 
+export function supportsDocsWorkflow(workKind: string): boolean {
+  return ['feature', 'enhancement', 'bug', 'chore'].includes(workKind);
+}
+
+function withDocs(legacy: RunWorkflowDefinition): RunWorkflowDefinition {
+  return {
+    ...legacy,
+    variant: 'docs_v1',
+    phases: legacy.phases.flatMap(phase => phase.id === 'pr' ? [{ id: 'docs' as const, label: 'Docs' }, phase] : [phase]),
+    steps: legacy.steps.flatMap(step => step === 'pr.finalize' ? ['docs.update', 'docs.human_review', step] as const : [step]),
+    transitions: {
+      ...legacy.transitions,
+      'implementation.human_review': { ...legacy.transitions['implementation.human_review'], advance: 'docs.update' },
+      'docs.update': { advance: 'docs.human_review' },
+      'docs.human_review': { advance: 'pr.finalize', revise: 'docs.update' },
+      'pr.human_review': { ...legacy.transitions['pr.human_review'], revise: 'implementation.build' }
+    }
+  };
+}
+
+const docsWorkflows = new Map(Object.values(runWorkflows)
+  .filter(workflow => supportsDocsWorkflow(workflow.workKind))
+  .map(workflow => [workflow.workKind, withDocs(workflow)]));
+
 const knownRunWorkflowIds = new Set<string>(runWorkflowIds);
 
 export function isKnownRunWorkflowId(workflowId: string): workflowId is RunWorkflowId {
@@ -113,6 +140,7 @@ export function getRunWorkflowById(workflowId: string): RunWorkflowDefinition | 
   return runWorkflows[workflowId];
 }
 
-export function getRunWorkflowForWorkKind(workKind: string): RunWorkflowDefinition | null {
+export function getRunWorkflowForWorkKind(workKind: string, variant: RunWorkflowVariant = 'legacy'): RunWorkflowDefinition | null {
+  if (variant === 'docs_v1') return docsWorkflows.get(workKind) ?? null;
   return Object.values(runWorkflows).find((workflow) => workflow.workKind === workKind) ?? null;
 }

@@ -39,6 +39,7 @@ const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, '..', '..', '..', '..');
 const CONTROL_PLANE_MAIN = join(REPO_ROOT, 'apps/control-plane/dist/src/main.js');
 const SEED_ENTRY = join(REPO_ROOT, 'apps/control-plane/dist/src/fake/seed-fake.js');
+const DOCS_ENTRY = join(THIS_DIR, 'docs-server.mjs');
 // The default client the control plane serves is the real built web app
 // (`apps/web/dist`), produced by the `web:build` dependency of the e2e target.
 const DEFAULT_CLIENT_DIR = join(REPO_ROOT, 'apps/web/dist');
@@ -99,11 +100,18 @@ export interface FakeServer {
    * Imports nothing from the control plane — it spawns the built script.
    */
   seed(input: { scenario: string; issue?: number }): Promise<SeedResult>;
+  /** Restart with a different enrollment setting without rewriting run pins. */
+  setDocsEnrollment(enabled: boolean): Promise<void>;
+  writeDocsResult(runId: string, result: unknown): Promise<void>;
+  readPublishedFile(branch: string, path: string): Promise<string>;
+  readLocalFile(revision: string, path: string): Promise<string>;
 }
 
 /** Overrides for an individual server (all optional). */
 export interface StartFakeServerOptions {
   readonly bearerToken?: string;
+  readonly enrollDocs?: boolean;
+  readonly scriptDocs?: boolean;
   /** Absolute client directory to serve. Defaults to the built web app (apps/web/dist). */
   readonly clientDir?: string;
 }
@@ -189,6 +197,8 @@ class FakeServerProcess implements FakeServer {
 
   readonly #port: number;
   readonly #clientDir: string;
+  readonly #scriptDocs: boolean;
+  #enrollDocs: boolean;
   #child: ChildProcess | undefined;
   #output = '';
 
@@ -197,11 +207,15 @@ class FakeServerProcess implements FakeServer {
     stateDir: string;
     bearerToken: string;
     clientDir: string;
+    enrollDocs: boolean;
+    scriptDocs: boolean;
   }) {
     this.#port = options.port;
     this.stateDir = options.stateDir;
     this.bearerToken = options.bearerToken;
     this.#clientDir = options.clientDir;
+    this.#enrollDocs = options.enrollDocs;
+    this.#scriptDocs = options.scriptDocs;
     this.baseUrl = `http://127.0.0.1:${options.port}`;
   }
 
@@ -219,7 +233,7 @@ class FakeServerProcess implements FakeServer {
     const child = spawn(
       execPath,
       [
-        CONTROL_PLANE_MAIN,
+        this.#scriptDocs ? DOCS_ENTRY : CONTROL_PLANE_MAIN,
         '--fake-mode',
         '--port',
         String(this.#port),
@@ -230,7 +244,7 @@ class FakeServerProcess implements FakeServer {
         '--client-dir',
         this.#clientDir
       ],
-      { cwd: REPO_ROOT, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'] }
+      { cwd: REPO_ROOT, env: { ...childEnv(), AUTOCATALYST_ENROLL_DOCS: this.#enrollDocs ? '1' : '0' }, stdio: ['ignore', 'pipe', 'pipe'] }
     );
     const capture = (chunk: Buffer): void => {
       this.#output += chunk.toString();
@@ -275,6 +289,28 @@ class FakeServerProcess implements FakeServer {
   async restart(): Promise<void> {
     await this.goOffline();
     await this.goOnline();
+  }
+
+  async setDocsEnrollment(enabled: boolean): Promise<void> {
+    this.#enrollDocs = enabled;
+    await this.restart();
+  }
+
+  async writeDocsResult(runId: string, result: unknown): Promise<void> {
+    if (!/^run_[a-f0-9-]+$/u.test(runId)) throw new Error('Not a fixture run id.');
+    await writeFile(join(this.stateDir, 'docs-' + runId + '.json'), JSON.stringify(result));
+  }
+
+  async readPublishedFile(branch: string, path: string): Promise<string> {
+    const { stdout } = await execFileAsync('git',
+      ['--git-dir', join(this.stateDir, 'fixture-remote.git'), 'show', 'refs/heads/' + branch + ':' + path]);
+    return stdout;
+  }
+
+  async readLocalFile(revision: string, path: string): Promise<string> {
+    const { stdout } = await execFileAsync('git', ['show', revision + ':' + path],
+      { cwd: join(this.stateDir, 'repos', 'autocatalyst-fixtures', 'demo-app') });
+    return stdout;
   }
 
   async stop(): Promise<void> {
@@ -365,7 +401,9 @@ export async function startFakeServer(options: StartFakeServerOptions = {}): Pro
     port,
     stateDir,
     bearerToken: options.bearerToken ?? DEFAULT_BEARER_TOKEN,
-    clientDir: options.clientDir ?? DEFAULT_CLIENT_DIR
+    clientDir: options.clientDir ?? DEFAULT_CLIENT_DIR,
+    enrollDocs: options.enrollDocs === true,
+    scriptDocs: options.scriptDocs === true
   });
   try {
     await server.start();

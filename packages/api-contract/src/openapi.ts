@@ -1,4 +1,4 @@
-import { runDocDiffProposalPath, runDocDiffProposalSchema } from './docs-review.js';
+import { docsNotReadyResponseSchema, runDocDiffProposalPath, runDocDiffProposalSchema } from './docs-review.js';
 import {
   runTestingGuideResultsPath, runTestResultsPath, runTestResultsResponseSchema,
   saveTestingGuideResultsRequestSchema, testingGuideResultsSchema
@@ -209,6 +209,8 @@ export function generateOpenApiDocument(): OpenApiDocument {
   const RunFeedbackThreadParams = registry.register('RunFeedbackThreadParams', runFeedbackThreadParamsSchema);
   const UpdateRunFeedbackParams = registry.register('UpdateRunFeedbackParams', updateRunFeedbackParamsSchema);
   const UpdateRunFeedbackRequest = registry.register('UpdateRunFeedbackRequest', updateRunFeedbackRequestSchema);
+  const DocsNotReadyResponse = registry.register('DocsNotReadyResponse', docsNotReadyResponseSchema);
+  const RunWriteConflict = z.union([DocsNotReadyResponse, ErrorResponse]);
   const RunReplyRequest = registry.register('RunReplyRequest', runReplyRequestSchema);
   const RunReplyResponse = registry.register('RunReplyResponse', runReplyResponseSchema);
   const RunReplyParams = registry.register('RunReplyParams', z.object({ id: z.string().min(1) }).strict());
@@ -478,7 +480,7 @@ export function generateOpenApiDocument(): OpenApiDocument {
       [createConversationSuccessStatusCode]: jsonResponse(CreateConversationWithFirstRunResponse, 'Created conversation with first run.'),
       401: jsonResponse(ErrorResponse, 'Unauthorized.'),
       400: jsonResponse(IntakeBadRequestResponse, 'Validation error or issue intake routing error.'),
-      409: jsonResponse(ErrorResponse, 'Conflict.')
+      409: jsonResponse(RunWriteConflict, 'Conflict or documentation review not ready.')
     }
   });
 
@@ -625,6 +627,7 @@ export function generateOpenApiDocument(): OpenApiDocument {
       401: jsonResponse(ErrorResponse, 'Unauthorized.'),
       403: jsonResponse(ErrorResponse, 'Forbidden.'),
       404: jsonResponse(ErrorResponse, 'Run or active proposal not found.'),
+      409: jsonResponse(ErrorResponse, 'The exact review base is stale or a documentation apply awaits reconciliation.'),
       500: jsonResponse(ErrorResponse, 'Internal server error.')
     }
   });
@@ -806,7 +809,7 @@ export function generateOpenApiDocument(): OpenApiDocument {
       400: jsonResponse(ErrorResponse, 'Malformed request or invalid reply for the supported pause.'),
       403: jsonResponse(ErrorResponse, 'Unauthorized principal or model principal.'),
       404: jsonResponse(ErrorResponse, 'Run not found.'),
-      409: jsonResponse(ErrorResponse, 'Run is terminal, not waiting on a human, blocked by feedback, changed step, or unsupported pause. Failed test approval details: { code: "failed_test_items", failedItemIds }.'),
+      409: jsonResponse(RunWriteConflict, 'Run is terminal, not waiting on a human, blocked by feedback, changed step, documentation review not ready, or unsupported pause. Failed test approval details: { code: "failed_test_items", failedItemIds }.'),
       422: jsonResponse(ErrorResponse, 'Invalid spec feedback anchor or unsupported docs feedback anchor.'),
       500: jsonResponse(ErrorResponse, 'Unexpected internal failure.')
     }

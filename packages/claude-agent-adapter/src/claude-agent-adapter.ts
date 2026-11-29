@@ -638,6 +638,14 @@ export function createClaudeAgentAdapter(
       : new ClassifiedProviderFailureError(reason, filterSafeClassificationDetails(classificationInput));
   }
 
+  function validateSubscriptionEndpoint(profile: AgentProviderSessionInput['profile']): void {
+    if (subscription && Object.entries(profile.endpoint).some(([key, value]) =>
+      !['requestTimeoutMs', 'maxRetries'].includes(key) && !(key === 'proxyMode' && value === 'disabled')
+    )) {
+      throw new ProviderConfigurationError('invalid_endpoint', 'Subscription profiles cannot use API credentials or gateway alterations.');
+    }
+  }
+
   return {
     supportsSpecReview: true,
     providerKind: claudeProviderKind,
@@ -645,14 +653,34 @@ export function createClaudeAgentAdapter(
     supportedConnectionMechanism: 'process_environment',
     ...(subscription ? { credentialRequirement: 'external' as const } : {}),
 
+    async checkDocsReadiness({ connection, skills, capture }) {
+      const { profile } = connection;
+      validateSubscriptionEndpoint(profile);
+      for (const key of DEFAULT_UNSUPPORTED_INFERENCE_KEYS) {
+        if (!supportedInference.has(key) && (profile.inferenceSettings as Record<string, unknown>)[key] !== undefined &&
+          profile.endpoint.requiredAlterations?.inferenceSettings?.includes(key)) {
+          throw new UnsupportedProviderCapabilityError('inference_setting_unsupported', 'Required Docs inference setting is unsupported.');
+        }
+      }
+      createClaudeStructuredResultDefinition(capture);
+      const materialized = materializeClaudeSkillPlugins(skills.resolved, runtimeSkillsCatalogRoot);
+      try {
+        if (materialized.plugins.length === 0) {
+          throw new UnsupportedProviderCapabilityError('skill_unsupported', 'Docs requires a native skill plugin.');
+        }
+        const launch = await connection.createProcessLaunchConfig({ materializedEnvironment: { variables: {}, secretVariableNames: [] } });
+        if (subscription && !await probeAuth(claudeSubscriptionEnvironment(launch.environment))) {
+          throw new ClassifiedProviderFailureError('provider_auth_failed', { providerKind: claudeProviderKind });
+        }
+      } finally {
+        materialized.cleanup();
+      }
+    },
+
     startSession(input: AgentProviderSessionInput): AgentProviderSession {
       const { runInput, profile, connection, telemetryContext } = input;
       const env = runInput.environment;
-      if (subscription && Object.entries(profile.endpoint).some(([key, value]) =>
-        !['requestTimeoutMs', 'maxRetries'].includes(key) && !(key === 'proxyMode' && value === 'disabled')
-      )) {
-        throw new ProviderConfigurationError('invalid_endpoint', 'Subscription profiles cannot use API credentials or gateway alterations.');
-      }
+      validateSubscriptionEndpoint(profile);
       const runId = env.context.run.id;
       const step = env.context.run.currentStep;
 

@@ -76,7 +76,8 @@ export function projectActivity(run: Run, steps: readonly RunStep[] | undefined,
 
     const next = history[index + 1];
     let state: ActivityState;
-    if (attempt === current && waitingOn === 'human') state = 'waiting';
+    if (attempt.systemActivity?.some(entry => entry.code === 'docs_skipped_empty')) state = 'skipped';
+    else if (attempt === current && waitingOn === 'human') state = 'waiting';
     else if (attempt === current && (waitingOn === 'ai' || waitingOn === 'system')) state = 'running';
     else if (next !== undefined && next === terminal && (terminalStatus === 'failed' || terminalStatus === 'canceled')) {
       state = terminalStatus;

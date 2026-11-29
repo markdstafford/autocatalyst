@@ -21,6 +21,7 @@ import {
 import type { RunActionResult, RunDetailState } from './use-run-detail.js';
 import { Button } from '../ui/button.js';
 import { Popover } from '../ui/popover.js';
+import { docsReadinessMessage } from './docs-readiness-error.js';
 
 export interface SpecGateDecisionProps {
   readonly run: Run;
@@ -121,12 +122,13 @@ interface GateDecisionConfirmationProps {
   submit(): Promise<RunActionResult>;
 }
 
-function GateDecisionConfirmation({
+export function GateDecisionConfirmation({
   testId, label, prompt, confirmLabel, confirmCopy, submit, side = 'bottom', popoverContainer = null, implementation
 }: GateDecisionConfirmationProps): ReactNode {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<DecisionError | null>(null);
+  const [refusal, setRefusal] = useState<string>();
   const [opened, setOpened] = useState<{ label: string; prompt: string; confirmLabel: string } | null>(null);
   const [lockedError, setLockedError] = useState(false);
   const rejectedAcrossRefresh = useRef(false);
@@ -161,6 +163,12 @@ function GateDecisionConfirmation({
       return;
     }
     const info = decisionErrorInfo(result.error);
+    const readiness = docsReadinessMessage(result.error);
+    if (readiness !== undefined) {
+      setOpen(false);
+      setRefusal(readiness);
+      return;
+    }
     const code = errorCode(result.error);
     rejectedAcrossRefresh.current = implementation !== undefined &&
       ((result.error instanceof ControlPlaneClientError && result.error.status === 409) || code === 'feedback_gate_blocked');
@@ -182,11 +190,14 @@ function GateDecisionConfirmation({
   const visiblePrompt = errorOnly || implementation?.ready === false ? opened?.prompt ?? prompt : prompt;
 
   return (
+    <>
+    {refusal ? <p role="alert" className="text-xs text-red">{refusal}</p> : null}
     <Popover
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
         if (next) {
+          setRefusal(undefined);
           setLockedError(false);
           setError(null);
           setOpened({ label, prompt, confirmLabel });
@@ -232,5 +243,6 @@ function GateDecisionConfirmation({
         </div>
       </div>
     </Popover>
+    </>
   );
 }

@@ -15,7 +15,7 @@ export const activityEventText: { [Type in keyof EventByType]: (event: EventByTy
     }
   },
   runner_notification: ({ notification }) => `${notification.severity}: ${notification.message}`,
-  runner_step_checkpoint: ({ checkpoint }) => checkpoint.name,
+  runner_step_checkpoint: ({ checkpoint }) => checkpoint.name === 'docs_activity' ? null : checkpoint.name,
   runner_terminal_result: ({ result }) => {
     const detail = result.question ?? result.reason;
     return detail === undefined ? result.directive : `${result.directive}: ${detail}`;

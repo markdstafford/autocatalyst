@@ -6,6 +6,14 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parsePullRequestCiRepairLimit, readControlPlaneAppConfig } from './config.js';
 
 describe('readControlPlaneAppConfig', () => {
+  it('keeps new Docs enrollment off unless explicitly enabled', () => {
+    expect(readControlPlaneAppConfig(['--fake-mode'], {}).enrollDocs).toBeUndefined();
+    expect(readControlPlaneAppConfig(['--fake-mode'], { AUTOCATALYST_ENROLL_DOCS: '0' }).enrollDocs).toBeUndefined();
+    expect(readControlPlaneAppConfig(['--fake-mode'], { AUTOCATALYST_ENROLL_DOCS: '1' }).enrollDocs).toBe(true);
+    expect(() => readControlPlaneAppConfig(['--fake-mode'], { AUTOCATALYST_ENROLL_DOCS: 'unexpected' }))
+      .toThrow(/AUTOCATALYST_ENROLL_DOCS/u);
+  });
+
   it('reads port, database path, bearer token, and master secret from environment variables', () => {
     expect(
       readControlPlaneAppConfig([], {

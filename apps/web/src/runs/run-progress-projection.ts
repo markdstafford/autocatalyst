@@ -1,5 +1,6 @@
 import type { Run, RunStep, RunWorkflowResponse } from '@autocatalyst/api-contract';
 import { currentTerminal, orderAttempts } from './run-activity-path.js';
+import { docsStepLabel } from './docs-review-state.js';
 import { terminalRunStatus } from './run-state.js';
 
 export function projectProgress(run: Run, workflow: RunWorkflowResponse, attempts: readonly RunStep[] = []) {
@@ -36,7 +37,7 @@ export function projectProgress(run: Run, workflow: RunWorkflowResponse, attempt
   });
   const phase = segments[current];
   const description = terminal === 'done' ? 'All phases done.' : phase !== undefined
-    ? `${stopped ? 'Stopped in phase' : 'Phase'} ${current + 1} of ${segments.length}, ${phase.label}, ${stopped ? 'at' : 'step'} ${position}${stopped ? `; current step ${run.currentStep}` : ''}.`
+    ? `${stopped ? 'Stopped in phase' : 'Phase'} ${current + 1} of ${segments.length}, ${phase.label}, ${stopped ? 'at' : 'step'} ${docsStepLabel(position ?? run.currentStep)}${stopped ? `; current step ${run.currentStep}` : ''}.`
     : stopped ? `Work stopped${position === undefined ? '' : ` at ${position}`}; current step ${run.currentStep}.`
       : `Current step ${run.currentStep}; no current phase.`;
   return { segments, description, currentLabel: workflow.phases.find(phase => phase.id === currentPhase)?.label };

@@ -1,5 +1,6 @@
 import { intakeRoutingErrorDetailsSchema } from '@autocatalyst/api-contract';
 import { ControlPlaneClientError } from '@autocatalyst/sdk';
+import { docsReadinessMessage } from './docs-readiness-error.js';
 
 export interface LookupFailure {
   readonly message: string;
@@ -52,7 +53,7 @@ export function startRunFailure(error: unknown): string {
   const { code, details, message } = error.response.error;
   // Intake is the only create error family that handles provider or routing text.
   // Display messages from known, control-plane-generated failures in that family.
-  if (code !== 'intake_routing_error') return message;
+  if (code !== 'intake_routing_error') return docsReadinessMessage(error) ?? message;
   if (error.status !== 400) return fallback;
   const intake = intakeRoutingErrorDetailsSchema.safeParse(details);
   if (!intake.success || 'trackerCode' in intake.data) return fallback;

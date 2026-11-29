@@ -1,3 +1,4 @@
+import type { RunWorkflowVariant } from "./run-workflows.js";
 import type { DocsTransition } from './docs-review.js';
 import type {
   Artifact,
@@ -88,6 +89,7 @@ export type LifecycleRunStepInput = Omit<CreateRunStepInput, 'runId' | 'occurren
 
 export interface RecordRunLifecycleStartInput {
   readonly run: CreateRunInput;
+  readonly workflowVariant?: RunWorkflowVariant;
   readonly runStep: LifecycleRunStepInput;
 }
 
@@ -219,6 +221,7 @@ export interface ListRunsByTenantResult {
 }
 
 export interface RunRepository {
+  findWorkflowVariant?(id: string): Promise<RunWorkflowVariant | null>;
   setArchived?(runId: string, tenant: string, archivedAt: string | null): Promise<Run | null>;
   resolveRunContext?(runId: string): Promise<RunReadContext | null>;
   create(input: CreateRunInput): Promise<Run>;
@@ -453,6 +456,7 @@ export interface CreateConversationTopicMessageAndRunInput {
   readonly topic: Omit<CreateTopicInput, 'conversationId'>;
   readonly message?: Omit<CreateMessageInput, 'topicId'>;
   readonly run: Omit<CreateRunInput, 'topicId'>;
+  readonly workflowVariant?: RunWorkflowVariant;
   readonly runStep: LifecycleRunStepInput;
 }
 

@@ -138,9 +138,9 @@ export {
   runWorkflowIds,
   runWorkflows
 } from './run-workflows.js';
-export type { RunArtifactKind, RunDirective, RunWorkflowDefinition, RunWorkflowId, WorkflowTransitionTable } from './run-workflows.js';
+export type { RunArtifactKind, RunDirective, RunWorkflowDefinition, RunWorkflowId, RunWorkflowVariant, WorkflowTransitionTable } from './run-workflows.js';
 
-export { defaultRunWorkflowResolver } from './run-workflow-resolver.js';
+export { createPinnedRunWorkflowResolver, defaultRunWorkflowResolver } from './run-workflow-resolver.js';
 export type { RunWorkflowResolver, RunWorkflowResolverInput } from './run-workflow-resolver.js';
 
 export { nextWorkflowStep } from './run-transition.js';

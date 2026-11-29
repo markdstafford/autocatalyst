@@ -12,7 +12,7 @@ Last updated: 2026-11-29 (Documentation compaction and review, #219).
 > How agents navigate the codebase. Keep this current: whenever you add, move, or significantly
 > change a module, update the relevant section in the same change.
 
-## Documentation compaction and review (#219)
+## Documentation compaction, review, and opt-in enrollment (#219–220)
 
 - [Docs review operations](docs-review.md) map the opt-in workflow, scripted fixture, status codes,
   protected Git applies, stale-base remediation, and upstream Micromanager dependency.
@@ -26,7 +26,22 @@ Last updated: 2026-11-29 (Documentation compaction and review, #219).
   proposals, journal custody, typed activity storage, and a full provisioned-base commit pin.
 - `packages/api-contract/src/docs-review.ts` defines `autocatalyst.docs_update.v1` and the proposal
   read contract. The service, routes and SDK expose the active proposal; the existing step history
-  and SSE checkpoint stream expose content-free docs outcomes. Built-in workflow data is unchanged.
+  and SSE checkpoint stream expose content-free docs outcomes. Review reads return a typed hold
+  until a pending apply is reconciled or the exact stale base is restored.
+- `run-workflows.ts` composes `docs_v1` from the legacy definition. Migration
+  `0018_run_workflow_variant.sql` defaults existing runs to `legacy`; both start transactions pin
+  the variant. `createPinnedRunWorkflowResolver` uses enrollment only before creation, then
+  reads the internal pin for projections and transitions.
+- `apps/control-plane/src/server.ts` checks skill, tenant route, connection credentials, and
+  adapter-local capabilities at admission, entry, and dispatch. Provider adapter
+  `checkDocsReadiness` validates native delivery without model inference.
+- `apps/web/src/runs/run-docs-pane.tsx` renders the universal Docs tab; `use-docs-review.ts`
+  scopes reads and actions to the selected authenticated review occurrence. `docs-diff.ts`
+  validates unified hunks against the manifest before any action. `docs-review-state.ts` maps
+  feedback blocks, holds, and durable Docs outcome labels.
+- Connected flow: `apps/web/e2e/docs-review.spec.ts` uses the built app and
+  `e2e/fixtures/docs-server.mjs` to script only the Docs producer; assertions read the published
+  fake Git remote.
 
 ## Implementation review test results (#164)
 

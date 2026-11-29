@@ -71,6 +71,13 @@ export interface UseRunDetailOptions {
 }
 
 export interface RunDetailState {
+  readonly docsConnection?: {
+    readonly client: ControlPlaneClient;
+    readonly scope: object;
+    readonly generation: number;
+    readonly refresh: () => void;
+  };
+  readonly reloadWorkflow?: () => void;
   readonly acceptance?: { readonly owner: AcceptanceController; readonly state: AcceptanceSnapshot } | undefined;
   /** Only history owned by the current selection, not the prior render's Activity. */
   readonly actionSteps?: readonly RunStep[] | undefined;
@@ -185,12 +192,15 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
   // Spec review state read inside the create-comment / reload callbacks.
   const specRef = useRef<SpecDiscriminator>(spec);
   specRef.current = spec;
+  const selectionGeneration = useRef(0);
   const selectionRef = useRef<{
     refresh(): void;
+    readWorkflow(): Promise<void>;
     readIfInitial(): void;
     skipSelectionCheck(): void;
     acceptance: AcceptanceController;
     runId: string;
+    generation: number;
     cache: typeof cache;
     applyReply(run: Run): void;
     observeSelection(run: Run): void;
@@ -243,10 +253,11 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
       steps: { pending: true, ...(held.steps ? { value: held.steps } : {}) },
       buffer: held.buffer, connection: 'connecting', replayGap: held.replayGap
     });
-    void (async () => {
+    async function readWorkflow(): Promise<void> {
       // A Strict Mode effect probe is cleaned up before starting its read.
       await Promise.resolve();
       if (signal.aborted) return;
+      publishActivity({ workflow: { pending: true, ...(held.workflow ? { value: held.workflow } : {}) } });
       try {
         const workflow = await client.getRunWorkflow(id);
         if (signal.aborted) return;
@@ -255,7 +266,8 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
       } catch (error: unknown) {
         publishActivity({ workflow: { pending: false, error: errorMessage(error, 'Workflow read failed.') } });
       }
-    })();
+    }
+    void readWorkflow();
     let refreshInFlight = false;
     let trailingRefresh = false;
     let initialRead = true;
@@ -605,7 +617,8 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
               if (frame.id !== undefined) updateCursor(frame.id);
               if (frame.event.runId !== id) continue;
               const invalidated = frame.event.type === 'run_state_transition' || frame.event.type === 'run_recovery' ||
-                (frame.event.type === 'runner_step_checkpoint' && frame.event.checkpoint.name === 'pr_ci_activity');
+                (frame.event.type === 'runner_step_checkpoint' &&
+                  ['pr_ci_activity', 'docs_activity'].includes(frame.event.checkpoint.name));
               const display = held.buffer.add(frame.event, held.steps ?? []);
               if (display || invalidated) publishActivity();
               if (invalidated) void refresh();
@@ -662,7 +675,9 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
 
     selectionRef.current = {
       acceptance: acceptanceOwner,
+      readWorkflow,
       runId: id,
+      generation: ++selectionGeneration.current,
       cache,
       applyReply: (fresh) => {
         // Retire any pre-reply Acceptance read before applying the transition.
@@ -839,6 +854,10 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
   const selectedOwner = selectionRef.current;
   const selectedHistory = runId !== undefined && activity.buffer === cache.get(runId)?.buffer ? activity.steps : undefined;
   return {
+    ...(authorized && selectedOwner !== undefined && selectedOwner.runId === runId && selectedOwner.cache === cache
+      ? { docsConnection: { client, scope: selectedOwner, refresh: selectedOwner.refresh, generation: selectedOwner.generation },
+          reloadWorkflow: () => void selectedOwner.readWorkflow() }
+      : {}),
     acceptance: acceptance && acceptance.owner === selectedOwner?.acceptance &&
       selectedOwner.runId === runId && selectedOwner.cache === cache ? acceptance : undefined,
     actionSteps: selectedHistory?.pending === false && selectedHistory.error === undefined ? selectedHistory.value : undefined,
@@ -848,7 +867,7 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
       ? { checkPullRequest: () => void selectedOwner.check() }
       : {}),
     sessions,
-    activity,
+    activity: runId === undefined || activity.buffer !== cache.get(runId)?.buffer ? emptyActivity : activity,
     spec,
     runGone,
     createSpecComment,

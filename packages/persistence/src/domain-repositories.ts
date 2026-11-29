@@ -845,6 +845,11 @@ export class DrizzleRunRepository implements RunRepository {
     });
   }
 
+  async findWorkflowVariant(id: string) {
+    return this.#database.drizzle.select({ variant: runs.workflowVariant }).from(runs)
+      .where(eq(runs.id, id)).get()?.variant ?? null;
+  }
+
   async recordRunLifecycleStart(input: RecordRunLifecycleStartInput): Promise<RecordRunLifecycleStartResult> {
     const parsedRun = createRunInputSchema.parse(input.run);
     return this.#database.drizzle.transaction((tx) => {
@@ -866,6 +871,7 @@ export class DrizzleRunRepository implements RunRepository {
       });
       try {
         tx.insert(runs).values({
+          workflowVariant: input.workflowVariant ?? 'legacy',
           id: run.id,
           topicId: run.topicId,
           ownerJson: stringifyJsonValue(nonModelPrincipalSchema, run.owner),
@@ -2189,6 +2195,7 @@ export class DrizzleConversationIngressRepository implements ConversationIngress
       });
       try {
         tx.insert(runs).values({
+          workflowVariant: input.workflowVariant ?? 'legacy',
           id: run.id,
           topicId: run.topicId,
           ownerJson: stringifyJsonValue(nonModelPrincipalSchema, run.owner),

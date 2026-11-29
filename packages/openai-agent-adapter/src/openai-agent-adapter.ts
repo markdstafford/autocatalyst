@@ -1239,6 +1239,14 @@ function makeDefaultSandboxClientFactory(workspaceBaseDir?: string): OpenAISandb
 // Factory
 // ---------------------------------------------------------------------------
 
+function checkSandboxSnapshot() {
+  const snapshot = new NoopSnapshotSpec();
+  if (!isNoopSnapshotSpec(snapshot) || snapshot.type !== 'noop') {
+    throw new UnsupportedProviderCapabilityError('sandbox_snapshot_unsupported', 'The Docs-compatible sandbox snapshot is unavailable.');
+  }
+  return snapshot;
+}
+
 export function createOpenAIAgentAdapter(
   options: OpenAIAgentAdapterOptions = {}
 ): AgentProviderAdapter {
@@ -1277,19 +1285,21 @@ export function createOpenAIAgentAdapter(
     adapterId: openaiAgentAdapterId,
     supportedConnectionMechanism: 'fetch_transport',
 
+    async checkDocsReadiness({ connection, skills, capture }) {
+      connection.createFetchTransport();
+      checkSandboxSnapshot();
+      createOpenAIStructuredResultConfiguration(capture);
+      if (buildOpenAISkillDescriptors(skills, runtimeSkillsCatalogRoot).length === 0) {
+        throw new UnsupportedProviderCapabilityError('skill_unsupported', 'Docs requires a native skill descriptor.');
+      }
+    },
+
     async startSession(input: AgentProviderSessionInput): Promise<AgentProviderSession> {
       // 1. Per-session transport, bound to the per-session fetch transport.
       const transport = input.connection.createFetchTransport();
 
       // 2. Explicit NoopSnapshotSpec with validation (snapshot belongs on the client).
-      const snapshot = new NoopSnapshotSpec();
-      if (!isNoopSnapshotSpec(snapshot) || snapshot.type !== 'noop') {
-        throw new UnsupportedProviderCapabilityError(
-          'sandbox_snapshot_unsupported',
-          'The @openai/agents SDK NoopSnapshotSpec instance failed validation. The snapshot type must be "noop".',
-          { providerKind: openaiProviderKind, adapterId: openaiAgentAdapterId, capability: 'openai_agents_noop_snapshot' }
-        );
-      }
+      const snapshot = checkSandboxSnapshot();
 
       // 3. Workspace mapping + containment.
       const workspace = mapWorkspaceForSandbox(input);

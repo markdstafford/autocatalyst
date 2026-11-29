@@ -1,4 +1,5 @@
 import type { Run } from '@autocatalyst/api-contract';
+import { ControlPlaneClientError } from '@autocatalyst/sdk';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, it, vi } from 'vitest';
@@ -104,4 +105,30 @@ it.each([
 it('supports a legacy run with omitted waiting and status fields', async () => {
   setup({ ...implementation, waitingOn: undefined, status: undefined });
   expect(await screen.findByTestId(decisionId)).toBeDefined();
+});
+
+it.each([
+  ['skill', /Skill: Install or sync/u],
+  ['route', /Route: Configure the docs implementer route/u],
+  ['provider', /Provider: Fix the selected provider/u],
+  ['unrecognized', /Check the documentation review configuration/u]
+] as const)('keeps Acceptance retryable after a %s readiness refusal', async (category, message) => {
+  const user = userEvent.setup();
+  const scripted = setup();
+  scripted.setReplyError(new ControlPlaneClientError(409, { error: {
+    code: 'docs_not_ready', message: 'private provider diagnostic', details: { category }
+  } }));
+  const tab = screen.getByRole('tab', { name: 'Acceptance' });
+  await user.click(tab);
+  await user.click(await screen.findByTestId(decisionId));
+  await user.click(await screen.findByTestId(`${decisionId}-confirm`));
+  expect((await screen.findByText(message)).textContent).toContain('installation administrator');
+  expect(screen.queryByText(/private provider diagnostic/u)).toBeNull();
+  expect(screen.queryByRole('dialog', { name: 'Approve this implementation?' })).toBeNull();
+  expect(tab.getAttribute('aria-selected')).toBe('true');
+  expect(scripted.replyCalls).toEqual([{ kind: 'approve' }]);
+  scripted.setReplyError(undefined);
+  await user.click(screen.getByTestId(decisionId));
+  await user.click(await screen.findByTestId(`${decisionId}-confirm`));
+  expect(scripted.replyCalls).toEqual([{ kind: 'approve' }, { kind: 'approve' }]);
 });
