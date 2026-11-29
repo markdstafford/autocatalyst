@@ -3840,6 +3840,47 @@ async function seedRunAtImplementationBuild(
 }
 
 describe('run replies integration', () => {
+  it('does not let the approver close an unrelated model finding at implementation review', async () => {
+    await withTempDatabasePath(async (databasePath) => {
+      const { runId } = await seedRunAtImplementationHumanReview(databasePath);
+      const database = createSqliteDatabase({ path: databasePath });
+      const { feedback } = createDrizzleDomainRepositories(database);
+      const principal = hardcodedDevelopmentPrincipal;
+      const item = await feedback.create({
+        runId, tenant: principal.tenantId, owner: principal, target: 'implementation', status: 'addressed',
+        title: 'Unrelated reviewer finding', body: 'Check input handling.',
+        thread: [{
+          id: 'old-review', author: { kind: 'model', id: 'reviewer', tenantId: principal.tenantId },
+          body: 'Check input handling.', createdAt: new Date().toISOString()
+        }]
+      });
+      const app = await createControlPlaneServer({
+        databasePath, bearerToken: BEARER_TOKEN, masterSecret: MASTER_SECRET, autoDispatch: { enabled: false }
+      });
+      try {
+        const headers = { authorization: `Bearer ${BEARER_TOKEN}` };
+        for (const [status, expected] of [['resolved', 403], ['wont_fix', 409]] as const) {
+          const patch = await app.inject({
+            method: 'PATCH', url: `/v1/runs/${runId}/feedback/${item.id}`, headers,
+            payload: { status, body: 'Verified the current implementation.' }
+          });
+          expect(patch.statusCode).toBe(expected);
+        }
+        const approval = await app.inject({
+          method: 'POST', url: `/v1/runs/${runId}/replies`, headers, payload: { kind: 'approve' }
+        });
+        expect(approval.statusCode).toBe(409);
+        expect(approval.json()).toMatchObject({
+          error: { details: { code: 'feedback_gate_blocked', blockingFeedbackIds: [item.id] } }
+        });
+        expect(await feedback.findById(item.id)).toEqual(item);
+      } finally {
+        await app.close();
+        database.close();
+      }
+    });
+  });
+
   it('POST /v1/runs/:id/replies with approve advances a run paused at spec.human_review', async () => {
     await withTempDatabasePath(async (databasePath) => {
       const tempDir = await mkdtemp(join(tmpdir(), 'reply-spec-approve-'));
@@ -4029,7 +4070,10 @@ describe('run replies integration', () => {
     });
   }, 30_000);
 
-  it('persists both convergence escalation outcomes and dispatches each guidance reply to the resumed implementer', async () => {
+  it.each([
+    { approval: 'advances', withHumanFeedback: false },
+    { approval: 'remains blocked by unrelated human feedback', withHumanFeedback: true }
+  ])('settles reviewer findings after two guidance replies; approval $approval', async ({ withHumanFeedback }) => {
     await withTempDatabasePath(async (databasePath) => {
       const { runId } = await seedRunAtImplementationBuild(databasePath);
       const convergenceDb = createSqliteDatabase({ path: databasePath });
@@ -4148,6 +4192,9 @@ describe('run replies integration', () => {
           expect(report.outcome).toBe(outcome);
           expect(report.rounds).toHaveLength(outcome === 'oscillation' ? 2 : 3);
           expect(report.openFeedbackIds.length).toBeGreaterThan(0);
+          const rows = await feedback.listByRun(runId);
+          expect(rows).toHaveLength(attempt === 1 ? 2 : 6);
+          expect(rows.every(row => row.status === 'open' && row.thread.length === 1)).toBe(true);
 
           const pauseStep = steps.find((step) => step.step === 'implementation.awaiting_input' && step.endedAt === null);
           expect(pauseStep?.occurrence.attempt).toBe(attempt);
@@ -4193,6 +4240,36 @@ describe('run replies integration', () => {
         expect(implementerInputs[5]?.checkpoint).toEqual({
           resumedFromAwaitingInputStepId: secondPause.id, humanGuidance: secondGuidance
         });
+
+        const reviewerRows = await feedback.listByRun(runId);
+        expect(reviewerRows).toHaveLength(6);
+        for (const row of reviewerRows) {
+          expect(row.status).toBe('resolved');
+          expect(row.thread.map(entry => entry.author.kind)).toEqual(['model', 'system']);
+          expect(row.thread[1]?.body).toBe('Resolved by implementation convergence.');
+        }
+
+        const principal = hardcodedDevelopmentPrincipal;
+        const humanFeedback = withHumanFeedback ? await feedback.create({
+          runId, tenant: principal.tenantId, owner: principal, target: 'implementation', status: 'open',
+          title: 'Check accessibility', body: 'The review did not cover keyboard navigation.',
+          thread: [{ id: 'human-note', author: principal, body: 'Check keyboard navigation.', createdAt: new Date().toISOString() }]
+        }) : undefined;
+        const approval = await app.inject({
+          method: 'POST', url: `/v1/runs/${runId}/replies`, headers, payload: { kind: 'approve', body: 'Approved.' }
+        });
+        if (humanFeedback) {
+          expect(approval.statusCode).toBe(409);
+          expect(approval.json()).toMatchObject({
+            error: { code: 'conflict', details: { code: 'feedback_gate_blocked', blockingFeedbackIds: [humanFeedback.id] } }
+          });
+          expect(await feedback.findById(humanFeedback.id)).toEqual(humanFeedback);
+        } else {
+          expect(approval.statusCode).toBe(200);
+          const approved = runReplyResponseSchema.parse(approval.json());
+          expect(approved.classification).toEqual({ directive: 'advance', target: 'implementation' });
+          expect(approved.run.currentStep).not.toBe('implementation.human_review');
+        }
       } finally {
         await app.close();
         convergenceDb.close();

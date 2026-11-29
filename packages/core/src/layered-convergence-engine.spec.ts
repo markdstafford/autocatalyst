@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { createLayeredConvergenceEngine } from './layered-convergence-engine.js';
-import { ConvergenceEngineConfigurationError } from './convergence-engine.js';
+import { ConvergenceEngineConfigurationError, type ConvergenceEngineInput } from './convergence-engine.js';
 import type {
   AltitudeCheckpointRef,
   CreateFeedbackInput,
@@ -16,6 +16,7 @@ import type {
   ModelRoutingResolution
 } from './model-routing-resolver.js';
 import { ModelRoutingConfigurationError } from './model-routing-resolver.js';
+import { FeedbackConcurrentModificationError } from './domain-repositories.js';
 import type {
   FeedbackRepository,
   FeedbackStatusTransitionPersistenceInput,
@@ -1513,6 +1514,95 @@ describe('createLayeredConvergenceEngine — open human implementation feedback'
     const reviewerFeedback = await feedback.findById('fb_created_1');
     expect(reviewerFeedback?.status).toBe('resolved');
   });
+
+  function resumedReviewerFeedback(id: string, overrides: Partial<Feedback> = {}): Feedback {
+    const item = openHumanImplementationFeedback();
+    return {
+      ...item, id, thread: [{ ...item.thread[0]!, author: { id: 'reviewer', kind: 'model', tenantId: item.tenant } }],
+      ...overrides
+    };
+  }
+
+  function runResumedBuild(feedback: FullFeedbackRepo, ids: string[], overrides: Partial<ConvergenceEngineInput> = {}) {
+    const engine = createLayeredConvergenceEngine({
+      dispatcher: new ScriptedDispatcher([
+        implResultAdvance(1, 'build'),
+        reviewerResultDispatch(1, 'build', { status: 'satisfied' })
+      ]),
+      git: new StubGit(),
+      feedback,
+      runSteps: new StubRunStepRepo(),
+      routing: makeRouting(true),
+      getPolicy: () => policyOf('build_only', 3)
+    });
+    return engine.run({
+      runId: fakeRun.id, run: fakeRun, tenant: fakeRun.tenant, runStep: fakeRunStep,
+      stepDefinition: stepDefBoth, workflow: fakeWorkflow, resumedReviewerFeedbackIds: ids, ...overrides
+    });
+  }
+
+  it('settles only scoped reviewers and appends one note even if settlement is repeated', async () => {
+    const feedback = new FullFeedbackRepo();
+    const open = resumedReviewerFeedback('open');
+    const addressed = resumedReviewerFeedback('addressed', { status: 'addressed' });
+    const human = { ...openHumanImplementationFeedback(), status: 'addressed' as const };
+    const deterministic = resumedReviewerFeedback('deterministic', {
+      thread: [{ ...open.thread[0]!, author: { id: 'system', kind: 'system', tenantId: open.tenant } }]
+    });
+    const unchanged = [
+      human, deterministic,
+      resumedReviewerFeedback('another-run', { runId: 'other-run' }),
+      resumedReviewerFeedback('another-tenant', { tenant: 'other-tenant' }),
+      resumedReviewerFeedback('artifact', { target: 'artifact' }),
+      resumedReviewerFeedback('resolved', { status: 'resolved' }),
+      resumedReviewerFeedback('declined', { status: 'wont_fix' }),
+      resumedReviewerFeedback('unrelated-reviewer')
+    ];
+    for (const item of [open, addressed, ...unchanged]) feedback.seed(item);
+    const ids = [open.id, open.id, addressed.id, ...unchanged.slice(0, -1).map(item => item.id)];
+    for (let i = 0; i < 2; i++) {
+      expect((await runResumedBuild(feedback, ids)).workResult.directive).toBe('advance');
+    }
+    for (const item of [open, addressed]) {
+      const settled = await feedback.findById(item.id);
+      expect(settled?.status).toBe('resolved');
+      expect(settled?.thread).toEqual([
+        ...item.thread, expect.objectContaining({ author: { id: 'system', kind: 'system', tenantId: item.tenant } })
+      ]);
+    }
+    for (const item of unchanged) expect(await feedback.findById(item.id)).toEqual(item);
+  });
+
+  it('does not settle a resumed finding after loss of dispatch ownership', async () => {
+    const feedback = new FullFeedbackRepo();
+    const prior = resumedReviewerFeedback('prior');
+    feedback.seed(prior);
+    expect(await runResumedBuild(feedback, [prior.id], { commitResult: async () => undefined })).toMatchObject({
+      cancelled: true
+    });
+    expect(await feedback.findById(prior.id)).toEqual(prior);
+  });
+
+  it.each(['wont_fix', 'addressed', 'write error'] as const)(
+    'does not overwrite a competing status, or advance with an unsettled finding (%s)',
+    async (scenario) => {
+      const feedback = new FullFeedbackRepo();
+      const prior = resumedReviewerFeedback('prior');
+      feedback.seed(prior);
+      const competing = { ...prior, status: scenario === 'write error' ? prior.status : scenario };
+      const write = vi.spyOn(feedback, 'updateStatusAndAppendThread').mockImplementationOnce(async () => {
+        if (scenario === 'write error') throw new Error('write failed');
+        feedback.seed(competing);
+        throw new FeedbackConcurrentModificationError(prior.id, 'open', scenario);
+      });
+      const result = await runResumedBuild(feedback, [prior.id]);
+      expect(result.workResult).toMatchObject(scenario === 'wont_fix'
+        ? { directive: 'advance' }
+        : { directive: 'fail', reason: 'reviewer_feedback_settlement_failed' });
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(await feedback.findById(prior.id)).toEqual(competing);
+    }
+  );
 });
 
 it.each(['continue', 'interrupt implementer', 'interrupt reviewer', 'terminal read', 'new altitude'] as const)(

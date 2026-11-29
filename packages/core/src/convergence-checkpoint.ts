@@ -1,4 +1,4 @@
-import type { ConvergenceCheckpoint, JsonValue, Run, RunStep } from '@autocatalyst/api-contract';
+import { convergenceCheckpointSchema, type ConvergenceCheckpoint, type JsonValue, type Run, type RunStep } from '@autocatalyst/api-contract';
 import type { RunStepRepository } from './domain-repositories.js';
 
 export type ConvergenceEscalationPauseCheckpoint = {
@@ -48,6 +48,50 @@ function asCheckpoint(value: JsonValue | null): ConvergenceEscalationPauseCheckp
   if (pauseObj['kind'] !== 'convergence_escalation') return null;
   if (pauseObj['producingStep'] !== 'implementation.build') return null;
   return value as unknown as ConvergenceEscalationPauseCheckpoint;
+}
+
+/** Read reviewer IDs from earlier occurrences of this build's guidance and recovery chain. */
+export function collectResumedReviewerFeedbackIds(build: RunStep, history: readonly RunStep[]): readonly string[] {
+  if (build.step !== 'implementation.build') return [];
+  const byIndex = new Map(history.filter(step => step.runId === build.runId).map(step => [step.occurrence.index, step]));
+  const ids = new Set<string>();
+  let child = build;
+  while (true) {
+    const link = byIndex.get(child.occurrence.index - 1);
+    const source = byIndex.get(child.occurrence.index - 2);
+    if (!link || source?.step !== 'implementation.build' || source.endedAt !== link.startedAt) break;
+    const checkpoint = convergenceCheckpointSchema.safeParse(source.checkpointResult);
+    if (link.step === 'implementation.awaiting_input') {
+      const answer = asCheckpoint(link.checkpointResult);
+      const pauseMarker = link.checkpointResult as { abandonedBySetStep?: unknown } | null;
+      if (link.endedAt !== child.startedAt || typeof answer?.pause.humanGuidance !== 'string' ||
+          pauseMarker?.abandonedBySetStep === true || !checkpoint.success || checkpoint.data.step !== source.step ||
+          (checkpoint.data.outcome !== 'max_rounds' && checkpoint.data.outcome !== 'oscillation')) break;
+
+      // Round snapshots replace the initial resume marker. The answered pause and
+      // exact adjacent transitions remain as durable evidence of the link.
+      const marker = child.checkpointResult as { resumedFromAwaitingInputStepId?: unknown } | null;
+      if (marker?.resumedFromAwaitingInputStepId !== undefined) {
+        if (marker.resumedFromAwaitingInputStepId !== link.id) break;
+      } else {
+        const snapshot = convergenceCheckpointSchema.safeParse(child.checkpointResult);
+        if (!snapshot.success || snapshot.data.step !== child.step) break;
+      }
+    } else if (link.step !== 'failed') {
+      break;
+    }
+    // Only recovery leaves a terminal failure; direct re-dispatch to build is
+    // resume, not start-over (which enters implementation.plan).
+    if (checkpoint.success && checkpoint.data.step === source.step) {
+      for (const round of checkpoint.data.rounds) {
+        for (const finding of round.findings) {
+          if (finding.source === 'reviewer') ids.add(finding.feedbackId);
+        }
+      }
+    }
+    child = source;
+  }
+  return [...ids];
 }
 
 export async function getConvergenceEscalationPause(
