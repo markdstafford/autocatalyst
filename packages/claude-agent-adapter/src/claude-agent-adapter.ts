@@ -23,6 +23,7 @@ import type {
 } from '@autocatalyst/execution';
 import {
   ClassifiedProviderFailureError,
+  PR_FINALIZE_SCHEMA_ID,
   ProviderConfigurationError,
   ProviderConnectionError,
   ProviderProtocolError,
@@ -733,7 +734,8 @@ export function createClaudeAgentAdapter(
       const reviewedSpec = isReviewedSpecCapture(input.structuredResultCapture);
       const testingGuide = input.structuredResultCapture?.schemaId === TESTING_GUIDE_SCHEMA_ID;
       const docsCompaction = input.structuredResultCapture?.schemaId === DOCS_UPDATE_SCHEMA_ID;
-      if ((testingGuide || docsCompaction) && (baseAllowedTools.length !== 3 ||
+      const readOnlyTask = testingGuide || docsCompaction || input.structuredResultCapture?.schemaId === PR_FINALIZE_SCHEMA_ID;
+      if (readOnlyTask && (baseAllowedTools.length !== 3 ||
         !['Read', 'Glob', 'Grep'].every(tool => baseAllowedTools.includes(tool)))) {
         throw new UnsupportedProviderCapabilityError('tool_policy_unsupported', 'This read-only step requires Read, Glob, and Grep.');
       }
@@ -929,7 +931,7 @@ export function createClaudeAgentAdapter(
                     // discovered skill into the system prompt.
                     ...(skillPlugins.length > 0 ? { plugins: skillPlugins, skills: 'all' } : {}),
                     ...(reviewedSpec ? { tools: allowedTools, additionalDirectories: [...workspace.workspaceRoots] } : {}),
-                    ...(testingGuide || docsCompaction ? { tools: allowedTools, settingSources: [], mcpServers: {}, strictMcpConfig: true } : {}),
+                    ...(readOnlyTask ? { tools: allowedTools, settingSources: [], mcpServers: {}, strictMcpConfig: true } : {}),
                     ...(structuredResult !== undefined ? { outputFormat: structuredResult.outputFormat } : {})
                   }
                 }

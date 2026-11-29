@@ -872,28 +872,49 @@ export function createDelegatingExecutionEntryPoint(input: {
         runner,
         materialize: async context => {
           const env = await materializeWithScratch(context);
+          const publicationReview = input.resolvePublicationReview?.(context);
+          if (publicationReview) {
+            if (!entryInput.attemptId || env.workspace.shape !== 'two_roots') {
+              throw new Error('publication_review_workspace_invalid');
+            }
+            const { reviewRoot } = await materializePublicationReviewSnapshot({
+              repoRoot: env.workspace.repoRoot, scratchRoot: env.workspace.scratchRoot, review: publicationReview
+            });
+            const workspaceRoots = [reviewRoot];
+            return {
+              ...env,
+              workspace: { shape: 'scratch_only', scratchRoot: reviewRoot, workspaceRoots },
+              toolPolicy: { ...env.toolPolicy, workspaceRoots },
+              capabilities: { ...env.capabilities, paths: { scratchRoot: reviewRoot } },
+              context: { ...context, task: { ...context.task,
+                prompt: [
+                  context.task.prompt,
+                  'In the provided review workspace, inspect the pinned candidate under source/.',
+                  'Read diff.txt and special-entries.txt alongside source/. If the workspace is mounted, look under /workspace.',
+                  'The host verified the candidate tree. The copy has no Git metadata; do not read the original worktree or earlier review outputs.'
+                ].join('\n')
+              } }
+            };
+          }
           if (!entryInput.attemptId || env.workspace.shape !== 'two_roots') return env;
           const ws = env.workspace;
           const docsSnapshot = context.run.currentStep === 'docs.update' ? context.task.inputs['docsSnapshot'] as
             { occurrenceId: string; candidateSha: string; targetSha: string } | undefined : undefined;
-          const review = input.resolvePublicationReview?.(context) ?? docsSnapshot;
-          if (review) {
-            const snapshot = await materializePublicationReviewSnapshot({ repoRoot: ws.repoRoot, scratchRoot: ws.scratchRoot, review });
-            const resultFile = docsSnapshot ? resolveScratchResultValidationConfig(context, input.registry).resultFile : undefined;
+          if (docsSnapshot) {
+            const snapshot = await materializePublicationReviewSnapshot({ repoRoot: ws.repoRoot, scratchRoot: ws.scratchRoot, review: docsSnapshot });
+            const resultFile = resolveScratchResultValidationConfig(context, input.registry).resultFile;
             const uniqueFile = resultFile ? attemptResultFile(resultFile, entryInput.attemptId) : undefined;
-            const snapshotRoots = docsSnapshot ? [snapshot.sourceRoot, snapshot.reviewRoot] : [snapshot.reviewRoot];
+            const snapshotRoots = [snapshot.sourceRoot, snapshot.reviewRoot];
             return {
               ...env,
-              workspace: { ...ws, repoRoot: snapshot.sourceRoot, workspaceRoots: snapshotRoots,
-                ...(docsSnapshot ? { scratchRoot: snapshot.reviewRoot } : {}) },
+              workspace: { ...ws, repoRoot: snapshot.sourceRoot, scratchRoot: snapshot.reviewRoot, workspaceRoots: snapshotRoots },
               toolPolicy: { ...env.toolPolicy, workspaceRoots: snapshotRoots },
               capabilities: { ...env.capabilities, paths: { repoRoot: snapshot.sourceRoot, scratchRoot: snapshot.reviewRoot } },
               context: { ...context, task: { ...context.task,
                 ...(uniqueFile ? { inputs: { ...context.task.inputs, resultFile: uniqueFile } } : {}),
                 prompt: [
                   context.task.prompt, 'Inspect the candidate source under your current repository root.',
-                  docsSnapshot ? 'Use the approved implementation diff above; the source snapshot includes the current agent-context baseline.'
-                    : 'Read ../diff.txt for the pinned target-to-candidate diff and ../special-entries.txt for symlinks and submodules, which are not followed.',
+                  'Use the approved implementation diff above; the source snapshot includes the current agent-context baseline.',
                   'This review copy has no Git metadata; do not read the original worktree or earlier review outputs.',
                   ...(uniqueFile ? [`The result transport uses ${uniqueFile} in scratch.`] : [])
                 ].join('\n')
@@ -1827,7 +1848,7 @@ export async function createControlPlaneServer(
             if (cumulativeSummary !== undefined || workInput.publicationReview) {
               const workspaceMeta = await domainRepos.runWorkspaceMetadata.findByRunId(workInput.runId);
               const branch = workspaceMeta?.workspaceHandle ?? workInput.run.id;
-              const workspacePath = workInput.publicationReview ? 'pinned review copy' : workspaceMeta?.workspaceRepoRoot ?? '';
+              const workspacePath = workInput.publicationReview ? 'source/ in the pinned review workspace' : workspaceMeta?.workspaceRepoRoot ?? '';
 
               let specArtifactPath: string | undefined;
               if (workInput.run.workKind === 'feature' || workInput.run.workKind === 'enhancement') {

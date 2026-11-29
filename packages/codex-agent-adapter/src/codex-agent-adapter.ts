@@ -16,6 +16,7 @@ import type {
 } from '@autocatalyst/execution';
 import {
   ClassifiedProviderFailureError,
+  PR_FINALIZE_SCHEMA_ID,
   ProviderProtocolError,
   UnsupportedProviderCapabilityError,
   assertSerializableStructuredResult,
@@ -604,7 +605,8 @@ export function createCodexAgentAdapter(
       }
       const role = resolveRole(input);
       const privateRead = isReviewedSpecCapture(input.structuredResultCapture) ||
-        input.structuredResultCapture?.schemaId === DOCS_UPDATE_SCHEMA_ID;
+        input.structuredResultCapture?.schemaId === DOCS_UPDATE_SCHEMA_ID ||
+        input.structuredResultCapture?.schemaId === PR_FINALIZE_SCHEMA_ID;
       const sandbox = privateRead ? 'read-only' : sandboxForRole(role);
       if (!acceptedSandboxValues.has(sandbox)) {
         throw new UnsupportedProviderCapabilityError(
@@ -637,7 +639,7 @@ export function createCodexAgentAdapter(
       const cancellation = new AbortController();
 
       const requestedTools = env.toolPolicy.allowedTools;
-      // Codex implements the spec workflow's read/search tools through its native
+      // Codex implements read/search tools through its native
       // shell. Translate the complete policy only when the read-only sandbox is
       // enforced. The native launcher still rejects other policies without shell.
       const usesPrivateReadPolicy =

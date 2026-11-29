@@ -1,4 +1,4 @@
-import { TESTING_GUIDE_SCHEMA_ID, testingGuideAuthorResultSchema } from '@autocatalyst/api-contract';
+import { TESTING_GUIDE_SCHEMA_ID, prFinalizeResultSchema, testingGuideAuthorResultSchema } from '@autocatalyst/api-contract';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os, { tmpdir } from 'node:os';
@@ -20,6 +20,7 @@ import type {
 } from '@autocatalyst/execution';
 import {
   ClassifiedProviderFailureError,
+  PR_FINALIZE_SCHEMA_ID,
   ProviderProtocolError,
   UnsupportedProviderCapabilityError,
   resolveSkills,
@@ -1031,6 +1032,27 @@ describe('createClaudeAgentAdapter — structured result capture', () => {
       expect(JSON.parse(await readFile(path.join(scratchDir, 'testing-guide-result-sess_test.json'), 'utf8'))).toEqual(guide);
     } finally {
       await rm(scratchDir, { recursive: true, force: true });
+    }
+  });
+
+  it('starts publication review inside the pinned workspace with only inspection tools', async () => {
+    const scratchRoot = await mkdtemp(path.join(tmpdir(), 'test-claude-publication-'));
+    try {
+      const result = { directive: 'advance', findings: [] };
+      const launch = vi.fn((_: ClaudeSessionLaunchOptions) => asyncIter([{
+        type: 'result', structuredOutput: result, result: { is_error: false }
+      }]));
+      await runAdapterWithCapture(createClaudeAgentAdapter({ launchClaudeSession: launch }), {
+        step: 'pr.finalize', schemaId: PR_FINALIZE_SCHEMA_ID, schema: prFinalizeResultSchema,
+        resultFile: 'pr-finalize-result-sess_test.json', required: true
+      }, { scratchRoot, allowedTools: ['Read', 'Glob', 'Grep'] });
+      expect(launch.mock.calls[0]?.[0]).toMatchObject({
+        cwd: scratchRoot, workspaceRoots: [scratchRoot], allowedTools: ['Read', 'Glob', 'Grep'],
+        options: { tools: ['Read', 'Glob', 'Grep'], settingSources: [], mcpServers: {}, strictMcpConfig: true }
+      });
+      expect(JSON.parse(await readFile(path.join(scratchRoot, 'pr-finalize-result-sess_test.json'), 'utf8'))).toEqual(result);
+    } finally {
+      await rm(scratchRoot, { recursive: true, force: true });
     }
   });
 
