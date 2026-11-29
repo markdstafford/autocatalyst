@@ -11,6 +11,8 @@ port, and SQLite; it does not synthesize approval or infer an empty proposal fro
 - New two-root workspaces record the full provisioned commit in
   `run_workspace_metadata.provisioned_base_sha`. The existing base ref is only a display/comparison
   hint for non-docs flows. Do not resolve a legacy moving ref as a substitute for a missing pin.
+  `packages/execution/src/workspace.integration.spec.ts` checks that the pin equals the fetched
+  upstream branch's commit, not just that a SHA is present.
 - `DefaultOrchestrator` pins the implementation approval occurrence and head before starting
   `docs.update`. Docs revisions retain the comparison and implementation pins but carry forward the
   verified agent-context head. An existing PR return uses the last verified host publication of that

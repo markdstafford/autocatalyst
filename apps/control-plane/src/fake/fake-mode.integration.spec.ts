@@ -819,7 +819,7 @@ describe('opt-in documentation review', () => {
       humanEdits: [{ path: humanPath, operation: 'add', text: 'Approved docs.\n' }],
       dispositions: []
     }));
-    let failedHead: string | undefined;
+    const checkState: { failedHead?: string } = {};
     const { app } = await startFakeServer({
       workflowResolver: docsWorkflow,
       fakeDocsResult: compact,
@@ -828,7 +828,7 @@ describe('opt-in documentation review', () => {
         async executeGh(input) {
           if (input.args[0] !== 'api' || input.args[1] !== 'graphql') return scriptedGh(input);
           const oid = input.args.find(arg => arg.startsWith('oid='))?.slice(4);
-          const nodes = failedHead !== undefined && oid === failedHead ? [{
+          const nodes = checkState.failedHead !== undefined && oid === checkState.failedHead ? [{
             __typename: 'StatusContext', id: 'required_tests', context: 'Tests', state: 'FAILURE',
             createdAt: '2026-11-25T00:00:00Z', isRequired: true
           }] : [];
@@ -848,7 +848,8 @@ describe('opt-in documentation review', () => {
     await waitForStep(app, id, 'pr.human_review');
     const { pullRequest: firstPr } = await client.getRunPullRequest(id);
     const { git } = await docsWorkspace(stateDir, id);
-    failedHead = (await git('rev-parse', 'HEAD')).stdout.trim();
+    const failedHead = (await git('rev-parse', 'HEAD')).stdout.trim();
+    checkState.failedHead = failedHead;
     const { steps: before } = await client.listRunSteps(id);
     expect(before.find(step => step.id === proposal.docsReview.gateStepId)?.checkpointResult).toMatchObject({
       kind: 'docs_publication', ...proposal.docsReview

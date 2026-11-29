@@ -106,7 +106,8 @@ describe('workspace provisioning integration', () => {
       scratchRoot,
       hostRepositoryPath,
       branchName: 'feature/hello-world-Abc123',
-      provisionedBaseRef: expect.any(String)
+      provisionedBaseRef: expect.any(String),
+      provisionedBaseSha: await git(['rev-parse', 'refs/heads/main'], upstreamPath)
     });
     await expect(fs.stat(hostRepositoryPath)).resolves.toMatchObject({});
     await expect(fs.stat(repoRoot)).resolves.toMatchObject({});
