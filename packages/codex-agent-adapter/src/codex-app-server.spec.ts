@@ -7,7 +7,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createReviewedSpecAuthorResultContract, runtimeSkillsCatalogRoot, type ResolvedAgentRunnerProfile } from '@autocatalyst/execution';
 
-import { codexAuthProbe, codexProcessEnvironment, codexSessionLaunch, openCodexAppServer } from './codex-app-server.js';
+import { codexAuthProbe, codexProcessEnvironment, codexSandboxRuntime, codexSessionLaunch, openCodexAppServer } from './codex-app-server.js';
 import { codexAgentAdapterId, codexProviderKind, createCodexAgentAdapter, type CodexNativeEvent, type CodexSessionLaunchOptions } from './codex-agent-adapter.js';
 
 // A separate executable speaks the wire protocol. No native-session seam or paid model.
@@ -16,6 +16,7 @@ const fs = require('node:fs');
 if (process.argv.includes('--version')) { console.log('codex-cli ' + (process.env.AC_MODE === 'version' ? '0.0.0' : '0.171.0')); process.exit(); }
 if (process.argv.includes('--sandbox') || process.env.OPENAI_API_KEY) process.exit(7);
 let initialized = false, ready = false, sandbox, selected, accountReads = 0;
+let candidate;
 function send(value) { process.stdout.write(JSON.stringify(value)+'\\n'); }
 require('node:readline').createInterface({input:process.stdin}).on('line', line => {
  const p=JSON.parse(line), v=p.params;
@@ -23,6 +24,9 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
  if (p.method === 'initialize') { initialized=true; respond({userAgent:'fixture'}); }
  else if (p.method === 'initialized') ready=true;
  else if (!initialized || !ready) process.exit(8);
+ else if (p.method === 'configRequirements/read') respond({requirements:{
+  allowedLoginMethods:['chatgpt'], network:process.env.AC_MODE==='managed-network' ? {} : null
+ }});
  else if (p.method === 'account/read') {
   accountReads++;
   if (accountReads > 1 && process.env.AC_MODE==='pre-submit-timeout') return;
@@ -41,7 +45,9 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const servers = mode === 'config-key-order'
     ? (repeated ? {extra, personal} : {personal, extra})
     : mode === 'config-change' && repeated ? {personal, extra} : {personal};
-  respond({config:{mcp_servers:servers}});
+  respond({config:{mcp_servers:servers}, ...(v.includeLayers ? {layers:[
+    {name:{type:'user'}, config:{}}, {name:{type:'system'}, config:{}}
+  ]} : {})});
  }
  else if (p.method === 'thread/start') {
   if (fs.realpathSync(v.cwd) !== fs.realpathSync(process.cwd()) || v.approvalPolicy !== 'never' || v.allowProviderModelFallback !== false) process.exit(9);
@@ -50,25 +56,33 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   if (v.ephemeral !== (process.env.AC_MODE !== 'retained')) process.exit(12);
   selected=v.permissions;
   sandbox=v.sandbox || 'read-only';
-  if (selected && (v.sandbox || v.config.permissions[selected].network.enabled !== false ||
+  candidate=selected && v.config.permissions[selected].network.enabled === true;
+  if (process.env.AC_CAPTURE === 'yes') fs.writeFileSync('thread-start-wire', JSON.stringify(v));
+  if (selected && !candidate && (v.sandbox || v.config.permissions[selected].network.enabled !== false ||
                    v.config.permissions[selected].filesystem[v.cwd+'-history'] !== 'deny')) process.exit(15);
   respond({thread:{id:'thread_fixture'},model:process.env.AC_MODE==='mismatch'?'unexpected':v.model,
     ...(process.env.AC_MODE==='absent' ? {} : {modelProvider:'openai'}), cwd:v.cwd,approvalPolicy:v.approvalPolicy,
-    ...(selected ? {activePermissionProfile:{id:selected,extends:':read-only'}} : {}),
-    sandbox:{type:sandbox==='read-only'?'readOnly':'workspaceWrite',networkAccess:false}});
+    ...(selected ? {activePermissionProfile:{id:selected,extends:candidate ? ':workspace' : ':read-only'}} : {}),
+    sandbox:candidate ? {type:'workspaceWrite',networkAccess:process.env.AC_MODE!=='wrong-network',
+      writableRoots:v.workspaceRoots,excludeSlashTmp:true,excludeTmpdirEnvVar:true} :
+      {type:sandbox==='read-only'?'readOnly':'workspaceWrite',networkAccess:false}});
  } else if (p.method === 'thread/resume') {
   selected=v.permissions;
+  candidate=selected && v.config.permissions[selected].network.enabled === true;
+  if (process.env.AC_CAPTURE === 'yes') fs.writeFileSync('thread-resume-wire', JSON.stringify(v));
   if (v.excludeTurns !== true || selected !== 'autocatalyst-retained' || v.sandbox || v.approvalPolicy !== 'never') process.exit(13);
   if (process.env.AC_MODE==='missing') {
    send({id:p.id,error:{code:-32600,message:'no rollout found for thread id '+v.threadId}});
   } else {
    send({method:'item/completed',params:{threadId:v.threadId,turnId:'old_turn',item:{type:'agentMessage',id:'old',text:'old output'}}});
    respond({thread:{id:process.env.AC_MODE==='wrong-thread'?'wrong':v.threadId},model:v.model,modelProvider:'openai',
-     cwd:v.cwd,approvalPolicy:v.approvalPolicy,sandbox:{type:'readOnly',networkAccess:false},
-     ...(process.env.AC_MODE==='wrong-permissions' ? {} : {activePermissionProfile:{id:selected,extends:':read-only'}})});
+     cwd:v.cwd,approvalPolicy:v.approvalPolicy,sandbox:candidate ? {type:'workspaceWrite',networkAccess:true,
+     writableRoots:v.workspaceRoots,excludeSlashTmp:true,excludeTmpdirEnvVar:true} : {type:'readOnly',networkAccess:false},
+     ...(process.env.AC_MODE==='wrong-permissions' ? {} : {activePermissionProfile:{id:selected,extends:candidate ? ':workspace' : ':read-only'}})});
   }
  } else if (p.method === 'turn/start') {
   if (selected && (v.permissions !== selected || v.sandboxPolicy)) process.exit(16);
+  if (process.env.AC_CAPTURE === 'yes') fs.writeFileSync('turn-start-wire', JSON.stringify(v));
   fs.writeFileSync('turn-started','yes');
   if (process.env.AC_MODE==='hang' || (accountReads > 1 && process.env.AC_MODE==='post-submit-timeout')) return;
   const counters={inputTokens:100,cachedInputTokens:60,outputTokens:10,reasoningOutputTokens:4};
@@ -100,6 +114,87 @@ function launchOptions(cwd: string, mode = ''): CodexSessionLaunchOptions {
 }
 
 describe('Codex app-server wire boundary', () => {
+  const exactRegistryRules = {
+    'registry.npmjs.org': 'allow', 'crates.io': 'allow', 'index.crates.io': 'allow', 'static.crates.io': 'allow'
+  };
+  it.each((['off', 'registries', 'full'] as const).flatMap(network => [false, true].map(allowLocalBinding =>
+    ({ network, allowLocalBinding }))).filter(policy => policy.network !== 'off' || policy.allowLocalBinding))(
+    'encodes $network/$allowLocalBinding on both thread paths and uses the same profile at turn start', async policy => {
+      await withCli(async (binary, cwd) => {
+        const native = codexSessionLaunch(binary);
+        const launch = { ...launchOptions(cwd, 'retained'), sandbox: 'workspace-write' as const,
+          env: { AC_MODE: 'retained', AC_CAPTURE: 'yes' }, agentSandbox: { policy, verifiedRuntime: codexSandboxRuntime() } };
+        const conversation = { mode: 'retained' as const, verifyLaunch: async () => true, verifyAccount: async () => true,
+          protectedHistoryRoots: [cwd + '-history'], completed: () => undefined };
+        for (const resumeId of [undefined, 'thread_fixture']) {
+          for await (const event of native({ ...launch, conversation: { ...conversation, ...(resumeId ? { resumeId } : {}) } })) void event;
+          const request = JSON.parse(await readFile(path.join(cwd, resumeId ? 'thread-resume-wire' : 'thread-start-wire'), 'utf8'));
+          const turn = JSON.parse(await readFile(path.join(cwd, 'turn-start-wire'), 'utf8'));
+          expect(request).toMatchObject({ approvalPolicy: 'never', permissions: 'autocatalyst-retained', workspaceRoots: [cwd] });
+          expect(request).not.toHaveProperty('sandbox');
+          const nativeProfile = request.config.permissions['autocatalyst-retained'];
+          expect(nativeProfile).toEqual({
+            extends: ':workspace',
+            network: {
+              enabled: true, allow_local_binding: policy.allowLocalBinding, allow_upstream_proxy: false,
+              dangerously_allow_non_loopback_proxy: false,
+              domains: policy.network === 'registries' ? exactRegistryRules :
+                policy.network === 'off' ? { '127.0.0.1': 'allow' } : { '*': 'allow' }
+            },
+            filesystem: { ':tmpdir': 'read', ':slash_tmp': 'read', [cwd]: 'write', [cwd + '-history']: 'deny' }
+          });
+          expect(turn.permissions).toBe(request.permissions);
+          expect(turn).not.toHaveProperty('sandboxPolicy');
+        }
+      });
+    });
+
+  it('keeps explicitly default and absent policies byte-identical on the wire', async () => {
+    await withCli(async (binary, cwd) => {
+      const options = { ...launchOptions(cwd), env: { AC_CAPTURE: 'yes' } };
+      const native = codexSessionLaunch(binary);
+      const observe = async (options: CodexSessionLaunchOptions) => {
+        for await (const event of native(options)) void event;
+        return Promise.all(['thread-start-wire', 'turn-start-wire'].map(file => readFile(path.join(cwd, file), 'utf8')));
+      };
+      expect(await observe({ ...options, agentSandbox: { policy: { network: 'off', allowLocalBinding: false } } }))
+        .toEqual(await observe(options));
+    });
+  });
+
+  it.each(['wrong-network', 'managed-network', 'wrong-pin'])('does not submit with %s', async mode => {
+    await withCli(async (binary, cwd) => {
+      const native = codexSessionLaunch(binary)({ ...launchOptions(cwd, mode), sandbox: 'workspace-write',
+        agentSandbox: { policy: { network: 'registries', allowLocalBinding: true },
+          verifiedRuntime: mode === 'wrong-pin' ? 'wrong-runtime' : codexSandboxRuntime() } });
+      await expect(native[Symbol.asyncIterator]().next()).rejects.toMatchObject({ code: 'agent_sandbox_policy_unsupported' });
+      await expect(readFile(path.join(cwd, 'turn-started'))).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+  });
+
+  it('rejects an in-memory thread on a policy downgrade before another prompt', async () => {
+    await withCli(async (binary, cwd) => {
+      const launch = codexSessionLaunch(binary);
+      let resource: NativeConversationResource | undefined;
+      const conversation = {
+        mode: 'in_memory' as const, verifyLaunch: async () => true,
+        ready(next: NativeConversationResource) { resource = next; }
+      };
+      const options = { ...launchOptions(cwd), sandbox: 'workspace-write' as const,
+        auth: { mode: 'enterprise_sign_in' as const,
+          accountFingerprint: createHash('sha256').update(JSON.stringify(['fixture@example.test', 'enterprise_cbp_usage_based'])).digest('hex') } };
+      try {
+        for await (const event of launch({ ...options, conversation,
+          agentSandbox: { policy: { network: 'registries', allowLocalBinding: true } } })) void event;
+        expect(resource).toBeDefined();
+        const second = launch({ ...options, conversation: { ...conversation, resource: resource! } });
+        await expect(second[Symbol.asyncIterator]().next()).rejects.toMatchObject({
+          name: 'NativeResumeRefused', decision: 'launch_changed', launched: false
+        });
+      } finally { resource?.close(); }
+    });
+  });
+
   it('applies the named history deny profile to an ephemeral turn', async () => {
     await withCli(async (binary, cwd) => {
       const events: CodexNativeEvent[] = [];

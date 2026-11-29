@@ -1,6 +1,6 @@
 ---
 created: 2026-06-04
-last_updated: 2026-10-30
+last_updated: 2026-11-29
 purpose: Index of the architecture decision records — read this to find the right ADR without opening each.
 ---
 
@@ -20,7 +20,7 @@ which changes over time.
 | [ADR-007 — Shared types](adr-007-shared-types.md) | One `api-contract` package of Zod schemas; types, validation, and OpenAPI derived from it. |
 | [ADR-008 — Configuration model](adr-008-config-model.md) | Service-owned configuration in the database via the API; minimal bootstrap config. |
 | [ADR-009 — Auth/RBAC envelope](adr-009-auth-rbac-envelope.md) | A `Principal` (with a human/model/system `kind`) and policy-point seam now, wired with one hardcoded principal. |
-| [ADR-010 — Agent execution context](adr-010-agent-execution-context.md) | A declarative per-run Execution Context; least-privilege hardening sequenced. |
+| [ADR-010 — Agent execution context](adr-010-agent-execution-context.md) | A declarative per-run Execution Context; accepted addendum allows independent per-project network and loopback opt-ins for writable Codex and Claude implementers only. |
 | [ADR-011 — Extension registry role](adr-011-extension-registry-role.md) | The extension registry is a descriptive catalog, not a gate; a configured provider is valid when its adapter id resolves to code, the registry entry advisory. |
 | [ADR-012 — LLM output tolerance](adr-012-llm-output-tolerance.md) | Treat model output as a soft contract via a tolerance pipeline. |
 | [ADR-013 — Core domain vocabulary](adr-013-core-domain-vocabulary.md) | `Conversation`, `Topic`, `Message`, `Run`, `Project`. |

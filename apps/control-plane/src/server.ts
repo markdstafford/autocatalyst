@@ -23,7 +23,7 @@ import Fastify, { type FastifyBaseLogger, type FastifyInstance, type FastifyServ
 import { z } from 'zod';
 
 import { sessionRoleSchema, TESTING_GUIDE_RESULT_FILE, TESTING_GUIDE_SCHEMA_ID } from '@autocatalyst/api-contract';
-import type { ConfigurationRecord, Conversation, ExecutionContext, NonModelPrincipal, Principal, Project, ProviderProfileSettings, Run, Topic } from '@autocatalyst/api-contract';
+import type { ConfigurationRecord, Conversation, ExecutionContext, NonModelPrincipal, Principal, ProviderProfileSettings, Run, Topic } from '@autocatalyst/api-contract';
 import {
   buildProviderAdapterKey,
   buildImplementationBuildContext,
@@ -84,6 +84,7 @@ import {
   type ModelRoutingResolver,
   type ModelRoutingResolution,
   type PolicyDecisionPoint,
+  type ProjectWithAgentSandboxState,
   type ProviderAdapterFactory,
   type ProviderAdapterMap,
   type ProviderCompositionResult,
@@ -94,6 +95,7 @@ import {
   type SpecAuthoringServiceDependencies,
   type SpecApprovalFinalizerDependencies,
   type SpecFreezeDependencies,
+  type StoredProjectAgentSandbox,
   type WorkspaceContextResolver,
   type WorkspaceFileSystemPort,
   type WorkspaceGitPort,
@@ -132,6 +134,11 @@ import {
   SPEC_AUTHOR_SCHEMA_ID,
   PR_FINALIZE_SCHEMA_ID,
   ProviderConfigurationError,
+  resolveAgentSandboxPolicy,
+  agentSandboxMappingRevision,
+  agentSandboxRegistryHosts,
+  hasAgentSandboxOptIn,
+  type AgentSandboxAccessMode,
   type AgentConnection,
   type AgentConnectionTelemetryContext,
   type AgentProfileResolution,
@@ -789,7 +796,7 @@ function attemptResultFile(file: string, attemptId: string): string {
 
 export function createDelegatingExecutionEntryPoint(input: {
   readonly factory: AgentRunnerFactory;
-  readonly materialize: (context: ExecutionContext) => Promise<MaterializedExecutionEnvironment>;
+  readonly materialize: (context: ExecutionContext, profile?: ResolvedAgentRunnerProfile) => Promise<MaterializedExecutionEnvironment>;
   readonly resolveRole?: (step: string) => string;
   readonly onWorkspaceRootResolved?: (runId: string, repoRoot: string, branchName: string, provisionedBaseRef?: string, provisionedBaseSha?: string) => void | Promise<void>;
   readonly registry?: StepResultContractRegistry;
@@ -808,9 +815,10 @@ export function createDelegatingExecutionEntryPoint(input: {
    * and branch without importing execution internals.
    */
   async function materializeWithScratch(
-    context: ExecutionContext
+    context: ExecutionContext,
+    profile: ResolvedAgentRunnerProfile | undefined
   ): Promise<MaterializedExecutionEnvironment> {
-    const env = await input.materialize(context);
+    const env = await input.materialize(context, profile);
     if (env.workspace.shape === 'two_roots') {
       await input.onWorkspaceRootResolved?.(context.run.id, env.workspace.repoRoot, env.workspace.branchName, env.workspace.provisionedBaseRef, env.workspace.provisionedBaseSha);
       return env;
@@ -857,7 +865,7 @@ export function createDelegatingExecutionEntryPoint(input: {
         step: entryInput.context.run.currentStep,
         tenant: entryInput.context.run.tenant,
         ...(pinnedRoute ? { pinnedProfile: pinnedRoute } : {}),
-        ...(prepare ? { onResolvedProfile: profile => { resolvedProfile = profile; } } : {}),
+        onResolvedProfile: profile => { resolvedProfile = profile; },
         ...(resolvedRole !== undefined ? { role: resolvedRole } : {})
       };
       let runner;
@@ -871,7 +879,7 @@ export function createDelegatingExecutionEntryPoint(input: {
       const perRunEntryPoint = createExecutionEntryPoint({
         runner,
         materialize: async context => {
-          const env = await materializeWithScratch(context);
+          const env = await materializeWithScratch(context, resolvedProfile);
           const publicationReview = input.resolvePublicationReview?.(context);
           if (publicationReview) {
             if (!entryInput.attemptId || env.workspace.shape !== 'two_roots') {
@@ -1392,8 +1400,8 @@ export async function createControlPlaneServer(
   }
 
   function assertTenantMatch(input: {
-    readonly entityName: 'topic' | 'conversation' | 'project';
-    readonly entity: Topic | Conversation | Project;
+    readonly entityName: 'topic' | 'conversation';
+    readonly entity: Topic | Conversation;
     readonly expectedTenant: string;
     readonly runId: string;
   }): void {
@@ -1409,9 +1417,8 @@ export async function createControlPlaneServer(
   async function resolveWorkspaceInputForRun(input: {
     readonly workInput: RunWorkInput;
     readonly roots: WorkspaceRootOptions | undefined;
-    readonly repositories: DomainRepositories;
-  }): Promise<WorkspaceResolverInput | undefined> {
-    const { workInput, roots, repositories } = input;
+  }): Promise<(WorkspaceResolverInput & ProjectWithAgentSandboxState) | undefined> {
+    const { workInput, roots } = input;
     if (!isWorkspaceBackedWorkKind(workInput.run.workKind)) {
       return undefined;
     }
@@ -1422,7 +1429,7 @@ export async function createControlPlaneServer(
       );
     }
 
-    const topic = await repositories.topics.findById(workInput.run.topicId);
+    const topic = await domainRepos.topics.findById(workInput.run.topicId);
     if (topic === null) {
       throw new ExecutionContextResolutionError(
         'resolver_unavailable',
@@ -1432,7 +1439,7 @@ export async function createControlPlaneServer(
     }
     assertTenantMatch({ entityName: 'topic', entity: topic, expectedTenant: workInput.tenant, runId: workInput.runId });
 
-    const conversation = await repositories.conversations.findById(topic.conversationId);
+    const conversation = await domainRepos.conversations.findById(topic.conversationId);
     if (conversation === null) {
       throw new ExecutionContextResolutionError(
         'resolver_unavailable',
@@ -1442,18 +1449,16 @@ export async function createControlPlaneServer(
     }
     assertTenantMatch({ entityName: 'conversation', entity: conversation, expectedTenant: workInput.tenant, runId: workInput.runId });
 
-    const project = await repositories.projects.findById(conversation.projectId);
-    if (project === null) {
+    const stored = await domainRepos.projects.findByIdWithAgentSandboxState(workInput.tenant, conversation.projectId);
+    if (stored === null) {
       throw new ExecutionContextResolutionError(
         'resolver_unavailable',
         `Cannot resolve workspace context for run '${workInput.runId}'.`,
         { reason: 'project_not_found', runId: workInput.runId }
       );
     }
-    assertTenantMatch({ entityName: 'project', entity: project, expectedTenant: workInput.tenant, runId: workInput.runId });
-
     return {
-      project,
+      ...stored,
       roots,
       topicSlug: deriveTopicSlug(topic.title),
       shortRunId: deriveShortRunId(workInput.runId)
@@ -1680,6 +1685,14 @@ export async function createControlPlaneServer(
     const pinnedReviewedRoutes = new WeakMap<ExecutionContext, ModelRoutingResolution>();
     const reviewedAttempts = new WeakMap<ExecutionContext, ReviewedAttemptPort>();
     const publicationReviews = new WeakMap<ExecutionContext, PublicationReviewSnapshot>();
+    // Adapter routing may fall back to a task role. Sandbox permissions must use
+    // the explicit role/access from the work dispatcher, not this routing hint.
+    const sandboxInputs = new WeakMap<ExecutionContext, {
+      projectId?: string;
+      state?: StoredProjectAgentSandbox;
+      role?: string;
+      accessMode?: AgentSandboxAccessMode;
+    }>();
     const entryPoint = createDelegatingExecutionEntryPoint({
       resolvePinnedRoute: context => pinnedReviewedRoutes.get(context),
       resolvePublicationReview: context => publicationReviews.get(context),
@@ -1689,7 +1702,32 @@ export async function createControlPlaneServer(
         const fresh = await protectDefault(environment, profile);
         return fresh.protectedHistoryRoots ? fresh : undefined;
       },
-      materialize: (context) => materializer.materialize(context),
+      async materialize(context, profile) {
+        const env = await materializer.materialize(context);
+        const codex = profile?.providerKind === codexProviderKind &&
+          (profile.adapterId === codexAgentAdapterId || profile.adapterId === codexBusinessAdapterId);
+        const claude = profile?.providerKind === claudeProviderKind &&
+          (profile.adapterId === claudeAgentAdapterId || profile.adapterId === claudeSubscriptionAdapterId);
+        if (!profile || (!codex && !claude)) return env;
+        const { state, projectId, role, accessMode } = sandboxInputs.get(context) ?? {};
+        const { tenant, id: runId, currentStep: step } = context.run;
+        const agentSandbox = resolveAgentSandboxPolicy(state?.kind === 'valid' ? state.value : undefined, role, accessMode);
+        const fields = { adapterId: profile.adapterId, tenant, projectId, runId, step, role, ...agentSandbox };
+        if (state?.kind === 'corrupt') {
+          app.log.warn({ ...fields, category: 'project_agent_sandbox_invalid' }, 'Ignoring invalid stored project agent sandbox.');
+        }
+        app.log.info({ ...fields, event: 'agent_sandbox_policy_selected' }, 'Selected agent sandbox policy.');
+        return {
+          ...env,
+          toolPolicy: {
+            ...env.toolPolicy, ...(accessMode ? { accessMode } : {}), agentSandbox,
+            ...(hasAgentSandboxOptIn(agentSandbox) ? { agentSandboxMapping: {
+              revision: agentSandboxMappingRevision,
+              ...(agentSandbox.network === 'registries' ? { registryHosts: agentSandboxRegistryHosts } : {})
+            } } : {})
+          }
+        };
+      },
       resolveRole: (step) => step === 'pr.finalize' ? 'reviewer' : 'implementer',
       onWorkspaceRootResolved: async (runId, repoRoot, branchName, provisionedBaseRef, provisionedBaseSha) => {
         runWorkspaceRootRegistry.set(runId, { repoRoot, branchName });
@@ -1730,8 +1768,7 @@ export async function createControlPlaneServer(
         }
         const workspace = await resolveWorkspaceInputForRun({
           workInput,
-          roots: options.workspaceRoots,
-          repositories: domainRepos
+          roots: options.workspaceRoots
         });
 
         // Load spec-authoring context for spec.author runs
@@ -1991,6 +2028,15 @@ export async function createControlPlaneServer(
             return undefined;
           }
         }).resolve(workInput);
+        const privateSession = isReadOnlySession || roleInput.role === 'reviewer' ||
+          roleInput.specReview !== undefined || workInput.docsUpdate !== undefined || workInput.publicationReview !== undefined ||
+          workInput.run.currentStep === 'docs.update';
+        const accessMode = privateSession ? 'read_only' : workInput.toolPolicyMode;
+        sandboxInputs.set(context, {
+          ...(workspace ? { projectId: workspace.project.id, state: workspace.agentSandboxState } : {}),
+          ...(roleInput.role !== undefined ? { role: roleInput.role } : {}),
+          ...(accessMode ? { accessMode } : {})
+        });
         if (workInput.publicationReview) publicationReviews.set(context, workInput.publicationReview);
         if (roleInput.reviewedOccurrence && roleInput.route) pinnedReviewedRoutes.set(context, roleInput.route as ModelRoutingResolution);
         if (roleInput.reviewedOccurrence) {

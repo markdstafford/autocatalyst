@@ -1,3 +1,5 @@
+import { projectAgentSandboxSchema, type ProjectAgentSandbox } from '@autocatalyst/api-contract';
+
 import { transientHttpStatuses } from './request-alteration.js';
 
 export const knownFailureReasonCodes = [
@@ -15,6 +17,7 @@ export const knownFailureReasonCodes = [
   'structured_result_missing',
   'structured_result_unsupported',
   'tool_policy_unsupported',
+  'agent_sandbox_policy_unsupported',
   'auto_dispatch_failed',
   'runner_failed_before_terminal_result',
   'workspace_provisioning_failed',
@@ -83,7 +86,31 @@ export const knownSafeFailurePhrases = [
 ] as const;
 
 export type KnownSafeFailurePhrase = typeof knownSafeFailurePhrases[number];
-export type SanitizedFailureReason = KnownFailureReasonCode | KnownSafeFailurePhrase;
+type AgentSandboxProvider = 'Codex' | 'Claude';
+type UnsupportedAgentSandboxReason =
+  `${AgentSandboxProvider} cannot enforce agentSandbox (network=${ProjectAgentSandbox['network']}, allowLocalBinding=${boolean}). The agent session did not run tools.`;
+export type SanitizedFailureReason = KnownFailureReasonCode | KnownSafeFailurePhrase | UnsupportedAgentSandboxReason;
+
+function sandboxFailureReason(provider: AgentSandboxProvider, policy: Readonly<ProjectAgentSandbox>): UnsupportedAgentSandboxReason {
+  return `${provider} cannot enforce agentSandbox (network=${policy.network}, allowLocalBinding=${policy.allowLocalBinding}). The agent session did not run tools.`;
+}
+
+const sandboxFailureReasons = new Set<string>(
+  (['Codex', 'Claude'] as const).flatMap(provider =>
+    projectAgentSandboxSchema.shape.network.options.flatMap(network =>
+      [false, true].map(allowLocalBinding => sandboxFailureReason(provider, { network, allowLocalBinding }))))
+);
+
+export class AgentSandboxPolicyUnsupportedError extends Error {
+  readonly code = 'agent_sandbox_policy_unsupported';
+  readonly failureReason: SanitizedFailureReason;
+
+  constructor(provider: AgentSandboxProvider, policy: Readonly<ProjectAgentSandbox>) {
+    super('The requested agent sandbox policy could not be enforced.');
+    this.name = 'AgentSandboxPolicyUnsupportedError';
+    this.failureReason = makeSanitizedFailureReason(sandboxFailureReason(provider, policy)) ?? this.code;
+  }
+}
 
 const knownFailureReasonCodeSet = new Set<string>(knownFailureReasonCodes);
 const knownSafeFailurePhraseSet = new Set<string>(knownSafeFailurePhrases);
@@ -123,6 +150,7 @@ export function makeSanitizedFailureReason(value: unknown): SanitizedFailureReas
   if (typeof value !== 'string') return undefined;
   if (knownFailureReasonCodeSet.has(value)) return value as SanitizedFailureReason;
   if (knownSafeFailurePhraseSet.has(value)) return value as SanitizedFailureReason;
+  if (sandboxFailureReasons.has(value)) return value as UnsupportedAgentSandboxReason;
   return undefined;
 }
 

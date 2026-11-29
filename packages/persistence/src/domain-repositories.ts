@@ -71,6 +71,7 @@ import {
   modelIdentitySchema,
   nonModelPrincipalSchema,
   principalSchema,
+  projectAgentSandboxSchema,
   projectSchema,
   publicationSchema,
   pullRequestSchema,
@@ -105,6 +106,8 @@ import type {
   ListRunsByTenantResult,
   MessageRepository,
   ProjectRepository,
+  ProjectWithAgentSandboxState,
+  StoredProjectAgentSandbox,
   PublicationRepository,
   PullRequestRepository,
   RecordRunLifecycleStartInput,
@@ -257,6 +260,18 @@ export function buildRunStepInsideTransaction(
 // Projects
 // ---------------------------------------------------------------------------
 
+function decodeProjectAgentSandbox(raw: string | null): StoredProjectAgentSandbox {
+  if (raw === null) return { kind: 'absent' };
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return { kind: 'corrupt' };
+  }
+  const parsed = projectAgentSandboxSchema.safeParse(value);
+  return parsed.success ? { kind: 'valid', value: parsed.data } : { kind: 'corrupt' };
+}
+
 export class DrizzleProjectRepository implements ProjectRepository {
   readonly #database;
 
@@ -278,6 +293,7 @@ export class DrizzleProjectRepository implements ProjectRepository {
       issueTrackerSetting: parsed.issueTrackerSetting,
       codeHostSetting: parsed.codeHostSetting,
       credentialRefs: parsed.credentialRefs,
+      ...(parsed.agentSandbox !== undefined ? { agentSandbox: parsed.agentSandbox } : {}),
       createdAt: now,
       updatedAt: now
     });
@@ -293,6 +309,7 @@ export class DrizzleProjectRepository implements ProjectRepository {
       issueTrackerSettingJson: nullableJsonForRow(projectSettingReferenceSchema, project.issueTrackerSetting),
       codeHostSettingJson: nullableJsonForRow(projectSettingReferenceSchema, project.codeHostSetting),
       credentialRefsJson: stringifyJsonValue(credentialReferenceArraySchema, project.credentialRefs),
+      agentSandboxJson: project.agentSandbox === undefined ? null : stringifyJsonValue(projectAgentSandboxSchema, project.agentSandbox),
       createdAt: project.createdAt,
       updatedAt: project.updatedAt
     }).run();
@@ -306,12 +323,14 @@ export class DrizzleProjectRepository implements ProjectRepository {
     const where = maybeId === undefined
       ? eq(projects.id, tenantOrId)
       : and(eq(projects.tenant, tenantOrId), eq(projects.id, maybeId));
-    const rows = this.#database.drizzle.select().from(projects).where(where).limit(1).all();
-    const row = rows[0];
-    if (row === undefined) {
-      return null;
-    }
-    return this.#rowToProject(row);
+    const row = this.#database.drizzle.select().from(projects).where(where).get();
+    return row === undefined ? null : this.#rowToProjectWithAgentSandboxState(row).project;
+  }
+
+  async findByIdWithAgentSandboxState(tenant: string, id: string): Promise<ProjectWithAgentSandboxState | null> {
+    const row = this.#database.drizzle.select().from(projects)
+      .where(and(eq(projects.tenant, tenant), eq(projects.id, id))).get();
+    return row === undefined ? null : this.#rowToProjectWithAgentSandboxState(row);
   }
 
   async list(tenant: string): Promise<readonly Project[]> {
@@ -321,7 +340,7 @@ export class DrizzleProjectRepository implements ProjectRepository {
       .where(eq(projects.tenant, tenant))
       .orderBy(asc(projects.createdAt), asc(projects.id))
       .all();
-    return rows.map((row) => this.#rowToProject(row));
+    return rows.map((row) => this.#rowToProjectWithAgentSandboxState(row).project);
   }
 
   async update(tenant: string, id: string, input: UpdateProjectInput): Promise<Project | null> {
@@ -348,6 +367,9 @@ export class DrizzleProjectRepository implements ProjectRepository {
     if (input.credentialRefs !== undefined) {
       changes.credentialRefsJson = stringifyJsonValue(credentialReferenceArraySchema, input.credentialRefs);
     }
+    if (input.agentSandbox !== undefined) {
+      changes.agentSandboxJson = stringifyJsonValue(projectAgentSandboxSchema, input.agentSandbox);
+    }
 
     this.#database.drizzle
       .update(projects)
@@ -361,11 +383,12 @@ export class DrizzleProjectRepository implements ProjectRepository {
       .where(and(eq(projects.tenant, tenant), eq(projects.id, id)))
       .limit(1)
       .all()[0];
-    return updated === undefined ? null : this.#rowToProject(updated);
+    return updated === undefined ? null : this.#rowToProjectWithAgentSandboxState(updated).project;
   }
 
-  #rowToProject(row: typeof projects.$inferSelect): Project {
-    return validateEntity(projectSchema, {
+  #rowToProjectWithAgentSandboxState(row: typeof projects.$inferSelect): ProjectWithAgentSandboxState {
+    const agentSandboxState = decodeProjectAgentSandbox(row.agentSandboxJson);
+    const project = validateEntity(projectSchema, {
       id: row.id,
       owner: parseJsonValue(nonModelPrincipalSchema, row.ownerJson),
       tenant: row.tenant,
@@ -376,9 +399,11 @@ export class DrizzleProjectRepository implements ProjectRepository {
       issueTrackerSetting: parseNullableJsonValue(projectSettingReferenceSchema, row.issueTrackerSettingJson),
       codeHostSetting: parseNullableJsonValue(projectSettingReferenceSchema, row.codeHostSettingJson),
       credentialRefs: parseJsonValue(credentialReferenceArraySchema, row.credentialRefsJson),
+      ...(agentSandboxState.kind === 'valid' ? { agentSandbox: agentSandboxState.value } : {}),
       createdAt: row.createdAt,
       updatedAt: row.updatedAt
     });
+    return { project, agentSandboxState };
   }
 }
 

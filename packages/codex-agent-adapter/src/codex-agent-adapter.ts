@@ -1,4 +1,4 @@
-import { DOCS_UPDATE_SCHEMA_ID, TESTING_GUIDE_SCHEMA_ID } from '@autocatalyst/api-contract';
+import { DOCS_UPDATE_SCHEMA_ID, TESTING_GUIDE_SCHEMA_ID, verifiedAgentSandboxRuntime } from '@autocatalyst/api-contract';
 import type { CodexAccountingAnomaly } from './codex-usage.js';
 import { access, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -10,11 +10,13 @@ import type {
   AgentProviderSessionInput,
   AgentProviderSessionMetadata,
   AgentTokenUsage,
+  CandidateAgentSandbox,
   ProcessLaunchConfig,
   ProviderCapabilityDegradation,
   StructuredAgentResultCapture
 } from '@autocatalyst/execution';
 import {
+  AgentSandboxPolicyUnsupportedError,
   ClassifiedProviderFailureError,
   PR_FINALIZE_SCHEMA_ID,
   ProviderProtocolError,
@@ -25,6 +27,8 @@ import {
   buildSafeAdapterFailureLogDetail,
   classifyProviderFailure,
   filterSafeClassificationDetails,
+  hasAgentSandboxOptIn,
+  resolveAgentSandboxPolicy,
   runtimeSkillsCatalogRoot,
   writeScratchStepResultFile
 } from '@autocatalyst/execution';
@@ -92,6 +96,7 @@ export interface CodexNativeEvent {
 }
 
 export interface CodexSessionLaunchOptions {
+  readonly agentSandbox?: CandidateAgentSandbox;
   readonly conversation?: import('@autocatalyst/execution').NativeConversationTurn;
   readonly onUsage?: (usage: AgentTokenUsage, anomalies?: readonly CodexAccountingAnomaly[]) => void;
   readonly prompt: string;
@@ -608,6 +613,20 @@ export function createCodexAgentAdapter(
         input.structuredResultCapture?.schemaId === DOCS_UPDATE_SCHEMA_ID ||
         input.structuredResultCapture?.schemaId === PR_FINALIZE_SCHEMA_ID;
       const sandbox = privateRead ? 'read-only' : sandboxForRole(role);
+      const agentSandbox = resolveAgentSandboxPolicy(
+        env.toolPolicy.agentSandbox, input.telemetryContext.role,
+        sandbox === 'read-only' ? 'read_only' : env.toolPolicy.accessMode
+      );
+      const optIn = hasAgentSandboxOptIn(agentSandbox);
+      const verifiedRuntime = optIn ? verifiedAgentSandboxRuntime(adapterId, agentSandbox) : undefined;
+      if (optIn && !verifiedRuntime) {
+        const error = new AgentSandboxPolicyUnsupportedError('Codex', agentSandbox);
+        safeLog('warn', 'codex.adapter.agent_sandbox_rejected', {
+          runId, step, role: input.telemetryContext.role, adapterId, category: error.code,
+          network: agentSandbox.network, allowLocalBinding: agentSandbox.allowLocalBinding
+        });
+        throw error;
+      }
       if (!acceptedSandboxValues.has(sandbox)) {
         throw new UnsupportedProviderCapabilityError(
           'tool_policy_unsupported',
@@ -761,6 +780,7 @@ export function createCodexAgentAdapter(
           const instructions = instructionParts.join('\n\n');
 
           const native = launch({
+            ...(verifiedRuntime ? { agentSandbox: { policy: agentSandbox, verifiedRuntime } } : {}),
             ...(runInput.nativeConversation ? { conversation: runInput.nativeConversation } : {}),
             prompt,
             instructions,
@@ -869,6 +889,9 @@ export function createCodexAgentAdapter(
           const safeDetail = buildSafeAdapterFailureLogDetail(err, profile.providerKind);
           const failureCode = typeof safeDetail.code === 'string' ? safeDetail.code : undefined;
           safeLog('error', 'codex.adapter.session_failed', {
+            ...(err instanceof AgentSandboxPolicyUnsupportedError ? {
+              category: err.code, role, network: agentSandbox.network, allowLocalBinding: agentSandbox.allowLocalBinding
+            } : {}),
             runId,
             step,
             adapterId,

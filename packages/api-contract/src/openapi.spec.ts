@@ -29,6 +29,22 @@ describe('OpenAPI generation', () => {
     expect(patchOperation.responses?.['422']).toBeDefined();
   });
 
+  it('documents the same optional strict agent sandbox object for project create, update, and response', () => {
+    const schemas = generateOpenApiDocument().components?.schemas;
+    expect(schemas?.['ProjectAgentSandbox']).toMatchObject({
+      type: 'object', additionalProperties: false, required: ['network', 'allowLocalBinding'],
+      properties: {
+        network: { type: 'string', enum: ['off', 'registries', 'full'] },
+        allowLocalBinding: { type: 'boolean' }
+      }
+    });
+    for (const name of ['CreateProjectRequest', 'UpdateProjectRequest', 'Project']) {
+      const schema = schemas?.[name];
+      expect(schema).toMatchObject({ properties: { agentSandbox: schemas?.['ProjectAgentSandbox'] } });
+      expect(schema && 'required' in schema ? schema.required ?? [] : []).not.toContain('agentSandbox');
+    }
+  });
+
   it('documents protected principal, configuration, and secret routes', () => {
     const document = generateOpenApiDocument();
     expect(document.paths['/v1/principal']?.get).toBeDefined();

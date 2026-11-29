@@ -46,7 +46,8 @@ function sdk(initial?: Project) {
         ...(current ?? PROJECT),
         ...(patch.displayName !== undefined ? { displayName: patch.displayName } : {}),
         ...(patch.issueTrackerSetting !== undefined ? { issueTrackerSetting: patch.issueTrackerSetting } : {}),
-        ...(patch.codeHostSetting !== undefined ? { codeHostSetting: patch.codeHostSetting } : {})
+        ...(patch.codeHostSetting !== undefined ? { codeHostSetting: patch.codeHostSetting } : {}),
+        ...(patch.agentSandbox !== undefined ? { agentSandbox: patch.agentSandbox } : {})
       };
       return current;
     })
@@ -79,6 +80,7 @@ const section = (title: string) => within(screen.getByRole('group', { name: titl
 const credential = (title: string) => section(title).getByLabelText<HTMLInputElement>(/^Credential/);
 const provider = (label: string) => screen.getByRole<HTMLButtonElement>('combobox', { name: label });
 const feedback = () => within(screen.getByRole('main')).getByRole('status');
+const localBinding = () => screen.getByRole<HTMLInputElement>('checkbox', { name: 'Allow local test servers' });
 
 async function choose(user: ReturnType<typeof userEvent.setup>, label: string, value: string): Promise<void> {
   await user.click(provider(label));
@@ -104,6 +106,9 @@ describe('Projects page and editor', () => {
     const client = sdk();
     const user = open(NEW);
     expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Add project' }));
+    expect(provider('Network').textContent).toBe('Off');
+    expect(localBinding().checked).toBe(false);
+    expect(screen.queryByText(/This selection will fail writable implementer runs/u)).toBeNull();
     for (const title of ['Issue tracker', 'Code host']) {
       expect(provider(`${title} provider`).textContent).toBe('Not configured');
       expect(credential(title).disabled).toBe(true);
@@ -133,6 +138,69 @@ describe('Projects page and editor', () => {
     await user.click(button('Done'));
     const row = await screen.findByRole('link', { name: /Fixture app.*demo-app/ });
     expect(row.textContent).toContain('Issue tracker: — · Code host: —');
+  });
+
+  it('keeps binding independent of network and retains the sandbox draft after a failed save', async () => {
+    const client = sdk(PROJECT);
+    client.updateProject.mockRejectedValueOnce(new TypeError('connection lost'));
+    const user = open(EDIT);
+    await screen.findByRole('heading', { name: 'Edit project' });
+    expect(provider('Network').textContent).toBe('Off');
+    expect(localBinding().checked).toBe(false);
+    expect(button('Save').disabled).toBe(true);
+    await user.click(localBinding());
+    expect(provider('Network').textContent).toBe('Off');
+    expect(screen.getByText(/This selection will fail writable implementer runs on these unverified adapters/u).textContent)
+      .toContain('claude-agent-sdk');
+    await choose(user, 'Network', 'Full outbound access');
+    expect(localBinding().checked).toBe(true);
+    expect(screen.getByText(/dependency install scripts can send data.*injected secrets/u)).toBeDefined();
+
+    const patch = { agentSandbox: { network: 'full', allowLocalBinding: true } };
+    await user.click(button('Save'));
+    await waitFor(() => expect(feedback().textContent).toContain('Connection lost'));
+    expect(provider('Network').textContent).toBe('Full outbound access');
+    expect(localBinding().checked).toBe(true);
+    expect(screen.getByText(/dependency install scripts can send data.*injected secrets/u)).toBeDefined();
+    await user.click(button('Save'));
+    await waitFor(() => expect(feedback().textContent).toBe('Saved'));
+    expect(client.updateProject.mock.calls).toEqual([[PROJECT.id, patch], [PROJECT.id, patch]]);
+    expect(client.createSecret).not.toHaveBeenCalled();
+    expect(button('Save').disabled).toBe(true);
+  });
+
+  it('can create a project requesting loopback only', async () => {
+    const client = sdk();
+    const user = open(NEW);
+    await fillRepository(user);
+    await user.click(localBinding());
+    expect(provider('Network').textContent).toBe('Off');
+    await user.click(button('Save'));
+    await waitFor(() => expect(feedback().textContent).toBe('Saved'));
+    expect(client.createProject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      agentSandbox: { network: 'off', allowLocalBinding: true }
+    }));
+  });
+
+  it('loads saved sandbox values and sends a whole-object reset without touching credentials', async () => {
+    const client = sdk({
+      ...PROJECT, issueTrackerSetting: ISSUE, codeHostSetting: HOST,
+      agentSandbox: { network: 'registries', allowLocalBinding: true }
+    });
+    const user = open(EDIT);
+    await screen.findByRole('heading', { name: 'Edit project' });
+    expect(provider('Network').textContent).toBe('Package registries only');
+    expect(localBinding().checked).toBe(true);
+    expect(button('Save').disabled).toBe(true);
+    await choose(user, 'Network', 'Off');
+    await user.click(localBinding());
+    expect(screen.queryByText(/This selection will fail writable implementer runs/u)).toBeNull();
+    await user.click(button('Save'));
+    await waitFor(() => expect(feedback().textContent).toBe('Saved'));
+    expect(client.updateProject).toHaveBeenCalledExactlyOnceWith(PROJECT.id, {
+      agentSandbox: { network: 'off', allowLocalBinding: false }
+    });
+    expect(client.createSecret).not.toHaveBeenCalled();
   });
 
   it('returns to no runs after first-project setup even if directory reconciliation fails', async () => {

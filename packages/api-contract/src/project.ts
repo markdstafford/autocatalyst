@@ -85,6 +85,11 @@ export const projectSettingReferenceRequestSchema = z.object({
   credentialRef: secretBackedCredentialReferenceSchema.optional()
 }).strict();
 
+export const projectAgentSandboxSchema = z.object({
+  network: z.enum(['off', 'registries', 'full']),
+  allowLocalBinding: z.boolean()
+}).strict();
+
 // ---------------------------------------------------------------------------
 // Entity (stored / response) schema
 // ---------------------------------------------------------------------------
@@ -100,6 +105,7 @@ export const projectSchema = z.object({
   issueTrackerSetting: projectSettingReferenceSchema.nullable(),
   codeHostSetting: projectSettingReferenceSchema.nullable(),
   credentialRefs: z.array(credentialReferenceSchema),
+  agentSandbox: projectAgentSandboxSchema.optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime()
 }).strict().superRefine(requireTenantMatchesOwner);
@@ -118,7 +124,8 @@ export const createProjectInputSchema = z.object({
   workspaceRootOverride: z.string().nullable(),
   issueTrackerSetting: projectSettingReferenceSchema.nullable(),
   codeHostSetting: projectSettingReferenceSchema.nullable(),
-  credentialRefs: z.array(credentialReferenceSchema)
+  credentialRefs: z.array(credentialReferenceSchema),
+  agentSandbox: projectAgentSandboxSchema.optional()
 }).strict().superRefine(requireTenantMatchesOwner);
 
 // ---------------------------------------------------------------------------
@@ -136,7 +143,8 @@ export const createProjectRequestSchema = z.object({
   hostRepository: hostRepositoryRequestSchema,
   issueTrackerSetting: projectSettingReferenceRequestSchema.nullable().optional(),
   codeHostSetting: projectSettingReferenceRequestSchema.nullable().optional(),
-  credentialRefs: z.array(secretBackedCredentialReferenceSchema).optional()
+  credentialRefs: z.array(secretBackedCredentialReferenceSchema).optional(),
+  agentSandbox: projectAgentSandboxSchema.optional()
 }).strict();
 
 /**
@@ -149,14 +157,16 @@ export const updateProjectRequestSchema = z.object({
   displayName: z.string().min(1).optional(),
   issueTrackerSetting: projectSettingReferenceRequestSchema.nullable().optional(),
   codeHostSetting: projectSettingReferenceRequestSchema.nullable().optional(),
-  credentialRefs: z.array(secretBackedCredentialReferenceSchema).optional()
+  credentialRefs: z.array(secretBackedCredentialReferenceSchema).optional(),
+  agentSandbox: projectAgentSandboxSchema.optional()
 }).strict().refine(
   (value) =>
     value.displayName !== undefined ||
     value.issueTrackerSetting !== undefined ||
     value.codeHostSetting !== undefined ||
-    value.credentialRefs !== undefined,
-  { message: 'Update must include at least one of displayName, issueTrackerSetting, codeHostSetting, credentialRefs.' }
+    value.credentialRefs !== undefined ||
+    value.agentSandbox !== undefined,
+  { message: 'Update must include at least one of displayName, issueTrackerSetting, codeHostSetting, credentialRefs, agentSandbox.' }
 );
 
 // ---------------------------------------------------------------------------
@@ -174,6 +184,7 @@ export const projectListResponseSchema = z.object({
 // ---------------------------------------------------------------------------
 
 export type Project = z.infer<typeof projectSchema>;
+export type ProjectAgentSandbox = z.infer<typeof projectAgentSandboxSchema>;
 export type CreateProjectInput = z.infer<typeof createProjectInputSchema>;
 export type ProjectIdParams = z.infer<typeof projectIdParamsSchema>;
 export type HostRepository = z.infer<typeof hostRepositorySchema>;

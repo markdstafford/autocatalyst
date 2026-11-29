@@ -7,10 +7,35 @@
 - Runtime Micromanager source, pin, synchronization, fidelity checks and E2E handoff: [micromanager-runtime.md](micromanager-runtime.md).
 - Web client design system (tokens, shell dimensions, alignment rules, component rules): [design-system.md](design-system.md).
 
-Last updated: 2026-11-29 (Documentation compaction and review, #219).
+Last updated: 2026-11-29 (Project implementer sandbox settings, #225).
 
 > How agents navigate the codebase. Keep this current: whenever you add, move, or significantly
 > change a module, update the relevant section in the same change.
+
+## Project implementer sandbox settings (#225; native access not enabled)
+
+- `packages/api-contract/src/project.ts` owns the shared strict `agentSandbox` schema. The SDK
+  already uses these project request and response schemas, including list entries.
+- Migration `0019_project_agent_sandbox.sql` adds nullable `projects.agent_sandbox_json`.
+  `DrizzleProjectRepository.findByIdWithAgentSandboxState(tenant, id)` yields the public
+  projection plus a separate absent / valid / corrupt status from one row. Corrupt settings
+  never enter API responses; PATCH leaves the column untouched unless explicitly replacing it.
+- `apps/web/src/projects/project-draft.ts` diffs the whole setting against the saved setting or
+  Off/no binding if absent. `project-editor.tsx` uses the existing save/retry/cancel flow.
+- `apps/control-plane/src/server.ts` binds the project read and explicit dispatcher role/access
+  to each context, then sets `toolPolicy.agentSandbox` before native conversation preparation.
+  Reviewed-conversation compatibility already hashes the full materialized tool policy.
+- `packages/execution/src/agent-sandbox-policy.ts` owns role capping, the exact registry hosts,
+  and mapping revision hashed into reviewed launch compatibility. The browser-safe
+  `api-contract/src/project-agent-sandbox-verification.ts` lists live-qualified policy/runtime
+  tuples per adapter (all empty initially); the adapters and editor use the same release data.
+- `codex-app-server.ts` composes a candidate permission profile and checks sandbox projection
+  and competing layers before the turn. `realSDKLaunch` composes Claude's candidate network
+  settings while preserving history protection, avoiding competing settings and tools. Both
+  include the native rules in in-memory launch fingerprints.
+- `tools/verify-agent-sandbox.mjs` calls native launchers directly in a disposable environment
+  and records the exact command's tool output. It does not use service dispatch or add entries
+  to the verification set. See [the macOS verification checklist](project-agent-sandbox.md).
 
 ## Documentation compaction, review, and opt-in enrollment (#219–220)
 

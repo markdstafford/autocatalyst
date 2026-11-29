@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  AgentSandboxPolicyUnsupportedError,
   classifyProviderFailure,
   filterSafeClassificationDetails,
   formatExecutionFailureReason,
@@ -22,6 +23,20 @@ function expectNoSentinels(serialized: string): void {
 }
 
 describe('sanitized failure reason primitives', () => {
+  it.each(['Codex', 'Claude'] as const)('allows only exact bounded %s sandbox failure phrases', provider => {
+    for (const network of ['off', 'registries', 'full'] as const) {
+      for (const allowLocalBinding of [false, true]) {
+        const phrase = `${provider} cannot enforce agentSandbox (network=${network}, allowLocalBinding=${allowLocalBinding}). The agent session did not run tools.`;
+        expect(new AgentSandboxPolicyUnsupportedError(provider, { network, allowLocalBinding }).failureReason).toBe(phrase);
+        expect(normalizeFailureReasonForPublicSurface(phrase)).toBe(phrase);
+        expect(makeSanitizedFailureReason(phrase + '\n')).toBeUndefined();
+        expect(makeSanitizedFailureReason(phrase + sentinel)).toBeUndefined();
+        expect(makeSanitizedFailureReason(phrase.replace(provider, 'Unknown'))).toBeUndefined();
+        expect(makeSanitizedFailureReason(phrase.replace(`network=${network}`, 'network=invalid'))).toBeUndefined();
+        expect(makeSanitizedFailureReason(phrase.replace(/=(true|false)/u, '=1'))).toBeUndefined();
+      }
+    }
+  });
   it('preserves known stable failure codes', () => {
     expect(knownFailureReasonCodes).toContain('provider_auth_failed');
     expect(normalizeFailureReasonForPublicSurface('provider_auth_failed')).toBe('provider_auth_failed');

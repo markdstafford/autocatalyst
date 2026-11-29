@@ -82,7 +82,8 @@ async function harness(
     expect(routes.statusCode, routes.body).toBe(201);
     const project = await bootstrap.inject({ method: 'POST', url: '/v1/projects', headers, payload: {
       displayName: FAKE_FIXTURE_PROJECT.displayName, repoUrl: FAKE_FIXTURE_PROJECT.repoUrl,
-      hostRepository: FAKE_FIXTURE_PROJECT.hostRepository
+      hostRepository: FAKE_FIXTURE_PROJECT.hostRepository,
+      agentSandbox: { network: 'full', allowLocalBinding: true }
     } });
     expect(project.statusCode).toBe(201);
     projectId = project.json().id;
@@ -107,6 +108,10 @@ async function harness(
       ...adapter,
       async startSession(input: AgentProviderSessionInput) {
         const env = input.runInput.environment;
+        expect(env.toolPolicy).toMatchObject({
+          accessMode: 'read_only',
+          agentSandbox: { network: 'off', allowLocalBinding: false }
+        });
         const { role, specReview } = env.context.task.inputs as { role: string; specReview: { candidateKey?: string; requiredFeedbackIds?: string[] } };
         if (env.workspace.shape !== 'two_roots') throw new Error('Expected the production repository and scratch workspace.');
         const candidatePath = specReview.candidateKey ? join(env.workspace.scratchRoot, specReview.candidateKey) : undefined;

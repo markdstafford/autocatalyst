@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import { describe, expect, it } from 'vitest';
 
@@ -14,7 +15,7 @@ import {
 import { hardcodedDevelopmentPrincipal, type RunUnitOfWork } from '@autocatalyst/core';
 import { createDrizzleDomainRepositories, createSqliteDatabase } from '@autocatalyst/persistence';
 
-import { startControlPlaneServer } from './server.js';
+import { createControlPlaneServer, startControlPlaneServer } from './server.js';
 
 // A well-formed secret handle (`sec_` + 32 url-safe chars) that is never written to
 // the secret store — used to prove dangling-reference rejection.
@@ -40,6 +41,93 @@ const jsonHeaders = { ...authHeaders, 'content-type': 'application/json' };
 const noopUnitOfWork: RunUnitOfWork = { run: async () => ({ directive: 'advance' }) };
 
 describe('project management API (end-to-end)', () => {
+  it('round-trips sandbox requests and isolates corrupt storage without granting project write power', async () => {
+    await withTempDatabasePath(async (databasePath) => {
+      let principal: Principal = hardcodedDevelopmentPrincipal;
+      const app = await createControlPlaneServer({
+        autoDispatch: { enabled: false }, databasePath, bearerToken: BEARER_TOKEN,
+        masterSecret: MASTER_SECRET, unitOfWork: noopUnitOfWork, resolvePrincipal: () => principal
+      });
+      const sql = new DatabaseSync(databasePath);
+      const db = createSqliteDatabase({ path: databasePath });
+      const projects = createDrizzleDomainRepositories(db).projects;
+      const post = (name: string, setting?: { agentSandbox: unknown }) => app.inject({
+        method: 'POST', url: '/v1/projects', headers: jsonHeaders, payload: {
+          displayName: name, repoUrl: `https://github.com/demo/${name}`,
+          hostRepository: { provider: 'github', owner: 'demo', name }, ...setting
+        }
+      });
+      const read = (id?: string) => app.inject({ method: 'GET', url: id ? `/v1/projects/${id}` : '/v1/projects', headers: authHeaders });
+      const patch = (id: string, payload: object) =>
+        app.inject({ method: 'PATCH', url: `/v1/projects/${id}`, headers: jsonHeaders, payload });
+      const raw = (id: string) => sql.prepare('SELECT agent_sandbox_json FROM projects WHERE id = ?').get(id)?.['agent_sandbox_json'];
+      const tenant = hardcodedDevelopmentPrincipal.tenantId;
+      try {
+        const sandbox = { network: 'registries', allowLocalBinding: true };
+        const configured = await post('configured', { agentSandbox: sandbox });
+        expect(configured.statusCode).toBe(201);
+        const valid = projectResponseSchema.parse(configured.json());
+        expect(valid.agentSandbox).toEqual(sandbox);
+        expect((await read(valid.id)).json()).toMatchObject({ agentSandbox: sandbox });
+        expect((await post('configured', { agentSandbox: sandbox })).statusCode).toBe(409);
+
+        const response = await post('legacy');
+        expect(response.statusCode).toBe(201);
+        const legacy = projectResponseSchema.parse(response.json());
+        expect(legacy).not.toHaveProperty('agentSandbox');
+        expect(raw(legacy.id)).toBeNull();
+        expect(await projects.findByIdWithAgentSandboxState(tenant, legacy.id)).toMatchObject({ agentSandboxState: { kind: 'absent' } });
+
+        for (const invalid of [null, { network: 'off' }, { network: 'off', allowLocalBinding: 0 },
+          { network: 'bad', allowLocalBinding: false }, { ...sandbox, extra: true }]) {
+          for (const rejected of [await post('invalid', { agentSandbox: invalid }), await patch(legacy.id, { agentSandbox: invalid })]) {
+            expect(rejected.statusCode).toBe(400);
+            expect(errorResponseSchema.parse(rejected.json()).error.code).toBe('validation_error');
+          }
+          expect(raw(legacy.id)).toBeNull();
+        }
+        expect(projectListResponseSchema.parse((await read()).json()).projects).toHaveLength(2);
+
+        const reset = { network: 'off', allowLocalBinding: false };
+        for (const corrupt of ['{"sentinel_secret":', 'null', JSON.stringify({ ...sandbox, sentinel_secret: 'never public' })]) {
+          sql.prepare('UPDATE projects SET agent_sandbox_json = ? WHERE id = ?').run(corrupt, legacy.id);
+          expect(await projects.findByIdWithAgentSandboxState(tenant, legacy.id)).toMatchObject({ agentSandboxState: { kind: 'corrupt' } });
+          for (const result of [await read(legacy.id), await patch(legacy.id, { displayName: 'Renamed' })]) {
+            expect(result.statusCode).toBe(200);
+            expect(projectResponseSchema.parse(result.json())).not.toHaveProperty('agentSandbox');
+            expect(result.body).not.toContain('sentinel_secret');
+          }
+          const listed = await read();
+          expect(listed.statusCode).toBe(200);
+          const records = projectListResponseSchema.parse(listed.json()).projects;
+          expect(records).toHaveLength(2);
+          expect(records.find(record => record.id === legacy.id)).not.toHaveProperty('agentSandbox');
+          expect(records.find(record => record.id === valid.id)?.agentSandbox).toEqual(sandbox);
+          expect(listed.body).not.toContain('sentinel_secret');
+          expect(raw(legacy.id)).toBe(corrupt);
+
+          const repaired = await patch(legacy.id, { agentSandbox: reset });
+          expect(repaired.statusCode).toBe(200);
+          expect(projectResponseSchema.parse(repaired.json()).agentSandbox).toEqual(reset);
+          expect(await projects.findByIdWithAgentSandboxState(tenant, legacy.id)).toMatchObject({
+            agentSandboxState: { kind: 'valid', value: reset }
+          });
+        }
+        principal = { ...hardcodedDevelopmentPrincipal, tenantId: 'other-tenant' };
+        expect(await projects.findByIdWithAgentSandboxState(principal.tenantId, valid.id)).toBeNull();
+        expect((await patch(valid.id, { agentSandbox: reset })).statusCode).toBe(404);
+        principal = { id: 'model_test', kind: 'model', tenantId: tenant, displayName: 'Model' };
+        expect((await post('forbidden', { agentSandbox: sandbox })).statusCode).toBe(403);
+        expect((await patch(valid.id, { agentSandbox: reset })).statusCode).toBe(403);
+        expect(JSON.parse(String(raw(valid.id)))).toEqual(sandbox);
+      } finally {
+        db.close();
+        sql.close();
+        await app.close();
+      }
+    });
+  });
+
   it('configures a project from a secret and starts a conversation without direct DB writes', async () => {
     await withTempDatabasePath(async (databasePath) => {
       let principal: Principal = hardcodedDevelopmentPrincipal;

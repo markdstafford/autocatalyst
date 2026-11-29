@@ -86,6 +86,12 @@ describe('domain schema migrations', () => {
       const PRE_0010_TIMESTAMP = 1792499999999;
       const rawDb = new Database(databasePath);
       rawDb.exec(`
+        CREATE TABLE projects (
+          id text PRIMARY KEY NOT NULL, owner_json text NOT NULL, tenant text NOT NULL,
+          display_name text NOT NULL, repo_url text NOT NULL, host_repository_json text NOT NULL,
+          workspace_root_override text, issue_tracker_setting_json text, code_host_setting_json text,
+          credential_refs_json text NOT NULL, created_at text NOT NULL, updated_at text NOT NULL
+        );
         CREATE TABLE configuration_records (
           id text PRIMARY KEY NOT NULL, tenant text NOT NULL, kind text NOT NULL,
           provider_kind text, adapter_id text, settings_json text NOT NULL,

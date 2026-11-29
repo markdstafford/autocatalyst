@@ -40,10 +40,13 @@ describe('feature run lifecycle integration', () => {
             runStep: { phase: 'pr', step, role: 'none', startedAt: '2026-01-01T00:00:00.000Z', endedAt: null, durationMs: null }
           });
         }));
-        // Model the database just before 0018: all historical rows still exist.
+        // Model the database just before 0018. Undo both additive columns before
+        // replaying 0018 (workflow variant) and 0019 (project sandbox).
         const sqlite = asInternalSqliteDatabase(db).client;
         sqlite.exec('ALTER TABLE runs DROP COLUMN workflow_variant');
-        sqlite.exec('DELETE FROM __drizzle_migrations WHERE created_at = (SELECT MAX(created_at) FROM __drizzle_migrations)');
+        sqlite.exec('ALTER TABLE projects DROP COLUMN agent_sandbox_json');
+        const workflowVariantMigrationTime = 1796007600000; // _journal.json: 0018_run_workflow_variant
+        sqlite.prepare('DELETE FROM __drizzle_migrations WHERE created_at >= ?').run(workflowVariantMigrationTime);
         await migrateSqliteDatabase(db);
         const resolver = createPinnedRunWorkflowResolver(repos.runs, true);
         for (const { run, runStep } of original) {

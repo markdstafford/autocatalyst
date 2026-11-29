@@ -77,16 +77,17 @@ describe('RunDetailSummary', () => {
     expect(screen.queryByTestId('pane-summary-step')).toBeNull();
   });
 
-  it('shows the failure reason in red only for a failed run with a reason', () => {
+  it.each(['Codex', 'Claude'])('shows the exact %s sandbox failure reason only for a failed run', provider => {
+    const failureReason = `${provider} cannot enforce agentSandbox (network=registries, allowLocalBinding=true). The agent session did not run tools.`;
     const { rerender } = render(
       <RunDetailSummary
-        run={{ ...makeRun({ status: 'failed', terminal: true }), failureReason: 'spec_author_failed' }}
+        run={{ ...makeRun({ status: 'failed', terminal: true }), failureReason }}
         pullRequest={noPr}
         sessions={sessionsOk([makeSession()])}
       />
     );
     const failure = screen.getByTestId('pane-summary-failure');
-    expect(failure.textContent).toBe('spec_author_failed');
+    expect(failure.textContent).toBe(failureReason);
     expect(failure.className).toContain('text-red');
 
     // An in-progress run shows no Failure row.

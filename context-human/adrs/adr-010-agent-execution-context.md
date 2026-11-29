@@ -1,6 +1,6 @@
 ---
 created: 2026-06-03
-last_updated: 2026-06-06
+last_updated: 2026-11-29
 status: accepted
 decided_by: markdstafford
 superseded_by: null
@@ -52,6 +52,12 @@ non-interactive tool permissions scoped to the workspace. Tightening to per-run 
 and adding network-egress controls is a deferred enforcement step, taken when the deployment moves
 to hosted/multi-tenant operation. The model is fixed; only its enforcement strengthens as the
 deployment demands it.
+
+### Addendum: Project opt-in for implementer network and loopback access
+
+Accepted by project owner `markdstafford` on 2026-11-29.
+
+> Keep ADR-010's declarative execution context and trusted-single-host premise. Default session tools to no network and no local binding. An authorized project operator may request registry-only or full outbound access and loopback testing independently for writable Codex and Claude implementers. Reviewers and private-read sessions remain read-only and offline; filesystem and retained-history isolation are unchanged. Registry restrictions reduce destinations, but dependency install scripts still run alongside injected per-run secrets. Full outbound access permits exfiltration to arbitrary destinations, and loopback can expose host-local services to the tool process. Treat the opt-ins as explicit trust decisions, not hosted multi-tenant hardening. Reject policies the selected sandbox cannot enforce.
 
 ## Consequences
 

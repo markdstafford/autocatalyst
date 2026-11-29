@@ -196,7 +196,8 @@ export async function createProject(
     workspaceRootOverride: null,
     issueTrackerSetting: request.issueTrackerSetting ?? null,
     codeHostSetting: request.codeHostSetting ?? null,
-    credentialRefs: request.credentialRefs ?? []
+    credentialRefs: request.credentialRefs ?? [],
+    ...(request.agentSandbox !== undefined ? { agentSandbox: request.agentSandbox } : {})
   });
 }
 
@@ -247,7 +248,8 @@ export async function updateProject(
     ...(request.displayName !== undefined ? { displayName: request.displayName } : {}),
     ...(request.issueTrackerSetting !== undefined ? { issueTrackerSetting: request.issueTrackerSetting } : {}),
     ...(request.codeHostSetting !== undefined ? { codeHostSetting: request.codeHostSetting } : {}),
-    ...(request.credentialRefs !== undefined ? { credentialRefs: request.credentialRefs } : {})
+    ...(request.credentialRefs !== undefined ? { credentialRefs: request.credentialRefs } : {}),
+    ...(request.agentSandbox !== undefined ? { agentSandbox: request.agentSandbox } : {})
   };
 
   return repository.update(owner.tenantId, input.id, update);
