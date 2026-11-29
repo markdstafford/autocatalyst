@@ -300,11 +300,6 @@ export interface DeclineSpecFindingInput {
 type ImplementationGateMutationInput = DispatchRunInput & { readonly principal: NonModelPrincipal };
 type SaveTestingPassInput = ImplementationGateMutationInput & { readonly request: SaveTestingGuideResultsRequest };
 type CreateImplementationFeedbackInput = ImplementationGateMutationInput & { readonly title: string; readonly body: string };
-type CloseImplementationReviewerFeedbackInput = ImplementationGateMutationInput & {
-  readonly feedbackId: string;
-  readonly status: 'resolved' | 'wont_fix';
-  readonly body?: string;
-};
 
 type CreateDocsFeedbackInput = ImplementationGateMutationInput & { request: Extract<CreateRunFeedbackRequest, { target: 'docs' }> };
 type UpdateDocsFeedbackInput = ImplementationGateMutationInput & { feedbackId: string; request: UpdateRunFeedbackRequest };
@@ -314,7 +309,6 @@ export interface Orchestrator {
   updateDocsFeedback?(input: UpdateDocsFeedbackInput): Promise<Feedback>;
   saveTestingGuideResults?(input: SaveTestingPassInput): Promise<TestingGuideResults>;
   createImplementationFeedback?(input: CreateImplementationFeedbackInput): Promise<Feedback>;
-  closeImplementationReviewerFeedback?(input: CloseImplementationReviewerFeedbackInput): Promise<Feedback>;
   declineSpecFinding?(input: DeclineSpecFindingInput): Promise<Feedback>;
   createRun(input: CreateOrchestratedRunInput): Promise<OrchestratedRunResult>;
   createConversationWithFirstRun(input: CreateOrchestratedConversationInput): Promise<OrchestratedConversationResult>;
@@ -2124,33 +2118,6 @@ export class DefaultOrchestrator implements Orchestrator {
         runId: run.id, tenant: run.tenant, owner: run.owner, principal: input.principal,
         target: 'implementation', title: input.title, body: input.body
       }, deps);
-    });
-  }
-
-  async closeImplementationReviewerFeedback(input: CloseImplementationReviewerFeedbackInput): Promise<Feedback> {
-    if (input.principal.kind !== 'human' || input.principal.tenantId !== input.tenant) {
-      throw new OrchestratorError('forbidden', 'Only a human can close an implementation reviewer finding.');
-    }
-    const body = input.body?.trim();
-    if (!body) throw new OrchestratorError('invalid_transition', 'Closing an implementation reviewer finding requires a reason.');
-    const gate = await this.#observeImplementationGate(input);
-    return this.#withRunMutation(input, async () => {
-      const run = await this.#requireLiveImplementationGate(input, gate);
-      const deps = this.#feedbackLifecycleDependencies;
-      if (!deps) throw new OrchestratorError('persistence_failed', 'Feedback is unavailable.');
-      const item = await deps.feedback.findById(input.feedbackId);
-      if (!item || item.tenant !== run.tenant || item.runId !== run.id) {
-        throw new OrchestratorError('missing_run', 'Feedback not found.');
-      }
-      if (item.target !== 'implementation' || item.thread[0]?.author.kind !== 'model' ||
-          (item.status !== 'open' && item.status !== 'addressed')) {
-        throw new OrchestratorError('conflict', 'The feedback item is not an open or addressed implementation reviewer finding.');
-      }
-      const time = deps.clock();
-      return deps.feedback.updateStatusAndAppendThread({
-        feedbackId: item.id, expectedStatus: item.status, nextStatus: input.status, updatedAt: time,
-        threadEntry: { id: deps.ids(), author: input.principal, body, createdAt: time }
-      });
     });
   }
 

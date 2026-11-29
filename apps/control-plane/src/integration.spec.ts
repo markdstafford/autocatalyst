@@ -3840,67 +3840,15 @@ async function seedRunAtImplementationBuild(
 }
 
 describe('run replies integration', () => {
-  it.each([
-    { name: 'model caller', caller: { kind: 'model' as const }, expected: 403 },
-    { name: 'system caller', caller: { kind: 'system' as const }, expected: 403 },
-    { name: 'wrong step', atBuild: true, expected: 409 },
-    { name: 'cross-tenant caller', caller: { tenantId: 'another-tenant' }, expected: 404 },
-    { name: 'different run', differentRun: true, expected: 404 },
-    { name: 'open human feedback', human: true, expected: 409 },
-    { name: 'someone else’s addressed human feedback', human: true, addressed: true, caller: { id: 'another-human' }, expected: 403 },
-    { name: 'already resolved', alreadyResolved: true, expected: 409 },
-    { name: 'blank reason', body: '   ', expected: 400 },
-    { name: 'missing reason', missingReason: true, expected: 400 }
-  ])('rejects closing reviewer feedback via PATCH: $name', async (scenario) => {
-    await withTempDatabasePath(async (databasePath) => {
-      const { runId } = scenario.atBuild
-        ? await seedRunAtImplementationBuild(databasePath)
-        : await seedRunAtImplementationHumanReview(databasePath);
-      const itemRunId = scenario.differentRun ? (await seedRunAtImplementationBuild(databasePath)).runId : runId;
-      const database = createSqliteDatabase({ path: databasePath });
-      const { feedback } = createDrizzleDomainRepositories(database);
-      const item = await feedback.create({
-        runId: itemRunId, tenant: hardcodedDevelopmentPrincipal.tenantId, owner: hardcodedDevelopmentPrincipal,
-        target: 'implementation', status: scenario.alreadyResolved ? 'resolved' : scenario.addressed ? 'addressed' : 'open',
-        title: 'Review warning', body: 'Check input handling.',
-        thread: [{
-          id: 'original', body: 'Check input handling.', createdAt: new Date().toISOString(),
-          author: scenario.human ? hardcodedDevelopmentPrincipal :
-            { kind: 'model', id: 'reviewer', tenantId: hardcodedDevelopmentPrincipal.tenantId }
-        }]
-      });
-      const app = await createControlPlaneServer({
-        databasePath, bearerToken: BEARER_TOKEN, masterSecret: MASTER_SECRET,
-        autoDispatch: { enabled: false },
-        resolvePrincipal: () => ({ ...hardcodedDevelopmentPrincipal, ...scenario.caller })
-      });
-      try {
-        const response = await app.inject({
-          method: 'PATCH', url: `/v1/runs/${runId}/feedback/${item.id}`,
-          headers: { authorization: `Bearer ${BEARER_TOKEN}` },
-          payload: { status: 'resolved', ...(scenario.missingReason ? {} : { body: scenario.body ?? 'Verified manually.' }) }
-        });
-        expect(response.statusCode).toBe(scenario.expected);
-        expect(await feedback.findById(item.id)).toEqual(item);
-      } finally {
-        await app.close();
-        database.close();
-      }
-    });
-  });
-
-  it.each([
-    { initialStatus: 'open' as const, status: 'resolved' as const },
-    { initialStatus: 'addressed' as const, status: 'wont_fix' as const }
-  ])('closes stale reviewer feedback with $status and then allows approval', async ({ initialStatus, status }) => {
+  it('does not let the approver close an unrelated model finding at implementation review', async () => {
     await withTempDatabasePath(async (databasePath) => {
       const { runId } = await seedRunAtImplementationHumanReview(databasePath);
       const database = createSqliteDatabase({ path: databasePath });
       const { feedback } = createDrizzleDomainRepositories(database);
       const principal = hardcodedDevelopmentPrincipal;
       const item = await feedback.create({
-        runId, tenant: principal.tenantId, owner: principal, target: 'implementation', status: initialStatus,
-        title: 'Old reviewer finding', body: 'Check input handling.',
+        runId, tenant: principal.tenantId, owner: principal, target: 'implementation', status: 'addressed',
+        title: 'Unrelated reviewer finding', body: 'Check input handling.',
         thread: [{
           id: 'old-review', author: { kind: 'model', id: 'reviewer', tenantId: principal.tenantId },
           body: 'Check input handling.', createdAt: new Date().toISOString()
@@ -3911,21 +3859,21 @@ describe('run replies integration', () => {
       });
       try {
         const headers = { authorization: `Bearer ${BEARER_TOKEN}` };
-        const approve = () => app.inject({
+        for (const [status, expected] of [['resolved', 403], ['wont_fix', 409]] as const) {
+          const patch = await app.inject({
+            method: 'PATCH', url: `/v1/runs/${runId}/feedback/${item.id}`, headers,
+            payload: { status, body: 'Verified the current implementation.' }
+          });
+          expect(patch.statusCode).toBe(expected);
+        }
+        const approval = await app.inject({
           method: 'POST', url: `/v1/runs/${runId}/replies`, headers, payload: { kind: 'approve' }
         });
-        expect((await approve()).statusCode).toBe(409);
-        const body = 'Verified the current implementation and accepted it.';
-        const closed = await app.inject({
-          method: 'PATCH', url: `/v1/runs/${runId}/feedback/${item.id}`, headers, payload: { status, body }
+        expect(approval.statusCode).toBe(409);
+        expect(approval.json()).toMatchObject({
+          error: { details: { code: 'feedback_gate_blocked', blockingFeedbackIds: [item.id] } }
         });
-        expect(closed.statusCode).toBe(200);
-        expect(await feedback.findById(item.id)).toMatchObject({
-          status, thread: [...item.thread, expect.objectContaining({ author: principal, body })]
-        });
-        const approved = await approve();
-        expect(approved.statusCode).toBe(200);
-        expect(runReplyResponseSchema.parse(approved.json()).classification.directive).toBe('advance');
+        expect(await feedback.findById(item.id)).toEqual(item);
       } finally {
         await app.close();
         database.close();

@@ -1203,7 +1203,7 @@ export async function registerControlPlaneRoutes(
       }
     });
 
-    // PATCH /v1/runs/:id/feedback/:feedbackId (resolve, reopen, or decline)
+    // Spec review: PATCH /v1/runs/:id/feedback/:feedbackId (resolve / reopen)
     protectedApp.patch(updateRunFeedbackPath, {
       preHandler: authorizePreHandler(dependencies.policy, 'run_feedback.update', (request) => ({
         kind: 'run_feedback_item' as const,
