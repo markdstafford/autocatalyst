@@ -212,6 +212,8 @@ export interface ControlPlaneServerOptions {
   readonly workflowResolver?: RunWorkflowResolver;
   /** Optional scripted docs completion; only read by fake-mode provider composition. */
   readonly fakeDocsResult?: (input: { runId: string; stepId: string; attempt: number }) => unknown;
+  /** Test-only opt-in for exercising the real repair worker with scripted CI evidence. */
+  readonly fakeCiRepair?: boolean;
   readonly databasePath: string;
   readonly bearerToken: string;
   readonly masterSecret: string;
@@ -2090,7 +2092,8 @@ export async function createControlPlaneServer(
     codeHosts: codeHostRegistry,
     ...(runWorkspaceGit !== undefined ? { runWorkspaceGit } : {}),
     ...(options.workspaceRoots !== undefined ? { publicationGit: createPublicationGit(options.workspaceRoots.workspacesRoot) } : {}),
-    ...(convergenceEngine !== undefined && resolvedUnitOfWork !== undefined && runWorkspaceGit !== undefined && !fakeDispatchEnabled
+    ...(convergenceEngine !== undefined && resolvedUnitOfWork !== undefined && runWorkspaceGit !== undefined &&
+      (!fakeDispatchEnabled || options.fakeCiRepair === true)
       ? { repair: { repository: repairRepository, limit: repairLimit } } : {}),
     ...(fakeStatePaths !== undefined ? { publicationRemoteOverride: fakeStatePaths.fixtureRemote } : {}),
     resolveCredential: options.resolveCredential ?? createCodeHostCredentialResolver(secretStore)

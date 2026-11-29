@@ -29,6 +29,7 @@ import {
   SPEC_REVISION_INSERT
 } from './constants.js';
 import { failureFile, pullRequestStateFile, resolveFakeStatePaths } from './paths.js';
+import { createScriptedCodeHostExecuteGh } from './scripted-gh.js';
 
 const AUTH = { authorization: 'Bearer fake-mode-token' } as const;
 
@@ -806,6 +807,86 @@ describe('opt-in documentation review', () => {
     expect((await client.getRunPullRequest(id)).pullRequest.id).toBe(firstPr.pullRequest.id);
     expect(await readFile(join(root, humanPath), 'utf8')).toBe('Reviewed docs 2\n');
     expect((await git('show', 'HEAD:second-pass-code.txt')).stdout).toBe('New implementation for review.\n');
+  }, 45_000);
+
+  it('repairs failed CI on the same PR through fresh finalization and review without a docs binding', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'ac-fake-'));
+    const paths = resolveFakeStatePaths(stateDir);
+    const scriptedGh = createScriptedCodeHostExecuteGh(paths);
+    const humanPath = 'context-human/concepts/reviewed.md';
+    const compact = vi.fn(() => ({
+      agentEdits: [],
+      humanEdits: [{ path: humanPath, operation: 'add', text: 'Approved docs.\n' }],
+      dispositions: []
+    }));
+    let failedHead: string | undefined;
+    const { app } = await startFakeServer({
+      workflowResolver: docsWorkflow,
+      fakeDocsResult: compact,
+      fakeCiRepair: true,
+      codeHost: {
+        async executeGh(input) {
+          if (input.args[0] !== 'api' || input.args[1] !== 'graphql') return scriptedGh(input);
+          const oid = input.args.find(arg => arg.startsWith('oid='))?.slice(4);
+          const nodes = failedHead !== undefined && oid === failedHead ? [{
+            __typename: 'StatusContext', id: 'required_tests', context: 'Tests', state: 'FAILURE',
+            createdAt: '2026-11-25T00:00:00Z', isRequired: true
+          }] : [];
+          return { truncated: false, stdout: JSON.stringify({
+            data: { repository: { object: { oid, statusCheckRollup: { contexts: {
+              nodes, totalCount: nodes.length, pageInfo: { hasNextPage: false, endCursor: null }
+            } } } } }
+          }) };
+        }
+      }
+    }, stateDir);
+    const client = sdkFor(app);
+    const id = await startDocsImplementation(app);
+    await waitForStep(app, id, 'docs.human_review');
+    const proposal = await client.getRunDocDiffProposal(id);
+    await client.replyToRun(id, { kind: 'approve', docsReview: proposal.docsReview });
+    await waitForStep(app, id, 'pr.human_review');
+    const { pullRequest: firstPr } = await client.getRunPullRequest(id);
+    const { git } = await docsWorkspace(stateDir, id);
+    failedHead = (await git('rev-parse', 'HEAD')).stdout.trim();
+    const { steps: before } = await client.listRunSteps(id);
+    expect(before.find(step => step.id === proposal.docsReview.gateStepId)?.checkpointResult).toMatchObject({
+      kind: 'docs_publication', ...proposal.docsReview
+    });
+    const firstGate = before.at(-1)!;
+    expect(firstGate.step).toBe('pr.human_review');
+
+    // The scripted implementation need not change the tree: the fix landed on main.
+    const runGit = promisify(execFile);
+    const targetGit = (...args: string[]) => runGit('git', args, { cwd: paths.hostClone });
+    await writeFile(join(paths.hostClone, 'ci-fix.txt'), 'Required fix on main.\n');
+    await targetGit('add', 'ci-fix.txt');
+    await targetGit('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', 'commit', '-m', 'fix: repair CI');
+    await targetGit('push', 'origin', 'main');
+    await client.reconcilePullRequests();
+    await vi.waitFor(async () => {
+      const latest = (await client.listRunSteps(id)).steps.at(-1);
+      expect(latest?.step).toBe('pr.human_review');
+      expect(latest?.id).not.toBe(firstGate.id);
+    }, { timeout: 10_000 });
+
+    const { steps } = await client.listRunSteps(id);
+    const repairSteps = steps.filter(step => step.occurrence.index > firstGate.occurrence.index);
+    expect(repairSteps.map(step => step.step)).toEqual(['implementation.build', 'pr.finalize', 'pr.human_review']);
+    expect(await client.getRun(id)).toMatchObject({ currentStep: 'pr.human_review', waitingOn: 'human' });
+    expect(compact).toHaveBeenCalledTimes(1);
+    const { pullRequest: repairedPr } = await client.getRunPullRequest(id);
+    expect(repairedPr).toMatchObject({ id: firstPr.id, number: firstPr.number, branch: firstPr.branch, state: 'open' });
+    const repairedHead = (await git('--git-dir', paths.fixtureRemote, 'rev-parse', `refs/heads/${firstPr.branch}`)).stdout.trim();
+    expect(repairedHead).not.toBe(failedHead);
+    expect(repairSteps[1]?.checkpointResult).toMatchObject({
+      kind: 'pull_request_finalize', directive: 'advance',
+      attestation: { reviewOccurrenceId: repairSteps[1]?.id, publishSha: repairedHead }
+    });
+    expect(repairSteps[1]?.checkpointResult).not.toHaveProperty('docsPublication');
+    expect(repairSteps.flatMap(step => step.systemActivity ?? []).map(activity => activity.code)).toEqual(['repair_pushed']);
+    expect((await git('show', `${repairedHead}:ci-fix.txt`)).stdout).toBe('Required fix on main.\n');
+    expect((await git('show', `${repairedHead}:${humanPath}`)).stdout).toBe('Approved docs.\n');
   }, 45_000);
 
   it.each([

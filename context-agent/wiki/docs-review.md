@@ -46,8 +46,11 @@ port, and SQLite; it does not synthesize approval or infer an empty proposal fro
   reconcile after restoring a known state. Do not reset files automatically.
 - The approved or skipped gate binds the first finalization to the exact post-docs commit. Verified
   target refreshes carry that binding and the previous candidate's source. On a return pass,
-  PR publication verifies and updates the same open PR with expected-head Git custody. The
-  separately journaled CI repair path still bypasses docs.
+  PR publication verifies and updates the same open PR with expected-head Git custody.
+- The CI repair worker finalizes and publishes directly to the existing PR without a docs binding
+  or a new `pr.open` occurrence. The docs fixture regression opts into that worker with
+  `fakeCiRepair` and injects an exact-head required failure through `codeHost.executeGh`. Ordinary
+  fake-mode runs leave repair disabled.
 
 ## Client and rollout handoff
 

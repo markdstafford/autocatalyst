@@ -16,6 +16,8 @@ Last updated: 2026-11-29 (Documentation compaction and review, #219).
 
 - [Docs review operations](docs-review.md) map the opt-in workflow, scripted fixture, status codes,
   protected Git applies, stale-base remediation, and upstream Micromanager dependency.
+- `apps/control-plane/src/fake/fake-mode.integration.spec.ts` covers both a human PR revision that
+  returns through docs and a CI repair that bypasses docs and returns to the same PR's review gate.
 - `packages/core/src/docs-review.ts` defines approval pins, manifest/digest, and the journal port;
   `docs-compaction.ts` owns bounded result correction. `DefaultOrchestrator` uses the same run
   mutation lock for docs decisions, feedback, reconciliation, and transition admission.
