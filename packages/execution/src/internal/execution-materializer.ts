@@ -103,6 +103,7 @@ export function createExecutionMaterializer(options: ExecutionMaterializerOption
             scratchRoot: result.scratchRoot,
             branchName: result.branchName,
             provisionedBaseRef: result.provisionedBaseRef,
+            ...(result.provisionedBaseSha === undefined ? {} : { provisionedBaseSha: result.provisionedBaseSha }),
             workspaceRoots: [result.repoRoot, result.scratchRoot]
           };
         }

@@ -80,6 +80,7 @@ const WORK_KIND_SHAPE_MAP: Record<string, WorkspaceShape> = {
 const PLANNING_SKILL_WORKFLOWS = new Set(['feature', 'enhancement']);
 
 function mapStepSkillRefs(workKind: string, currentStep: string): readonly string[] {
+  if (currentStep === 'docs.update') return ['mm:compaction'];
   if (currentStep === 'spec.author' && PLANNING_SKILL_WORKFLOWS.has(workKind)) {
     return ['mm:planning'];
   }

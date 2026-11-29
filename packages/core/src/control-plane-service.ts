@@ -1,3 +1,5 @@
+import { docsDigest, docsGateSchema, docsProducerSchema, type DocsStore } from './docs-review.js';
+import { runDocDiffProposalPath, runDocDiffProposalSchema, type RunDocDiffProposal } from '@autocatalyst/api-contract';
 import type { RunTestResultsResponse, SaveTestingGuideResultsRequest, TestingGuide, TestingGuideResults } from '@autocatalyst/api-contract';
 import { loadLatestFinalTestingPass, readWorkingTestingGuidePass, testingGuidePassView } from './testing-guide-results.js';
 import type { TestingGuideRepository, TestResultRepository } from './domain-repositories.js';
@@ -88,6 +90,8 @@ export type ControlPlaneServiceErrorCode =
   | 'invalid_transition'
   | 'unknown_test_items'
   | 'invalid_feedback_anchor'
+  | 'invalid_docs_feedback'
+  | 'feedback_gate_blocked'
   | 'unsupported_pause'
   | typeof pullRequestCheckFailedErrorCode;
 
@@ -303,6 +307,7 @@ export interface ControlPlaneService {
   getTestingGuideResults(input: ServiceGetRunSpecInput): Promise<TestingGuideResults>;
   saveTestingGuideResults(input: ServiceGetRunSpecInput & { readonly request: SaveTestingGuideResultsRequest }): Promise<TestingGuideResults>;
   listRunTestResults(input: ServiceGetRunSpecInput): Promise<RunTestResultsResponse>;
+  getRunDocDiffProposal?(input: ServiceGetRunSpecInput): Promise<RunDocDiffProposal>;
   getRunTestingGuide(input: ServiceGetRunSpecInput): Promise<TestingGuide>;
   getRunSpec(input: ServiceGetRunSpecInput): Promise<ServiceGetRunSpecResult>;
   createRunFeedback(input: ServiceCreateRunFeedbackInput): Promise<ServiceCreateRunFeedbackResult>;
@@ -334,6 +339,7 @@ export interface DefaultControlPlaneServiceOptions {
   readonly policy: PolicyDecisionPoint;
   readonly artifacts: ArtifactRepository;
   readonly testingGuides?: TestingGuideRepository;
+  readonly docsStore?: DocsStore;
   readonly testResults?: TestResultRepository;
   readonly feedback: FeedbackRepository;
   readonly runWorkspaceMetadata: RunWorkspaceMetadataRepository;
@@ -437,6 +443,18 @@ function mapImplementationGateMutationError(error: unknown, message: string): Co
   return persistenceFailed(message, error);
 }
 
+function mapDocsMutationError(error: unknown): ControlPlaneServiceError {
+  if (error instanceof ControlPlaneServiceError) return error;
+  if (error instanceof OrchestratorError) {
+    const code = (error.details as { code?: unknown } | undefined)?.code === 'feedback_gate_blocked' ? 'feedback_gate_blocked'
+      : error.code === 'conflict' || error.code === 'terminal_run' ? 'conflict'
+      : error.code === 'invalid_transition' ? 'invalid_docs_feedback' : mapOrchestratorErrorCode(error.code);
+    return new ControlPlaneServiceError(code, error.message, { details: error.details, cause: error });
+  }
+  if (error instanceof FeedbackConcurrentModificationError) return new ControlPlaneServiceError('conflict', 'Feedback changed.');
+  return persistenceFailed('Documentation review operation failed.', error);
+}
+
 async function requireTenantRun(input: {
   readonly runs: RunRepository;
   readonly runId: string;
@@ -517,6 +535,7 @@ export class DefaultControlPlaneService implements ControlPlaneService {
   readonly #events: RunEventStore;
   readonly #policy: PolicyDecisionPoint;
   readonly #artifacts: ArtifactRepository;
+  readonly #docsStore: DocsStore | undefined;
   readonly #testingGuides: TestingGuideRepository | undefined;
   readonly #testResults: TestResultRepository | undefined;
   readonly #feedback: FeedbackRepository;
@@ -540,6 +559,7 @@ export class DefaultControlPlaneService implements ControlPlaneService {
     this.#policy = options.policy;
     this.#artifacts = options.artifacts;
     this.#testingGuides = options.testingGuides;
+    this.#docsStore = options.docsStore;
     this.#testResults = options.testResults;
     this.#feedback = options.feedback;
     this.#runWorkspaceMetadata = options.runWorkspaceMetadata;
@@ -849,6 +869,40 @@ export class DefaultControlPlaneService implements ControlPlaneService {
     }
   }
 
+  async getRunDocDiffProposal(input: ServiceGetRunSpecInput): Promise<RunDocDiffProposal> {
+    const authorization = await this.#policy.authorize({
+      principal: input.principal, action: 'run_doc_diff_proposal.read',
+      resource: { kind: 'run_doc_diff_proposal', id: input.runId, path: runDocDiffProposalPath }
+    });
+    if (!authorization.allowed) throw new ControlPlaneServiceError('forbidden', 'Not authorized to read documentation proposals.');
+    const run = await requireTenantRun({ runs: this.#runs, runId: input.runId, tenant: input.tenant });
+    if (run.terminal || run.currentStep !== 'docs.human_review') {
+      throw new ControlPlaneServiceError('not_found', 'No active documentation proposal.');
+    }
+    const step = (await this.#runSteps.listByRun(run.id)).find(entry => entry.step === 'docs.human_review' && entry.endedAt === null);
+    if (!step) {
+      const currentRun = await this.#runs.findById(run.id);
+      if (currentRun?.currentStep === 'docs.human_review') throw persistenceFailed('Documentation review occurrence is unavailable.');
+      throw new ControlPlaneServiceError('not_found', 'No active documentation proposal.');
+    }
+    const checkpoint = docsGateSchema.safeParse(step.checkpointResult);
+    if (!checkpoint.success || !this.#docsStore) throw persistenceFailed('Documentation proposal is unavailable.');
+    const gate = checkpoint.data;
+    const proposal = await this.#docsStore.read(input, gate.proposalId);
+    if (!proposal || proposal.approvalStepId !== gate.basis.approvalStepId ||
+        proposal.implementationSha !== gate.basis.implementationSha || proposal.branch !== gate.basis.branch ||
+        proposal.reviewBaseSha !== gate.basis.baseline || proposal.digest !== docsDigest(proposal.reviewBaseSha, proposal.manifest)) {
+      throw persistenceFailed('Documentation proposal is unavailable.');
+    }
+    const current = await this.#runSteps.findById(step.id);
+    if (!current || current.endedAt !== null) throw new ControlPlaneServiceError('not_found', 'No active documentation proposal.');
+    return runDocDiffProposalSchema.parse({
+      docsReview: { gateStepId: step.id, proposalId: proposal.id }, producerStepId: proposal.producerStepId,
+      implementationRevision: proposal.implementationSha, reviewBaseRevision: proposal.reviewBaseSha,
+      digest: proposal.digest, diff: proposal.diff, files: proposal.manifest.entries.map(({ path, operation }) => ({ path, operation }))
+    });
+  }
+
   async getRunTestingGuide(input: ServiceGetRunSpecInput): Promise<TestingGuide> {
     const decision = await this.#policy.authorize({
       principal: input.principal, action: 'run_testing_guide.read',
@@ -1070,6 +1124,13 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       throw new ControlPlaneServiceError('not_found', 'Run not accessible.');
     }
 
+    if (input.request.target === 'docs') {
+      try {
+        if (!this.#orchestrator.createDocsFeedback) throw persistenceFailed('Documentation feedback is unavailable.');
+        return await this.#orchestrator.createDocsFeedback({ runId: run.id, tenant: run.tenant, principal: author, request: input.request });
+      } catch (error) { throw mapDocsMutationError(error); }
+    }
+
     if (input.request.target === 'implementation') {
       try {
         if (!this.#orchestrator.createImplementationFeedback) throw persistenceFailed('Implementation feedback is unavailable.');
@@ -1208,6 +1269,17 @@ export class DefaultControlPlaneService implements ControlPlaneService {
     }
 
     const request = input.request;
+    if (feedback.target === 'docs') {
+      try {
+        if (!this.#orchestrator.updateDocsFeedback) throw persistenceFailed('Documentation feedback is unavailable.');
+        return feedbackResponseSchema.parse(await this.#orchestrator.updateDocsFeedback({
+          runId: run.id, tenant: run.tenant, feedbackId: feedback.id, principal: actor, request
+        }));
+      } catch (error) { throw mapDocsMutationError(error); }
+    }
+    if ('docsReview' in request && request.docsReview !== undefined) throw new ControlPlaneServiceError(
+      'conflict', 'The documentation review is not applicable.', { details: { code: 'stale_docs_review' } }
+    );
 
     if (request.status === 'wont_fix') {
       if (!this.#orchestrator.declineSpecFinding) {
@@ -1410,6 +1482,19 @@ export class DefaultControlPlaneService implements ControlPlaneService {
     const principal = requireNonModelPrincipal(input.principal);
     const run = await this.#runs.findById(input.runId);
     if (run === null || run.tenant !== input.tenant) throw new ControlPlaneServiceError('not_found', `Run '${input.runId}' not found.`);
+    const docsReply = run.currentStep === 'docs.human_review' || ('docsReview' in input.request && input.request.docsReview !== undefined);
+    if (docsReply) {
+      if (run.currentStep === 'docs.human_review' && input.request.kind === 'feedback' && input.request.docsReview &&
+          (!input.request.title.trim() || !input.request.body.trim())) {
+        throw new ControlPlaneServiceError('invalid_transition', 'Documentation feedback needs a nonblank title and body.');
+      }
+      try {
+        const result = await this.#orchestrator.replyToRun({ runId: input.runId, tenant: input.tenant, principal, request: input.request });
+        return runReplyResponseSchema.parse({
+          run: mapRunToApiRun(result.run, await this.#resolveRunContext(result.run)), classification: result.classification
+        });
+      } catch (error) { throw mapDocsMutationError(error); }
+    }
     // A stopped run is never a reply target. Point a failed run at recovery and reject a
     // canceled run as unrecoverable; other terminal states keep a clear terminal conflict.
     if (run.terminal) {
@@ -1656,7 +1741,10 @@ export class DefaultControlPlaneService implements ControlPlaneService {
         runId: run.id,
         reDispatchStep: plan.reDispatchStep,
         runStep: buildEntryRunStep(reDispatchDefinition, startedAt),
-        ...(plan.mode === 'resume' && plan.reDispatchStep === 'spec.author' &&
+        ...(plan.mode === 'resume' && plan.reDispatchStep === 'docs.update' &&
+          docsProducerSchema.safeParse(stoppedStep.checkpointResult).success
+          ? { destinationCheckpointResult: stoppedStep.checkpointResult } :
+          plan.mode === 'resume' && plan.reDispatchStep === 'spec.author' &&
           hasSpecConvergenceState(stoppedStep.checkpointResult) && stoppedStep.checkpointResult !== null
           ? { destinationCheckpointResult: stoppedStep.checkpointResult } :
           plan.reDispatchStep === 'pr.finalize' &&
@@ -1666,6 +1754,9 @@ export class DefaultControlPlaneService implements ControlPlaneService {
     } catch (error) {
       if (isActiveRunConflictError(error)) {
         throw new ControlPlaneServiceError('active_run_conflict', `Active run conflict for run '${input.runId}'.`, { cause: error });
+      }
+      if (error instanceof OrchestratorError && error.code === 'conflict') {
+        throw new ControlPlaneServiceError('conflict', error.message, { details: error.details, cause: error });
       }
       if (error instanceof ArchivedRunRecoveryError || error instanceof RunTransitionConflictError) {
         const reason = error instanceof ArchivedRunRecoveryError ? error.message : 'Run is no longer a stopped failed run.';

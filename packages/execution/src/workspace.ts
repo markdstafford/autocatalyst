@@ -85,6 +85,7 @@ export type ProvisionWorkspaceResult =
       readonly hostRepositoryPath: string;
       readonly branchName: string;
       readonly provisionedBaseRef: string;
+      readonly provisionedBaseSha?: string;
     };
 
 export type WorkspaceProvisioningErrorCode =

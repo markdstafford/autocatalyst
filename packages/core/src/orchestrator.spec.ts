@@ -3050,7 +3050,7 @@ describe('DefaultOrchestrator.replyToRun', () => {
 
 describe('DefaultOrchestrator.admitForDispatch', () => {
   it('admits a reopened non-terminal run through the existing dispatch path', async () => {
-    const run = makeRun({ currentStep: 'docs.update', terminal: false });
+    const run = makeRun({ currentStep: 'implementation.build', terminal: false });
     const unitRun = vi.fn().mockResolvedValue({ directive: 'advance' });
     const runs = makeFakeRunRepo({ findById: vi.fn().mockResolvedValue(run) });
     const { orchestrator } = makeOrchestrator({ runs, unitOfWork: { run: unitRun }, autoDispatch: { enabled: true } });

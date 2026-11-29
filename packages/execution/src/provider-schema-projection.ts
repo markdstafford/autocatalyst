@@ -1,4 +1,4 @@
-import { TESTING_GUIDE_SCHEMA_ID } from '@autocatalyst/api-contract';
+import { DOCS_UPDATE_SCHEMA_ID, TESTING_GUIDE_SCHEMA_ID } from '@autocatalyst/api-contract';
 import { z } from 'zod';
 
 import { UnsupportedProviderCapabilityError } from './agent-provider-adapter.js';
@@ -83,6 +83,21 @@ function buildProjectedSchema(
       return buildImplementerDispositionsProjection(target);
     case 'autocatalyst.spec_author.v1':
       return buildSpecAuthorProjection(target);
+    case DOCS_UPDATE_SCHEMA_ID: {
+      const object = (properties: Record<string, unknown>) => ({
+        type: 'object', properties, required: Object.keys(properties), additionalProperties: false
+      });
+      const string = { type: 'string' };
+      const literal = (value: string) => ({ type: 'string', enum: [value] });
+      const edits = { type: 'array', items: { anyOf: [
+        object({ path: string, operation: { type: 'string', enum: ['add', 'replace'] }, text: string }),
+        object({ path: string, operation: literal('delete') })
+      ] } };
+      return object({ agentEdits: edits, humanEdits: edits, dispositions: { type: 'array', items: { anyOf: [
+        object({ feedbackId: string, status: literal('fixed'), summary: string }),
+        object({ feedbackId: string, status: literal('declined'), reason: string })
+      ] } } });
+    }
     case TESTING_GUIDE_SCHEMA_ID: {
       const strict = target === 'openai_agents_output_type';
       return {

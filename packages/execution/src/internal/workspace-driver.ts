@@ -96,6 +96,7 @@ export interface WorkspaceDriver {
   fetchHostRepository(input: FetchHostRepositoryInput): Promise<void>;
   /** Returns the remote-tracking base ref (e.g. 'origin/main') for use as the worktree base. */
   resolveDefaultBranch(input: ResolveDefaultBranchInput): Promise<string>;
+  resolveBaseCommit?(input: { readonly hostRepositoryPath: string; readonly baseRef: string }): Promise<string>;
   addWorktree(input: AddWorktreeInput): Promise<void>;
   /** Adds a worktree that checks out an existing branch (no `-b`); the branch must already exist. */
   addExistingBranchWorktree(input: AddExistingBranchWorktreeInput): Promise<void>;
@@ -226,6 +227,17 @@ export function createNodeWorkspaceDriver(): WorkspaceDriver {
       throw new WorkspaceProvisioningError('default_branch_resolution_failed', 'Unable to resolve default branch', {
         targetPath: input.hostRepositoryPath
       });
+    },
+
+    async resolveBaseCommit({ hostRepositoryPath, baseRef }) {
+      const sha = await runGit(['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`], {
+        cwd: hostRepositoryPath, code: 'default_branch_resolution_failed',
+        message: 'Failed to pin workspace base commit', targetPath: hostRepositoryPath
+      });
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(sha)) {
+        throw new WorkspaceProvisioningError('default_branch_resolution_failed', 'Invalid workspace base commit');
+      }
+      return sha;
     },
 
     async addWorktree(input) {

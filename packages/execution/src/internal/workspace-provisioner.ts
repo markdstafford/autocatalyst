@@ -185,7 +185,8 @@ function twoRootsResult(
   paths: ResolvedWorkspacePaths,
   branchName: string,
   provisionedBaseRef: string,
-  outcome: WorkspaceProvisioningOutcome
+  outcome: WorkspaceProvisioningOutcome,
+  provisionedBaseSha?: string
 ): ProvisionWorkspaceResult {
   return {
     shape: 'two_roots',
@@ -197,7 +198,8 @@ function twoRootsResult(
     scratchRoot: paths.scratchRoot,
     hostRepositoryPath: paths.hostRepositoryPath,
     branchName,
-    provisionedBaseRef
+    provisionedBaseRef,
+    ...(provisionedBaseSha === undefined ? {} : { provisionedBaseSha })
   };
 }
 
@@ -290,6 +292,8 @@ export function createWorkspaceProvisioner(dependencies: WorkspaceProvisionerDep
       ...(request.defaultBranch !== undefined && { defaultBranch: request.defaultBranch })
     });
 
+    const baseSha = await driver.resolveBaseCommit?.({ hostRepositoryPath: paths.hostRepositoryPath, baseRef });
+
     if (options.removeExisting) {
       await removeRunDerivedState({
         driver,
@@ -311,7 +315,7 @@ export function createWorkspaceProvisioner(dependencies: WorkspaceProvisionerDep
         hostRepositoryPath: paths.hostRepositoryPath,
         repoRoot: paths.repoRoot,
         branchName,
-        baseRef
+        baseRef: baseSha ?? baseRef
       });
       worktreeCreated = true;
       await driver.mkdirp({ workspaceRoot: paths.workspaceRoot, targetPath: paths.scratchRoot });
@@ -331,7 +335,7 @@ export function createWorkspaceProvisioner(dependencies: WorkspaceProvisionerDep
     }
 
     // Default-branch rebuild updates the stored base to the newly fetched default.
-    return twoRootsResult(request, paths, branchName, baseRef, 'materialized');
+    return twoRootsResult(request, paths, branchName, baseRef, 'materialized', baseSha);
   }
 
   return {

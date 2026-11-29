@@ -20,6 +20,7 @@ export type PolicyResourceDescriptor =
   | { readonly kind: 'run_events'; readonly id: string; readonly path: '/v1/runs/:id/events' }
   | { readonly kind: 'run_testing_guide_results'; readonly id: string; readonly path: '/v1/runs/:id/testing-guide/results' }
   | { readonly kind: 'run_test_results'; readonly id: string; readonly path: '/v1/runs/:id/test-results' }
+  | { readonly kind: 'run_doc_diff_proposal'; readonly id: string; readonly path: '/v1/runs/:id/doc-diff-proposal' }
   | { readonly kind: 'run_testing_guide'; readonly id: string; readonly path: '/v1/runs/:id/testing-guide' }
   | { readonly kind: 'run_spec'; readonly id: string; readonly path: '/v1/runs/:id/spec' }
   | { readonly kind: 'run_feedback'; readonly id: string; readonly path: '/v1/runs/:id/feedback' }
@@ -73,6 +74,7 @@ export type PolicyAction =
   | 'run_testing_guide_results.write'
   | 'run_test_results.list'
   | 'run_testing_guide.read'
+  | 'run_doc_diff_proposal.read'
   | 'run_feedback.create'
   | 'run_feedback.list'
   | 'run_feedback.thread.append'

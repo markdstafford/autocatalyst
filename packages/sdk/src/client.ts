@@ -1,3 +1,4 @@
+import { runDocDiffProposalPath, runDocDiffProposalSchema, type RunDocDiffProposal } from '@autocatalyst/api-contract';
 import {
   runTestingGuideResultsPath, runTestResultsPath, runTestResultsResponseSchema, saveTestingGuideResultsRequestSchema,
   testingGuideResultsSchema, type RunTestResultsResponse, type SaveTestingGuideResultsRequest, type TestingGuideResults
@@ -184,6 +185,7 @@ export interface ControlPlaneClient {
   getTestingGuideResults(id: string): Promise<TestingGuideResults>;
   saveTestingGuideResults(id: string, request: SaveTestingGuideResultsRequest): Promise<TestingGuideResults>;
   listRunTestResults(id: string): Promise<RunTestResultsResponse>;
+  getRunDocDiffProposal(id: string): Promise<RunDocDiffProposal>;
   getRunTestingGuide(id: string): Promise<TestingGuide>;
   getRunSpec(id: string): Promise<RunSpecResponse>;
   createRunFeedback(id: string, request: CreateRunFeedbackRequest): Promise<Feedback>;
@@ -631,6 +633,16 @@ export function createControlPlaneClient(options: ControlPlaneClientOptions): Co
       await throwForError(response);
       if (response.status !== 200) throw new Error(`Expected 200 from listRunTestResults, received ${response.status}.`);
       return runTestResultsResponseSchema.parse(await parseJson(response));
+    },
+
+    async getRunDocDiffProposal(id) {
+      const response = await fetchImplementation(
+        urlFor(baseUrl, runDocDiffProposalPath.replace(':id', encodeURIComponent(id))),
+        { method: 'GET', headers: protectedHeaders(bearerToken) }
+      );
+      await throwForError(response);
+      if (response.status !== 200) throw new Error(`Expected 200 from getRunDocDiffProposal, received ${response.status}.`);
+      return runDocDiffProposalSchema.parse(await parseJson(response));
     },
 
     async getRunTestingGuide(id) {

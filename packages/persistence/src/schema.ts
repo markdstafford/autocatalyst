@@ -203,9 +203,48 @@ export const runSteps = sqliteTable('run_steps', {
   endedAt: text('ended_at'),
   durationMs: integer('duration_ms'),
   occurrenceJson: text('occurrence_json').notNull(),
-  checkpointResultJson: text('checkpoint_result_json')
+  checkpointResultJson: text('checkpoint_result_json'),
+  docsActivityJson: text('docs_activity_json')
 }, (table) => [
   index('run_steps_run_started_idx').on(table.runId, table.startedAt)
+]);
+
+export const docDiffProposals = sqliteTable('doc_diff_proposals', {
+  id: text('id').primaryKey().notNull(),
+  tenant: text('tenant').notNull(),
+  runId: text('run_id').notNull().references(() => runs.id),
+  producerStepId: text('producer_step_id').notNull().references(() => runSteps.id),
+  approvalStepId: text('approval_step_id').notNull().references(() => runSteps.id),
+  createdAt: text('created_at').notNull(),
+  branch: text('branch').notNull(),
+  implementationSha: text('implementation_sha').notNull(),
+  reviewBaseSha: text('review_base_sha').notNull(),
+  manifestJson: text('manifest_json').notNull(),
+  diff: text('diff').notNull(),
+  digest: text('digest').notNull()
+}, table => [
+  uniqueIndex('doc_diff_proposals_producer_idx').on(table.producerStepId),
+  index('doc_diff_proposals_run_idx').on(table.tenant, table.runId)
+]);
+
+export const docsGitOperations = sqliteTable('docs_git_operations', {
+  id: text('id').primaryKey().notNull(),
+  tenant: text('tenant').notNull(),
+  runId: text('run_id').notNull().references(() => runs.id),
+  stepId: text('step_id').notNull().references(() => runSteps.id),
+  approvalStepId: text('approval_step_id').notNull().references(() => runSteps.id),
+  kind: text('kind', { enum: ['agent_apply', 'human_apply'] }).notNull(),
+  state: text('state', { enum: ['prepared', 'completed', 'failed'] }).notNull(),
+  branch: text('branch').notNull(),
+  parent: text('parent_sha').notNull(),
+  commit: text('candidate_sha').notNull(),
+  tree: text('tree_sha').notNull(),
+  inputJson: text('input_json').notNull()
+}, table => [
+  check('docs_git_operations_kind_check', sql`${table.kind} in ('agent_apply', 'human_apply')`),
+  check('docs_git_operations_state_check', sql`${table.state} in ('prepared', 'completed', 'failed')`),
+  uniqueIndex('docs_git_operations_active_idx').on(table.tenant, table.runId).where(sql`${table.state} = 'prepared'`),
+  uniqueIndex('docs_git_operations_completed_idx').on(table.stepId, table.kind).where(sql`${table.state} = 'completed'`)
 ]);
 
 export const testingGuides = sqliteTable('testing_guides', {
@@ -283,6 +322,7 @@ export const runWorkspaceMetadata = sqliteTable('run_workspace_metadata', {
   workspaceHandle: text('workspace_handle').notNull(),
   workspaceRepoRoot: text('workspace_repo_root').notNull(),
   provisionedBaseRef: text('provisioned_base_ref'),
+  provisionedBaseSha: text('provisioned_base_sha'),
   generation: text('generation').notNull().default(''),
   enrollmentProof: text('enrollment_proof'),
   createdAt: text('created_at').notNull()

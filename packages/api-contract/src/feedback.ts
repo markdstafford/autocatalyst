@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { docsReviewReferenceSchema } from './docs-review.js';
 import { feedbackAnchorSchema, feedbackThreadSchema, nonModelPrincipalSchema, requireTenantMatchesOwner, responseFeedbackAnchorSchema } from './domain-value-objects.js';
 
 export const feedbackStatusSchema = z.enum(['open', 'addressed', 'resolved', 'wont_fix']);
@@ -63,6 +64,12 @@ const createArtifactFeedbackRequestSchema = z.object({
 export const createRunFeedbackRequestSchema = z.discriminatedUnion('target', [
   createArtifactFeedbackRequestSchema,
   z.object({
+    target: z.literal('docs'),
+    docsReview: docsReviewReferenceSchema,
+    title: z.string().trim().min(1),
+    body: z.string().trim().min(1)
+  }).strict(),
+  z.object({
     target: z.literal('implementation'),
     title: z.string().min(1),
     body: z.string().min(1)
@@ -97,8 +104,8 @@ export const updateRunFeedbackParamsSchema = z.object({
 }).strict();
 
 export const updateRunFeedbackRequestSchema = z.discriminatedUnion('status', [
-  z.object({ status: z.literal('resolved'), body: z.string().min(1).optional() }).strict(),
-  z.object({ status: z.literal('open'), body: z.string().min(1).optional() }).strict(),
+  z.object({ status: z.literal('resolved'), body: z.string().min(1).optional(), docsReview: docsReviewReferenceSchema.optional() }).strict(),
+  z.object({ status: z.literal('open'), body: z.string().min(1).optional(), docsReview: docsReviewReferenceSchema.optional() }).strict(),
   z.object({ status: z.literal('wont_fix'), body: z.string().trim().min(1) }).strict()
 ]);
 

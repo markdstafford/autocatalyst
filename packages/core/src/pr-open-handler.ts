@@ -1,3 +1,4 @@
+import { docsPublicationSchema } from './docs-review.js';
 import { randomUUID } from 'node:crypto';
 
 import type { ClientRunEvent, JsonValue, NonModelPrincipal, PullRequest, Run } from '@autocatalyst/api-contract';
@@ -366,6 +367,20 @@ export async function handlePullRequestOpen(
   const guard = workspace !== undefined && deps.publicationGit !== undefined
     ? makePublicationGuard(run, runSteps, workspace, deps.publicationGit, deps, commitResult)
     : undefined;
+  const liveOpen = runSteps.find(step => step.step === 'pr.open' && step.endedAt === null);
+  const openCheckpoint = liveOpen?.checkpointResult as { kind?: string; docsPublication?: unknown } | null;
+  const docsBinding = docsPublicationSchema.safeParse(openCheckpoint?.kind === 'publication_pushed'
+    ? openCheckpoint.docsPublication : openCheckpoint);
+  const returning = docsBinding.success ? docsBinding.data.pr : undefined;
+  const priorReceipt = returning && guard ? runSteps.filter(step => step.step === 'pr.open' && step.endedAt !== null)
+    .sort((a, b) => b.occurrence.index - a.occurrence.index)
+    .map(step => step.checkpointResult as { docsGateStepId?: string; receipt?: unknown } | null)
+    .find(checkpoint => checkpoint?.docsGateStepId === (docsBinding.success ? docsBinding.data.gateStepId : undefined))?.receipt
+    : undefined;
+  const priorPushedHead = (priorReceipt as { headSha?: string } | undefined)?.headSha;
+  const expectedRemoteHead = priorPushedHead && (guard && findPublicationReceipt(runSteps, runId, guard.workspace, priorPushedHead))
+    ? priorPushedHead : returning?.head;
+  if (returning && !guard) throw new PullRequestOpenHandlerError('invalid_step', 'Guarded return publication is unavailable.');
   if (guard !== undefined) {
     const candidate = publicationAttestation(finalizeStep, guard.workspace);
     // A provider-side create can be recovered independently of target drift, but only with an exact receipt.
@@ -379,7 +394,31 @@ export async function handlePullRequestOpen(
       if (targetSha === null) return guard.stop('pr_target_verification_failed', 'target_unavailable', candidate, null);
       throw cause;
     }
-    if (prior !== null) {
+    if (returning) {
+      if (existingPullRequest?.id !== returning.id || existingPullRequest.tenant !== run.tenant ||
+          existingPullRequest.state !== 'open' || await deps.pullRequests.readPublishedHead?.({ runId, tenant, pullRequestId: returning.id }) !== returning.head ||
+          prior?.number !== returning.number || prior.url !== returning.url) {
+        return guard.stop('pr_publication_push_unverified', 'push_unverified', candidate, targetSha);
+      }
+      if (candidate && matchesPublication(prior, guard.workspace, candidate.publishSha, binding.target.provider) &&
+          await guard.git.readSource(guard.workspace) === candidate.publishSha) {
+        const receipt = { kind: 'publication_push_receipt' as const, runId, repository: guard.workspace.repository,
+          branch, headSha: candidate.publishSha };
+        if (targetSha === null) return guard.stop('pr_target_verification_failed', 'target_unavailable', candidate, null, receipt);
+        if (targetSha !== candidate.targetSha || await guard.git.readCandidate(guard.workspace) !== candidate.publishSha) {
+          return guard.refresh(candidate, targetSha, receipt);
+        }
+        return guard.advance(async () => existingPullRequest, receipt, true);
+      }
+      if (!expectedRemoteHead || !matchesPublication(prior, guard.workspace, expectedRemoteHead, binding.target.provider) ||
+          await guard.git.readSource(guard.workspace) !== expectedRemoteHead) {
+        return guard.stop('pr_publication_push_unverified', 'push_unverified', candidate, targetSha);
+      }
+      if (targetSha === null) return guard.stop('pr_target_verification_failed', 'target_unavailable', candidate, null);
+      if (candidate === null || candidate.targetSha !== targetSha || await guard.git.readCandidate(guard.workspace) !== candidate.publishSha) {
+        return guard.refresh(candidate, targetSha);
+      }
+    } else if (prior !== null) {
       if (prior.state !== 'open') throw new PullRequestOpenHandlerError('pull_request_recovery_pr_not_open', 'The existing pull request is no longer open.');
       const receipt = prior.headSha !== undefined ? findPublicationReceipt(runSteps, runId, guard.workspace, prior.headSha) : null;
       if (receipt === null || !matchesPublication(prior, guard.workspace, receipt.headSha, binding.target.provider) ||
@@ -461,7 +500,12 @@ export async function handlePullRequestOpen(
     if (currentTarget !== candidate.targetSha || await guard.git.readCandidate(guard.workspace) !== candidate.publishSha) {
       return guard.refresh(candidate, currentTarget);
     }
-    const pushed = await guard.git.pushCandidate(guard.workspace, candidate.publishSha);
+    const pushed = await guard.git.pushCandidate(guard.workspace, candidate.publishSha, expectedRemoteHead, returning ? async () => {
+      if ((await deps.runs.findLatestOpenRunStep?.({ runId, step: 'pr.open' }))?.id !== guard.stepId) return false;
+      const facts = await codeHostPort.read({ target: binding.target, number: returning.number, credential });
+      return expectedRemoteHead !== undefined && facts?.number === returning.number && facts.url === returning.url &&
+        matchesPublication(facts, guard.workspace, expectedRemoteHead, binding.target.provider);
+    } : undefined);
     let receipt = findPublicationReceipt(runSteps, runId, guard.workspace, candidate.publishSha);
     if (pushed === 'pushed') {
       receipt = {
@@ -469,7 +513,8 @@ export async function handlePullRequestOpen(
         branch, headSha: candidate.publishSha
       };
       // A cancellation may have closed this occurrence during the push.
-      const checkpoint = { kind: 'publication_pushed', receipt };
+      const checkpoint = { kind: 'publication_pushed', receipt,
+        ...(docsBinding.success ? { docsPublication: docsBinding.data } : {}) };
       const writeReceipt = () => deps.runSteps.updateCheckpoint({
         runId, tenant, runStepId: guard.stepId, checkpointResult: checkpoint
       });
@@ -492,6 +537,15 @@ export async function handlePullRequestOpen(
     }
     if (await guard.git.readSource(guard.workspace) !== candidate.publishSha) {
       return guard.stop('pr_publication_push_unverified', 'push_unverified', candidate, targetAfterPush, receipt);
+    }
+
+    if (returning) {
+      const facts = await codeHostPort.read({ target: binding.target, number: returning.number, credential });
+      if (!existingPullRequest || facts?.number !== returning.number || facts.url !== returning.url ||
+          !matchesPublication(facts, guard.workspace, candidate.publishSha, binding.target.provider)) {
+        return guard.stop('pr_publication_push_unverified', 'push_unverified', candidate, targetAfterPush, receipt);
+      }
+      return guard.advance(async () => existingPullRequest, receipt, false);
     }
 
     let facts: CodeHostPullRequestFacts | null;
@@ -622,7 +676,7 @@ export async function handlePullRequestOpen(
   }
 }
 
-function matchesPublication(facts: CodeHostPullRequestFacts, workspace: PublicationWorkspace, headSha: string, provider: string): boolean {
+export function matchesPublication(facts: CodeHostPullRequestFacts, workspace: PublicationWorkspace, headSha: string, provider: string): boolean {
   if (facts.provider !== provider || facts.state !== 'open' || facts.branch !== workspace.branch || facts.baseBranch !== workspace.base ||
       facts.headSha !== headSha || facts.headRepository?.toLowerCase() !== workspace.repository.toLowerCase() ||
       !Number.isSafeInteger(facts.number) || facts.number < 1) return false;
@@ -637,6 +691,11 @@ function makePublicationGuard(
 ) {
   const current = steps.find(step => step.step === 'pr.open' && step.endedAt === null);
   if (current === undefined) throw new PullRequestOpenHandlerError('invalid_step', 'Missing current publication occurrence.');
+  const checkpoint = current.checkpointResult as { kind?: string; docsPublication?: unknown } | null;
+  const docsBinding = docsPublicationSchema.safeParse(checkpoint?.kind === 'publication_pushed' ? checkpoint.docsPublication : checkpoint);
+  const finalize = [...steps].filter(step => step.step === 'pr.finalize' && step.occurrence.index < current.occurrence.index)
+    .sort((a, b) => b.occurrence.index - a.occurrence.index)[0];
+  const finalizationEvidence = finalize?.checkpointResult as { kind?: string; refreshSourceSha?: string } | null;
   const epoch = publicationEpoch(steps);
   const stop = (
     code: string, safeReason: string, candidate: ReturnType<typeof publicationAttestation>,
@@ -644,7 +703,9 @@ function makePublicationGuard(
   ) => deps.applyDirective({
     runId: run.id, tenant: run.tenant, expectedStepId: current.id, origin: 'system',
     ...(code === 'pr_publication_refreshed'
-      ? { directive: 'revise', refreshPublication: true }
+      ? { directive: 'revise', refreshPublication: true,
+          ...(docsBinding.success ? { destinationCheckpointResult: { kind: 'docs_publication_refresh', docsPublication: docsBinding.data,
+            refreshSourceSha: candidate?.publishSha ?? finalizationEvidence?.refreshSourceSha ?? null } } : {}) }
       : { directive: 'fail', reason: code }),
     checkpointResult: {
       kind: 'publication_stop', code, safeReason, timestamp: deps.clock(), base: workspace.base,
@@ -652,7 +713,8 @@ function makePublicationGuard(
       targetSha: candidate?.targetSha ?? null, observedTargetSha, publishSha: candidate?.publishSha ?? null,
       refreshCount: epoch.count + (code === 'pr_publication_refreshed' ? 1 : 0),
       sourcePushed: epoch.sourcePushed || receipt !== null,
-      ...(receipt !== null ? { receipt } : {})
+      ...(receipt !== null ? { receipt } : {}),
+      ...(docsBinding.success ? { docsGateStepId: docsBinding.data.gateStepId } : {})
     }
   });
   return {
@@ -667,7 +729,8 @@ function makePublicationGuard(
         await emitPullRequestOpenedEvent(deps, run.id, run.tenant, pr);
         return applyDirective({
           runId: run.id, tenant: run.tenant, expectedStepId: current.id, origin: 'system', directive: 'advance',
-          publicationProvenance: { pullRequestId: pr.id, headSha: receipt.headSha },
+          publicationProvenance: { pullRequestId: pr.id, headSha: receipt.headSha,
+            ...(docsBinding.success && docsBinding.data.pr ? { expectedHeadSha: docsBinding.data.pr.head } : {}) },
           checkpointResult: {
             kind: 'pull_request_open', provider: pr.provider, number: pr.number, url: pr.url,
             branch: pr.branch, idempotent, completedAt: deps.clock(), receipt

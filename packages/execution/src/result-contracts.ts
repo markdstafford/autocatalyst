@@ -1,3 +1,4 @@
+import { DOCS_UPDATE_SCHEMA_ID, docsUpdateResultSchema } from '@autocatalyst/api-contract';
 import { z } from 'zod';
 import type { ResultDegradationPolicy, ResultValidationIssue } from './result-tolerance.js';
 import type { ResultCorrectionRequester } from './result-correction.js';
@@ -106,6 +107,10 @@ export const SYSTEM_SPEC_AUTHOR_SPECCED_BY = 'autocatalyst' as const;
 export const REVIEWER_RESULT_SCHEMA_ID = 'autocatalyst.reviewer_result.v1' as const;
 export const IMPLEMENTER_DISPOSITIONS_SCHEMA_ID = 'autocatalyst.implementer_dispositions.v1' as const;
 export const PR_FINALIZE_SCHEMA_ID = 'autocatalyst.pr_finalize.v1' as const;
+
+export function createDocsUpdateResultContract(): StepResultContractDefinition<typeof docsUpdateResultSchema> {
+  return { step: 'docs.update', schemaId: DOCS_UPDATE_SCHEMA_ID, schema: docsUpdateResultSchema };
+}
 
 export function createTestingGuideResultContract(): StepResultContractDefinition<typeof testingGuideAuthorResultSchema> {
   return {

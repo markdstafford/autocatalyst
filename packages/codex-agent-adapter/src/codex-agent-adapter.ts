@@ -1,4 +1,4 @@
-import { TESTING_GUIDE_SCHEMA_ID } from '@autocatalyst/api-contract';
+import { DOCS_UPDATE_SCHEMA_ID, TESTING_GUIDE_SCHEMA_ID } from '@autocatalyst/api-contract';
 import type { CodexAccountingAnomaly } from './codex-usage.js';
 import { access, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -590,7 +590,9 @@ export function createCodexAgentAdapter(
         throw new UnsupportedProviderCapabilityError('tool_policy_unsupported', 'Codex does not support the testing guide tool policy.');
       }
       const role = resolveRole(input);
-      const sandbox = isReviewedSpecCapture(input.structuredResultCapture) ? 'read-only' : sandboxForRole(role);
+      const privateRead = isReviewedSpecCapture(input.structuredResultCapture) ||
+        input.structuredResultCapture?.schemaId === DOCS_UPDATE_SCHEMA_ID;
+      const sandbox = privateRead ? 'read-only' : sandboxForRole(role);
       if (!acceptedSandboxValues.has(sandbox)) {
         throw new UnsupportedProviderCapabilityError(
           'tool_policy_unsupported',
@@ -625,12 +627,12 @@ export function createCodexAgentAdapter(
       // Codex implements the spec workflow's read/search tools through its native
       // shell. Translate the complete policy only when the read-only sandbox is
       // enforced. The native launcher still rejects other policies without shell.
-      const usesReviewedSpecReadPolicy =
+      const usesPrivateReadPolicy =
         sandbox === 'read-only' &&
-        isReviewedSpecCapture(input.structuredResultCapture) &&
+        privateRead &&
         requestedTools.length === REVIEWED_SPEC_READ_TOOLS.length &&
         REVIEWED_SPEC_READ_TOOLS.every(tool => requestedTools.includes(tool));
-      const allowedTools = usesReviewedSpecReadPolicy ? ['shell'] : mapAllowedToolsForCodex(requestedTools, sandbox);
+      const allowedTools = usesPrivateReadPolicy ? ['shell'] : mapAllowedToolsForCodex(requestedTools, sandbox);
       const prompt = env.context.task.prompt;
 
       let metadataResolve!: (value: AgentProviderSessionMetadata) => void;

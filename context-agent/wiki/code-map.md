@@ -7,10 +7,24 @@
 - Runtime Micromanager source, pin, synchronization, fidelity checks and E2E handoff: [micromanager-runtime.md](micromanager-runtime.md).
 - Web client design system (tokens, shell dimensions, alignment rules, component rules): [design-system.md](design-system.md).
 
-Last updated: 2026-11-28 (Web appearance and general settings, #161).
+Last updated: 2026-11-29 (Documentation compaction and review, #219).
 
 > How agents navigate the codebase. Keep this current: whenever you add, move, or significantly
 > change a module, update the relevant section in the same change.
+
+## Documentation compaction and review (#219)
+
+- [Docs review operations](docs-review.md) map the opt-in workflow, scripted fixture, status codes,
+  protected Git applies, stale-base remediation, and upstream Micromanager dependency.
+- `packages/core/src/docs-review.ts` defines approval pins, manifest/digest, and the journal port;
+  `docs-compaction.ts` owns bounded result correction. `DefaultOrchestrator` uses the same run
+  mutation lock for docs decisions, feedback, reconciliation, and transition admission.
+- `apps/control-plane/src/docs-git.ts` owns path/mode/byte validation, read-only Git evidence,
+  candidate trees and expected-head applies. Migration `0017_docs_review.sql` adds immutable
+  proposals, journal custody, typed activity storage, and a full provisioned-base commit pin.
+- `packages/api-contract/src/docs-review.ts` defines `autocatalyst.docs_update.v1` and the proposal
+  read contract. The service, routes and SDK expose the active proposal; the existing step history
+  and SSE checkpoint stream expose content-free docs outcomes. Built-in workflow data is unchanged.
 
 ## Implementation review test results (#164)
 

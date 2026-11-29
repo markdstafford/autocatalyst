@@ -409,3 +409,4 @@ export { assignTestingGuideItemIds, buildTestingGuidePrompt, type TestingGuidePr
 export { deriveTestResultOutcome, loadLatestFinalTestingPass, testingNotesForPass } from './testing-guide-results.js';
 export type { WriteTestingGuidePassInput, FinalizeTestingGuidePassInput, TestingGuidePassDecision } from './domain-repositories.js';
 export { TestingGuidePassConflictError } from './domain-repositories.js';
+export * from './docs-review.js';

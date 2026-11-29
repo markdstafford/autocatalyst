@@ -1,3 +1,4 @@
+import type { DocsTransition } from './docs-review.js';
 import type {
   Artifact,
   ArtifactCachedStatus,
@@ -155,11 +156,12 @@ export interface RecordRunStepTransitionInput {
   readonly runStep: LifecycleRunStepInput;
   readonly sourceRunStepId?: string;
   readonly testingGuideDecision?: TestingGuidePassDecision;
+  readonly docsTransition?: DocsTransition;
   /** Final checkpoint for the occurrence being closed. */
   readonly checkpointResult?: JsonValue;
   /** Initial checkpoint for the occurrence being opened in the same transition. */
   readonly destinationCheckpointResult?: JsonValue;
-  readonly publicationProvenance?: { readonly pullRequestId: string; readonly headSha: string };
+  readonly publicationProvenance?: { readonly pullRequestId: string; readonly headSha: string; readonly expectedHeadSha?: string };
   readonly failureReason?: string;
 }
 
@@ -352,6 +354,7 @@ export class PullRequestStateConflictError extends Error {
 }
 
 export interface PullRequestRepository {
+  readPublishedHead?(input: { runId: string; tenant: string; pullRequestId: string }): Promise<string | null>;
   create(input: CreatePullRequestInput): Promise<PullRequest>;
   findById(id: string): Promise<PullRequest | null>;
   findByRun(runId: string): Promise<PullRequest | null>;
@@ -408,6 +411,7 @@ export interface UpsertRunWorkspaceMetadataInput {
   readonly workspaceHandle: string;
   readonly workspaceRepoRoot: string;
   readonly provisionedBaseRef?: string | null;
+  readonly provisionedBaseSha?: string;
   readonly createdAt: string;
 }
 
@@ -416,6 +420,7 @@ export interface RunWorkspaceMetadata {
   readonly workspaceHandle: string;
   readonly workspaceRepoRoot: string;
   readonly provisionedBaseRef?: string | null;
+  readonly provisionedBaseSha?: string;
   readonly createdAt: string;
 }
 

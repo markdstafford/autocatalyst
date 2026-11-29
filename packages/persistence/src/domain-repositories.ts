@@ -1,3 +1,7 @@
+import { docsGateSchema, docsProducerSchema, docsPublicationSchema, type DocDiffProposal, type DocsGitOperation,
+  type DocsOperationInput, type DocsScope, type DocsStore, type DocsTransition } from '@autocatalyst/core';
+import { docsActivitySchema, type DocsActivity, type DocsReviewReference } from '@autocatalyst/api-contract';
+import { docDiffProposals, docsGitOperations } from './schema.js';
 import { rowToRecord } from './configuration-record-repository.js';
 import { randomUUID } from 'node:crypto';
 
@@ -899,6 +903,21 @@ export class DrizzleRunRepository implements RunRepository {
         throw new RunTransitionConflictError('source_occurrence_mismatch');
       }
 
+      const docsScope = { runId: input.runId, tenant: existing.tenant };
+      const pending = pendingDocs(tx, docsScope);
+      if (pending?.id !== input.docsTransition?.operationId) throw new RunTransitionConflictError('source_occurrence_mismatch');
+      if (source?.step.startsWith('docs.') && input.docsTransition === undefined && input.currentStep !== 'canceled' &&
+          !(source.step === 'docs.human_review' && input.currentStep === 'implementation.human_review')) docsConflict();
+      if (source?.step === 'implementation.human_review' && input.currentStep === 'docs.update') {
+        const pinned = docsProducerSchema.safeParse(input.destinationCheckpointResult);
+        if (!pinned.success || pinned.data.basis.approvalStepId !== source.id || input.sourceRunStepId !== source.id) docsConflict();
+      }
+      if (input.docsTransition !== undefined) {
+        if (source === undefined || source.id !== input.sourceRunStepId) throw new RunTransitionConflictError('source_occurrence_mismatch');
+        requireDocsDestination(source, input.docsTransition, input);
+        commitDocsTransition(tx, docsScope, source, input.docsTransition, input.runStep.startedAt, input);
+      }
+
       if (input.testingGuideDecision !== undefined) {
         if (source?.step !== 'implementation.human_review' || input.sourceRunStepId !== source.id ||
             input.testingGuideDecision.pass.gateStepId !== source.id || input.testingGuideDecision.pass.runId !== input.runId) {
@@ -934,13 +953,14 @@ export class DrizzleRunRepository implements RunRepository {
         }).where(eq(runSteps.id, source.id)).run();
       }
       if (input.publicationProvenance !== undefined) {
-        const { pullRequestId, headSha } = input.publicationProvenance;
+        const { pullRequestId, headSha, expectedHeadSha } = input.publicationProvenance;
         if (input.currentStep !== 'pr.human_review' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(headSha)) {
           throw new Error('Invalid PR publication transition.');
         }
         const result = tx.update(pullRequests).set({ autocatalystHeadSha: headSha })
           .where(and(eq(pullRequests.id, pullRequestId), eq(pullRequests.runId, run.id),
-            eq(pullRequests.tenant, run.tenant), eq(pullRequests.state, 'open'))).run();
+            eq(pullRequests.tenant, run.tenant), eq(pullRequests.state, 'open'),
+            expectedHeadSha === undefined ? undefined : eq(pullRequests.autocatalystHeadSha, expectedHeadSha))).run();
         if (result.changes !== 1) throw new Error('PR publication binding changed.');
       }
       const runStep = buildRunStepInsideTransaction(tx, run.id, input.runStep, input.destinationCheckpointResult);
@@ -1010,6 +1030,7 @@ function rowToRunStepEntity(row: typeof runSteps.$inferSelect): RunStep {
     endedAt: row.endedAt,
     durationMs: row.durationMs,
     occurrence: parseJsonValue(occurrenceSchema, row.occurrenceJson),
+    ...(row.docsActivityJson === null ? {} : { systemActivity: JSON.parse(row.docsActivityJson) }),
     checkpointResult: row.checkpointResultJson === null ? null : parseJsonValue(jsonValueSchema, row.checkpointResultJson)
   });
 }
@@ -1418,6 +1439,12 @@ export class DrizzlePullRequestRepository implements PullRequestRepository {
 
   constructor(database: SqliteDatabase) {
     this.#database = asInternalSqliteDatabase(database);
+  }
+
+  async readPublishedHead(input: { runId: string; tenant: string; pullRequestId: string }): Promise<string | null> {
+    return this.#database.drizzle.select({ head: pullRequests.autocatalystHeadSha }).from(pullRequests).where(and(
+      eq(pullRequests.id, input.pullRequestId), eq(pullRequests.runId, input.runId), eq(pullRequests.tenant, input.tenant),
+      eq(pullRequests.state, 'open'))).get()?.head ?? null;
   }
 
   async create(input: CreatePullRequestInput): Promise<PullRequest> {
@@ -2208,6 +2235,7 @@ export class DrizzleRunWorkspaceMetadataRepository implements RunWorkspaceMetada
         workspaceHandle: input.workspaceHandle,
         workspaceRepoRoot: input.workspaceRepoRoot,
         provisionedBaseRef: input.provisionedBaseRef ?? null,
+        provisionedBaseSha: input.provisionedBaseSha ?? null,
         generation: randomUUID(),
         createdAt: input.createdAt
       })
@@ -2223,7 +2251,8 @@ export class DrizzleRunWorkspaceMetadataRepository implements RunWorkspaceMetada
           // Preserve an existing non-null provisionedBaseRef so idempotent re-materializations
           // (which may reconstruct an approximate ref) do not overwrite the exact ref captured
           // during first provisioning.
-          provisionedBaseRef: sql`COALESCE(${runWorkspaceMetadata.provisionedBaseRef}, ${input.provisionedBaseRef ?? null})`
+          provisionedBaseRef: sql`COALESCE(${runWorkspaceMetadata.provisionedBaseRef}, ${input.provisionedBaseRef ?? null})`,
+          ...(input.provisionedBaseSha === undefined ? {} : { provisionedBaseSha: input.provisionedBaseSha })
         }
       })
       .run();
@@ -2243,6 +2272,7 @@ export class DrizzleRunWorkspaceMetadataRepository implements RunWorkspaceMetada
       workspaceHandle: row.workspaceHandle,
       workspaceRepoRoot: row.workspaceRepoRoot,
       provisionedBaseRef: row.provisionedBaseRef ?? null,
+      ...(row.provisionedBaseSha === null ? {} : { provisionedBaseSha: row.provisionedBaseSha }),
       createdAt: row.createdAt
     };
   }
@@ -2286,4 +2316,167 @@ export function createDrizzleDomainRepositories(database: SqliteDatabase): Drizz
     testingGuides: new DrizzleTestingGuideRepository(database),
     runWorkspaceMetadata: new DrizzleRunWorkspaceMetadataRepository(database)
   };
+}
+
+function pendingDocs(db: DrizzleDb | DrizzleTx, scope: DocsScope) {
+  return db.select().from(docsGitOperations).where(and(eq(docsGitOperations.tenant, scope.tenant),
+    eq(docsGitOperations.runId, scope.runId), eq(docsGitOperations.state, 'prepared'))).get();
+}
+
+function docsConflict(): never {
+  throw new RunTransitionConflictError('source_occurrence_mismatch');
+}
+
+function addDocsActivity(db: DrizzleTx, step: typeof runSteps.$inferSelect, activity: DocsActivity): RunStep {
+  const previous: DocsActivity[] = step.docsActivityJson === null ? [] : JSON.parse(step.docsActivityJson);
+  if (previous.some(entry => entry.key === activity.key)) return rowToRunStepEntity(step);
+  const updated = db.update(runSteps).set({
+    docsActivityJson: JSON.stringify([...previous, docsActivitySchema.parse(activity)])
+  }).where(eq(runSteps.id, step.id)).returning().get();
+  return rowToRunStepEntity(updated ?? docsConflict());
+}
+
+function activeDocsStep(db: DrizzleTx, scope: DocsScope, stepId: string) {
+  return db.select({ step: runSteps }).from(runSteps).innerJoin(runs, and(eq(runs.id, runSteps.runId),
+    eq(runs.currentStep, runSteps.step), eq(runs.tenant, scope.tenant), eq(runs.terminal, false)))
+    .where(and(eq(runSteps.id, stepId), eq(runSteps.runId, scope.runId), isNull(runSteps.endedAt))).get()?.step ?? docsConflict();
+}
+
+function requireDocsFeedback(db: DrizzleTx, scope: DocsScope, decision: DocsTransition) {
+  const items = db.select().from(feedback).where(and(eq(feedback.runId, scope.runId), eq(feedback.tenant, scope.tenant), eq(feedback.target, 'docs'))).all();
+  const same = (a: readonly string[], b: readonly string[]) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+  if (decision.expectedOpenIds !== undefined &&
+      !same(decision.expectedOpenIds, items.filter(item => item.status === 'open').map(item => item.id))) docsConflict();
+  if (decision.expectedBlockingIds !== undefined &&
+      !same(decision.expectedBlockingIds, items.filter(item => item.status === 'open' || item.status === 'addressed').map(item => item.id))) docsConflict();
+  return new Map(items.map(item => [item.id, item]));
+}
+
+function requireDocsReference(source: typeof runSteps.$inferSelect, decision: DocsTransition) {
+  if (decision.reference !== undefined) {
+    const gate = docsGateSchema.safeParse(JSON.parse(source.checkpointResultJson ?? 'null'));
+    if (source.step !== 'docs.human_review' || !gate.success ||
+        source.id !== decision.reference.gateStepId || gate.data.proposalId !== decision.reference.proposalId) docsConflict();
+  }
+}
+
+function requireDocsDestination(source: typeof runSteps.$inferSelect, decision: DocsTransition, input: RecordRunStepTransitionInput) {
+  if (source.step === 'docs.update') {
+    if (input.currentStep === 'failed' && !decision.proposal && !decision.operationId) return;
+    const destination = docsGateSchema.safeParse(input.destinationCheckpointResult);
+    if (input.currentStep !== 'docs.human_review' || !decision.proposal || !destination.success ||
+        destination.data.proposalId !== decision.proposal.id ||
+        destination.data.basis.approvalStepId !== decision.proposal.approvalStepId ||
+        destination.data.basis.baseline !== decision.proposal.reviewBaseSha) docsConflict();
+  } else if (source.step === 'docs.human_review') {
+    if (!decision.reference) docsConflict();
+    const gate = docsGateSchema.parse(JSON.parse(source.checkpointResultJson ?? 'null'));
+    if (input.currentStep === 'docs.update') {
+      const producer = docsProducerSchema.parse(input.destinationCheckpointResult);
+      if (JSON.stringify(producer.basis) !== JSON.stringify(gate.basis)) docsConflict();
+    } else if (input.currentStep === 'pr.finalize') {
+      const publication = docsPublicationSchema.parse(input.destinationCheckpointResult);
+      if (publication.gateStepId !== source.id || publication.proposalId !== gate.proposalId ||
+          publication.approvalStepId !== gate.basis.approvalStepId ||
+          (decision.operationId === undefined && publication.sourceSha !== gate.basis.baseline) ||
+          JSON.stringify(input.checkpointResult) !== JSON.stringify(input.destinationCheckpointResult)) docsConflict();
+    } else docsConflict();
+  } else docsConflict();
+}
+
+function commitDocsTransition(
+  db: DrizzleTx, scope: DocsScope, source: typeof runSteps.$inferSelect, decision: DocsTransition, timestamp: string,
+  input?: RecordRunStepTransitionInput
+) {
+  requireDocsReference(source, decision);
+  const items = requireDocsFeedback(db, scope, decision);
+  if (decision.operationId !== undefined) {
+    const active = pendingDocs(db, scope);
+    if (active?.id !== decision.operationId || active.stepId !== source.id || input === undefined) return docsConflict();
+    const durable = JSON.parse(active.inputJson) as DocsOperationInput;
+    const { operationId: _operationId, ...effect } = decision;
+    if (JSON.stringify(effect) !== JSON.stringify(durable.transition) ||
+        JSON.stringify(input.destinationCheckpointResult) !== JSON.stringify(durable.kind === 'agent_apply' ? durable.gate : durable.publication)) docsConflict();
+    db.update(docsGitOperations).set({ state: 'completed' }).where(eq(docsGitOperations.id, active.id)).run();
+  }
+  if (decision.proposal !== undefined) {
+    const { manifest, ...row } = decision.proposal;
+    if (row.runId !== scope.runId || row.tenant !== scope.tenant || row.producerStepId !== source.id ||
+        source.step !== 'docs.update') docsConflict();
+    const checkpoint = docsProducerSchema.parse(JSON.parse(source.checkpointResultJson ?? 'null'));
+    if (checkpoint.basis.approvalStepId !== row.approvalStepId || checkpoint.basis.implementationSha !== row.implementationSha ||
+        checkpoint.basis.branch !== row.branch) docsConflict();
+    db.insert(docDiffProposals).values({ ...row, manifestJson: JSON.stringify(manifest) }).run();
+  }
+  if (decision.create !== undefined) {
+    const { input, id } = decision.create;
+    if (input.runId !== scope.runId || input.tenant !== scope.tenant || input.target !== 'docs' || input.status !== 'open') docsConflict();
+    insertFeedback(db, input, id);
+  }
+  for (const change of decision.changes ?? []) {
+    const item = items.get(change.id);
+    if (!item || item.status !== change.expected) docsConflict();
+    const thread = parseJsonValue(feedbackThreadSchema, item.threadJson);
+    if (change.actor && change.body) thread.push({ id: randomUUID(), createdAt: timestamp, body: change.body, author: change.actor });
+    const updated = db.update(feedback).set({ status: change.next, threadJson: JSON.stringify(thread), updatedAt: timestamp })
+      .where(and(eq(feedback.id, item.id), eq(feedback.status, change.expected))).run();
+    if (updated.changes !== 1) docsConflict();
+  }
+  if (decision.activity) addDocsActivity(db, source, decision.activity);
+}
+
+export class DrizzleDocsStore implements DocsStore {
+  readonly #db;
+  constructor(database: SqliteDatabase) { this.#db = asInternalSqliteDatabase(database).drizzle; }
+
+  async read(scope: DocsScope, proposalId: string): Promise<DocDiffProposal | null> {
+    const row = this.#db.select().from(docDiffProposals).where(and(eq(docDiffProposals.id, proposalId),
+      eq(docDiffProposals.runId, scope.runId), eq(docDiffProposals.tenant, scope.tenant))).get();
+    if (row === undefined) return null;
+    const { manifestJson, ...proposal } = row;
+    return { ...proposal, manifest: JSON.parse(manifestJson) };
+  }
+
+  async pending(scope: DocsScope): Promise<DocsGitOperation | null> {
+    const row = pendingDocs(this.#db, scope);
+    if (!row) return null;
+    const { inputJson, state: _state, ...operation } = row;
+    return { ...JSON.parse(inputJson), ...operation };
+  }
+
+  async claim(operation: DocsGitOperation): Promise<void> {
+    this.#db.transaction(tx => {
+      const { transition, ...row } = operation;
+      const source = activeDocsStep(tx, operation, operation.stepId);
+      requireDocsReference(source, transition);
+      requireDocsFeedback(tx, operation, transition);
+      const checkpoint = (operation.kind === 'human_apply' ? docsGateSchema : docsProducerSchema)
+        .parse(JSON.parse(source.checkpointResultJson ?? 'null'));
+      if (checkpoint.basis.approvalStepId !== operation.approvalStepId || checkpoint.basis.branch !== operation.branch ||
+          source.step !== (operation.kind === 'human_apply' ? 'docs.human_review' : 'docs.update')) docsConflict();
+      tx.insert(docsGitOperations).values({ ...row, state: 'prepared', inputJson: JSON.stringify(operation.kind === 'agent_apply'
+        ? { kind: operation.kind, transition, gate: operation.gate } : { kind: operation.kind, transition, approver: operation.approver, publication: operation.publication }) }).run();
+    }, { behavior: 'immediate' });
+  }
+
+  async failed(operation: DocsGitOperation, activity: DocsActivity): Promise<RunStep> {
+    return this.#db.transaction(tx => {
+      const source = activeDocsStep(tx, operation, operation.stepId);
+      if (pendingDocs(tx, operation)?.id !== operation.id) docsConflict();
+      tx.update(docsGitOperations).set({ state: 'failed' }).where(eq(docsGitOperations.id, operation.id)).run();
+      return addDocsActivity(tx, source, activity);
+    }, { behavior: 'immediate' });
+  }
+
+  async mutateFeedback(scope: DocsScope, reference: DocsReviewReference, mutation: Pick<DocsTransition, 'create' | 'changes'>, timestamp: string): Promise<void> {
+    this.#db.transaction(tx => {
+      const source = activeDocsStep(tx, scope, reference.gateStepId);
+      if (pendingDocs(tx, scope)) docsConflict();
+      commitDocsTransition(tx, scope, source, { ...mutation, reference }, timestamp);
+    }, { behavior: 'immediate' });
+  }
+
+  async record(scope: DocsScope, stepId: string, activity: DocsActivity): Promise<RunStep> {
+    return this.#db.transaction(tx => addDocsActivity(tx, activeDocsStep(tx, scope, stepId), activity), { behavior: 'immediate' });
+  }
 }
