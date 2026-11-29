@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Run, RunStep } from '@autocatalyst/api-contract';
 import type { RunStepRepository, UpdateRunStepCheckpointInput } from './domain-repositories.js';
 import {
+  collectResumedReviewerFeedbackIds,
   getConvergenceEscalationPause,
   recordConvergenceEscalationGuidance
 } from './convergence-checkpoint.js';
@@ -64,6 +65,72 @@ function makeRunStepDeps(steps: readonly RunStep[] = []): { runSteps: RunStepRep
 }
 
 describe('convergence checkpoint helpers', () => {
+  describe('collectResumedReviewerFeedbackIds', () => {
+    const makeChain = () => {
+      const finding = (id: string) => ({
+        feedbackId: id, title: id, body: 'Finding.', severity: 'blocker', blocking: true, signature: id
+      });
+      const build = makeRunStep({
+        id: 'source', step: 'implementation.build', endedAt: timestamp,
+        checkpointResult: {
+          kind: 'convergence_review', step: 'implementation.build', outcome: 'max_rounds',
+          routing: { distinct: true }, lastPositions: {}, maxRounds: 2, openFeedbackIds: ['latest'],
+          rounds: [
+            {
+              round: 1, outcome: 'continue', changedFileCount: 0, dispositions: [],
+              findings: [
+                { ...finding('earlier'), source: 'reviewer' },
+                { ...finding('system'), source: 'build_drift' },
+                finding('human')
+              ]
+            },
+            {
+              round: 2, outcome: 'max_rounds', changedFileCount: 0, dispositions: [],
+              findings: [
+                { ...finding('latest'), source: 'reviewer' },
+                { ...finding('earlier'), source: 'reviewer' }
+              ]
+            }
+          ]
+        }
+      });
+      const pause = makeRunStep({
+        id: 'pause', endedAt: timestamp, occurrence: { index: 1, attempt: 1 },
+        checkpointResult: { pause: { kind: 'convergence_escalation', producingStep: 'implementation.build', humanGuidance: 'Try again.' } }
+      });
+      const resumed = makeRunStep({
+        id: 'resumed', step: 'implementation.build', occurrence: { index: 2, attempt: 2 },
+        checkpointResult: { resumedFromAwaitingInputStepId: pause.id }
+      });
+      return { build, pause, resumed };
+    };
+
+    it('uses all rounds, even after the initial resume marker has been replaced by a snapshot', () => {
+      const { build, pause, resumed } = makeChain();
+      const unordered = [pause, resumed, build];
+      expect(collectResumedReviewerFeedbackIds(resumed, unordered)).toEqual(['earlier', 'latest']);
+      expect(collectResumedReviewerFeedbackIds({ ...resumed, checkpointResult: build.checkpointResult }, unordered))
+        .toEqual(['earlier', 'latest']);
+    });
+
+    it('stops at abandoned, unrelated, or invalid occurrences', () => {
+      const { build, pause, resumed } = makeChain();
+      const marker = pause.checkpointResult as { pause: { humanGuidance: string } };
+      expect(collectResumedReviewerFeedbackIds(resumed, [build, {
+        ...pause, checkpointResult: { ...marker, abandonedBySetStep: true }
+      }])).toEqual([]);
+      expect(collectResumedReviewerFeedbackIds(resumed, [build, { ...pause, runId: 'other' }])).toEqual([]);
+      expect(collectResumedReviewerFeedbackIds(resumed, [build, { ...pause, endedAt: null }])).toEqual([]);
+      expect(collectResumedReviewerFeedbackIds(resumed, [{ ...build, checkpointResult: null }, pause])).toEqual([]);
+      expect(collectResumedReviewerFeedbackIds({
+        ...resumed, checkpointResult: { resumedFromAwaitingInputStepId: 'earlier-pause' }
+      }, [build, pause])).toEqual([]);
+      expect(collectResumedReviewerFeedbackIds({
+        ...resumed, occurrence: { index: 3, attempt: 2 }, checkpointResult: build.checkpointResult
+      }, [build, pause])).toEqual([]);
+    });
+  });
+
   describe('getConvergenceEscalationPause', () => {
     it('loads a current convergence escalation pause', async () => {
       const step = makeRunStep();

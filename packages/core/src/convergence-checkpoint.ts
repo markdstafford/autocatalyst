@@ -1,4 +1,4 @@
-import type { ConvergenceCheckpoint, JsonValue, Run, RunStep } from '@autocatalyst/api-contract';
+import { convergenceCheckpointSchema, type ConvergenceCheckpoint, type JsonValue, type Run, type RunStep } from '@autocatalyst/api-contract';
 import type { RunStepRepository } from './domain-repositories.js';
 
 export type ConvergenceEscalationPauseCheckpoint = {
@@ -48,6 +48,45 @@ function asCheckpoint(value: JsonValue | null): ConvergenceEscalationPauseCheckp
   if (pauseObj['kind'] !== 'convergence_escalation') return null;
   if (pauseObj['producingStep'] !== 'implementation.build') return null;
   return value as unknown as ConvergenceEscalationPauseCheckpoint;
+}
+
+/** Read only reviewer IDs from builds linked to this occurrence by answered escalation pauses. */
+export function collectResumedReviewerFeedbackIds(build: RunStep, history: readonly RunStep[]): readonly string[] {
+  if (build.step !== 'implementation.build') return [];
+  const byIndex = new Map(history.filter(step => step.runId === build.runId).map(step => [step.occurrence.index, step]));
+  const ids = new Set<string>();
+  let child = build;
+  while (true) {
+    const pause = byIndex.get(child.occurrence.index - 1);
+    const source = byIndex.get(child.occurrence.index - 2);
+    if (pause?.step !== 'implementation.awaiting_input' || pause.endedAt !== child.startedAt ||
+        source?.step !== 'implementation.build' || source.endedAt !== pause.startedAt) break;
+    const answer = asCheckpoint(pause.checkpointResult);
+    const pauseMarker = pause.checkpointResult as { abandonedBySetStep?: unknown } | null;
+    if (typeof answer?.pause.humanGuidance !== 'string' || pauseMarker?.abandonedBySetStep === true) break;
+
+    // Round snapshots replace the initial resume marker, including on older builds.
+    // The answered pause and exact adjacent transitions are the durable link in that case.
+    const marker = child.checkpointResult as { resumedFromAwaitingInputStepId?: unknown } | null;
+    const resumeId = marker?.resumedFromAwaitingInputStepId;
+    if (resumeId !== undefined) {
+      if (resumeId !== pause.id) break;
+    } else {
+      const snapshot = convergenceCheckpointSchema.safeParse(child.checkpointResult);
+      if (!snapshot.success || snapshot.data.step !== child.step) break;
+    }
+    const checkpoint = convergenceCheckpointSchema.safeParse(source.checkpointResult);
+    if (!checkpoint.success || checkpoint.data.step !== source.step ||
+        (checkpoint.data.outcome !== 'max_rounds' && checkpoint.data.outcome !== 'oscillation')) break;
+
+    for (const round of checkpoint.data.rounds) {
+      for (const finding of round.findings) {
+        if (finding.source === 'reviewer') ids.add(finding.feedbackId);
+      }
+    }
+    child = source;
+  }
+  return [...ids];
 }
 
 export async function getConvergenceEscalationPause(

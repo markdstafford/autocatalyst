@@ -59,6 +59,7 @@ import { validatePullRequestFinalizeResult } from './pr-finalize-result-validati
 import {
   ConvergenceCheckpointError,
   buildConvergenceEscalationPause,
+  collectResumedReviewerFeedbackIds,
   getConvergenceEscalationPause
 } from './convergence-checkpoint.js';
 
@@ -1321,6 +1322,7 @@ export class DefaultOrchestrator implements Orchestrator {
         commitResult: commit,
         signal,
         stillOwns: () => this.#dispatchSourceMatches(source),
+        resumedReviewerFeedbackIds: collectResumedReviewerFeedbackIds(runStep, runSteps),
         ...(() => {
           for (const prior of [...runSteps].reverse()) {
             if (prior.id === runStep.id || prior.step !== 'implementation.build') continue;

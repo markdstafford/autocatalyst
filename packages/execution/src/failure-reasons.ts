@@ -39,6 +39,7 @@ export const knownFailureReasonCodes = [
   'transient_provider_session_retries_exhausted',
   'reviewer_result_missing',
   'reviewer_result_invalid',
+  'reviewer_feedback_settlement_failed',
   'disposition_missing',
   'disposition_invalid',
   'workflow_escalation_edge_missing',
