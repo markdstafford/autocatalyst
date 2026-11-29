@@ -64,6 +64,41 @@ Give each profile an explicit model. Restart after saving the profiles, then
 activate a routing table that references them. Subscription profiles reject API
 credentials and gateway overrides.
 
+#### Implementer sandbox
+
+In **Settings → Projects**, open **Implementer sandbox** to request the settings below.
+They apply only to subsequent writable Codex and Claude implementer sessions. Reviewers
+and private-read sessions keep their existing restrictions.
+
+| Network | Tool access |
+|---|---|
+| **Off** (default) | No external network access. |
+| **Package registries only** | Only the public npm and crates.io registry hosts used for metadata, indexes, and downloads. |
+| **Full outbound access** | Tools and their child processes can send data to arbitrary external destinations. |
+
+**Allow local test servers** independently requests listen and connect access on
+`127.0.0.1`, even when Network is Off. It does not publish a service or isolate tools
+from other local services. Install scripts can read what an implementer can read,
+including injected per-run secrets. Registry mode restricts destinations, not the
+data sent to them. Leave both permissions off unless you trust the project and its
+dependencies.
+
+Saving a setting does not change a running session. Cancel the run to stop it now.
+Conversations retained before this upgrade fail the new tool-policy compatibility
+check once and start fresh rather than reuse old permissions.
+
+If the selected provider cannot enforce a request, **Run detail → Summary** shows
+the provider and both values. Native opt-ins remain blocked until verified on the
+pinned runtimes. See the [macOS verification checklist](context-agent/wiki/project-agent-sandbox.md).
+To repair a corrupt saved setting, send an authenticated
+`PATCH /v1/projects/:id` with an explicit replacement, for example:
+
+```json
+{"agentSandbox":{"network":"off","allowLocalBinding":false}}
+```
+
+GUI launches, LaunchServices, Keychain, and desktop-session steps remain manual.
+
 ## Contributing
 
 Autocatalyst is in early development and is not accepting external contributions yet. See

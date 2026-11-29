@@ -32,6 +32,7 @@ import {
   claudeAgentAdapterId,
   claudeProviderKind,
   createClaudeAgentAdapter,
+  realSDKLaunch,
   type ClaudeNativeEvent,
   type ClaudeSessionLaunch,
   type ClaudeSessionLaunchOptions
@@ -49,6 +50,26 @@ vi.mock('./subscription-auth.js', async importOriginal => ({
 const SECRET_TOKEN = 'sk-ant-secret-12345';
 
 describe('Claude native conversation launch options', () => {
+  it.each([
+    { source: 'settings.sandbox', options: { settings: { sandbox: { enabled: false } } } },
+    { source: 'sandbox', options: { sandbox: { enabled: false } } },
+    { source: 'settings file', options: { settings: '/fixture/external-settings.json' } }
+  ])('refuses a competing $source before fresh or retained SDK queries', async ({ options }) => {
+    const query = vi.fn(() => { throw new Error('Unexpected SDK query'); });
+    for (const conversation of [
+      undefined,
+      { mode: 'fresh_only', verifiedNonPersistence: true },
+      { mode: 'retained', protectedHistoryRoots: ['/fixture/history'], resumeId: 'old-session',
+        verifyLaunch: async () => true, lookupRootSession: async () => true, completed: () => undefined }
+    ] as const) {
+      await expect(collectSdkLaunch({ prompt: 'Check options', cwd: '/fixture/repo',
+        ...(conversation ? { conversation } : {}), options }, query)).rejects.toMatchObject({
+        code: 'unsupported_required_capability'
+      });
+    }
+    expect(query).not.toHaveBeenCalled();
+  });
+
   it.each([
     { network: 'off', allowLocalBinding: true },
     { network: 'registries', allowLocalBinding: false }, { network: 'registries', allowLocalBinding: true },
@@ -180,6 +201,12 @@ describe('Claude native conversation launch options', () => {
     } finally { await rm(cwd, { recursive: true, force: true }); }
   });
 });
+
+async function collectSdkLaunch(input: ClaudeSessionLaunchOptions, query: Parameters<typeof realSDKLaunch>[1]): Promise<void> {
+  for await (const _event of realSDKLaunch(input, query)) {
+    throw new Error('Rejected launch unexpectedly yielded an SDK message.');
+  }
+}
 
 function makeProfile(overrides?: Partial<ResolvedAgentRunnerProfile>): ResolvedAgentRunnerProfile {
   return {

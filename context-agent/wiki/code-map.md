@@ -28,7 +28,9 @@ Last updated: 2026-11-29 (Project implementer sandbox settings, #225).
 - `packages/execution/src/agent-sandbox-policy.ts` owns role capping and the exact registry host
   list. Both adapters reject any non-default opt-in before provider launch; the safe failure
   reason passes through `execution/src/failure-reasons.ts` and `core/src/safe-failure-reason.ts`.
-  See [the verification gate and remaining work](project-agent-sandbox.md).
+  Claude rejects competing sandbox settings at SDK launch, including fresh launches without
+  protected history roots. `tools/sandbox-policy-probe.mjs` supplies the host and in-session
+  probes for [the macOS verification checklist](project-agent-sandbox.md).
 
 ## Documentation compaction, review, and opt-in enrollment (#219–220)
 

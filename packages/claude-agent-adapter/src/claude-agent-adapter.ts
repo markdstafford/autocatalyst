@@ -327,11 +327,21 @@ class ClaudeLiveQuery {
 // translates its SDKMessage stream into the ClaudeNativeEvent shape used by
 // mapNativeEvent. Dynamic import keeps the package buildable and unit-testable
 // while still making the adapter package own its provider SDK dependency.
-async function* realSDKLaunch(
+export async function* realSDKLaunch(
   opts: ClaudeSessionLaunchOptions,
   queryOverride?: ClaudeSdkQuery
 ): AsyncIterable<ClaudeNativeEvent> {
   opts.signal?.throwIfAborted();
+  // All SDK options come from the runner. Do this even without protected
+  // history roots or a retained conversation, before any SDK query can run.
+  const configured = opts.options?.['settings'];
+  if (configured !== undefined && (typeof configured !== 'object' || configured === null || Array.isArray(configured))) {
+    throw new ProviderConfigurationError('unsupported_required_capability', 'Native conversation settings could not be protected.');
+  }
+  const settings = configured as Record<string, unknown> | undefined;
+  if (settings?.['sandbox'] !== undefined || opts.options?.['sandbox'] !== undefined) {
+    throw new ProviderConfigurationError('unsupported_required_capability', 'Native conversation sandbox has conflicting settings.');
+  }
   let query: ClaudeSdkQuery;
   let sdk: typeof import('@anthropic-ai/claude-agent-sdk') | undefined;
   try {
@@ -383,14 +393,6 @@ async function* realSDKLaunch(
         AUTOCATALYST_CODEX_BUSINESS_HISTORY_HOME: '',
         AUTOCATALYST_CLAUDE_SUBSCRIPTION_HISTORY_HOME: ''
       };
-      const configured = sdkOpts['settings'];
-      if (configured !== undefined && (typeof configured !== 'object' || configured === null || Array.isArray(configured))) {
-        throw new ProviderConfigurationError('unsupported_required_capability', 'Native conversation settings could not be protected.');
-      }
-      const settings = configured as Record<string, unknown> | undefined;
-      if (settings?.['sandbox'] !== undefined || sdkOpts['sandbox'] !== undefined) {
-        throw new ProviderConfigurationError('unsupported_required_capability', 'Native conversation sandbox has conflicting settings.');
-      }
       const protectedRoots = historyRoots;
       const permissions = settings?.['permissions'] as { deny?: string[] } | undefined;
       sdkOpts['settingSources'] = [];
