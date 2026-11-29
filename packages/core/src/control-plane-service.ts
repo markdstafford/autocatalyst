@@ -1295,6 +1295,28 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       'conflict', 'The documentation review is not applicable.', { details: { code: 'stale_docs_review' } }
     );
 
+    if (request.status !== 'open' && feedback.target === 'implementation' && feedback.thread[0]?.author.kind === 'model') {
+      try {
+        if (!this.#orchestrator.closeImplementationReviewerFeedback) {
+          throw new ControlPlaneServiceError('persistence_failed', 'Implementation review feedback is unavailable.');
+        }
+        return feedbackResponseSchema.parse(await this.#orchestrator.closeImplementationReviewerFeedback({
+          runId: run.id, tenant: input.tenant, feedbackId: input.feedbackId, principal: actor, status: request.status,
+          ...(request.body !== undefined ? { body: request.body } : {})
+        }));
+      } catch (error) {
+        if (error instanceof OrchestratorError) {
+          const code = error.code === 'conflict' || error.code === 'invalid_transition' ? error.code : mapOrchestratorErrorCode(error.code);
+          throw new ControlPlaneServiceError(code, error.message, { cause: error });
+        }
+        if (error instanceof FeedbackConcurrentModificationError) {
+          throw new ControlPlaneServiceError('conflict', 'Feedback changed.');
+        }
+        if (error instanceof ControlPlaneServiceError) throw error;
+        throw persistenceFailed('Failed to close implementation reviewer feedback.', error);
+      }
+    }
+
     if (request.status === 'wont_fix') {
       if (!this.#orchestrator.declineSpecFinding) {
         throw new ControlPlaneServiceError('conflict', 'Bounded spec review is not active.');

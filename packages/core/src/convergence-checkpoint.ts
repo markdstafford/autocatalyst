@@ -50,38 +50,43 @@ function asCheckpoint(value: JsonValue | null): ConvergenceEscalationPauseCheckp
   return value as unknown as ConvergenceEscalationPauseCheckpoint;
 }
 
-/** Read only reviewer IDs from builds linked to this occurrence by answered escalation pauses. */
+/** Read reviewer IDs from earlier occurrences of this build's guidance and recovery chain. */
 export function collectResumedReviewerFeedbackIds(build: RunStep, history: readonly RunStep[]): readonly string[] {
   if (build.step !== 'implementation.build') return [];
   const byIndex = new Map(history.filter(step => step.runId === build.runId).map(step => [step.occurrence.index, step]));
   const ids = new Set<string>();
   let child = build;
   while (true) {
-    const pause = byIndex.get(child.occurrence.index - 1);
+    const link = byIndex.get(child.occurrence.index - 1);
     const source = byIndex.get(child.occurrence.index - 2);
-    if (pause?.step !== 'implementation.awaiting_input' || pause.endedAt !== child.startedAt ||
-        source?.step !== 'implementation.build' || source.endedAt !== pause.startedAt) break;
-    const answer = asCheckpoint(pause.checkpointResult);
-    const pauseMarker = pause.checkpointResult as { abandonedBySetStep?: unknown } | null;
-    if (typeof answer?.pause.humanGuidance !== 'string' || pauseMarker?.abandonedBySetStep === true) break;
-
-    // Round snapshots replace the initial resume marker, including on older builds.
-    // The answered pause and exact adjacent transitions are the durable link in that case.
-    const marker = child.checkpointResult as { resumedFromAwaitingInputStepId?: unknown } | null;
-    const resumeId = marker?.resumedFromAwaitingInputStepId;
-    if (resumeId !== undefined) {
-      if (resumeId !== pause.id) break;
-    } else {
-      const snapshot = convergenceCheckpointSchema.safeParse(child.checkpointResult);
-      if (!snapshot.success || snapshot.data.step !== child.step) break;
-    }
+    if (!link || source?.step !== 'implementation.build' || source.endedAt !== link.startedAt) break;
     const checkpoint = convergenceCheckpointSchema.safeParse(source.checkpointResult);
-    if (!checkpoint.success || checkpoint.data.step !== source.step ||
-        (checkpoint.data.outcome !== 'max_rounds' && checkpoint.data.outcome !== 'oscillation')) break;
+    if (link.step === 'implementation.awaiting_input') {
+      const answer = asCheckpoint(link.checkpointResult);
+      const pauseMarker = link.checkpointResult as { abandonedBySetStep?: unknown } | null;
+      if (link.endedAt !== child.startedAt || typeof answer?.pause.humanGuidance !== 'string' ||
+          pauseMarker?.abandonedBySetStep === true || !checkpoint.success || checkpoint.data.step !== source.step ||
+          (checkpoint.data.outcome !== 'max_rounds' && checkpoint.data.outcome !== 'oscillation')) break;
 
-    for (const round of checkpoint.data.rounds) {
-      for (const finding of round.findings) {
-        if (finding.source === 'reviewer') ids.add(finding.feedbackId);
+      // Round snapshots replace the initial resume marker. The answered pause and
+      // exact adjacent transitions remain as durable evidence of the link.
+      const marker = child.checkpointResult as { resumedFromAwaitingInputStepId?: unknown } | null;
+      if (marker?.resumedFromAwaitingInputStepId !== undefined) {
+        if (marker.resumedFromAwaitingInputStepId !== link.id) break;
+      } else {
+        const snapshot = convergenceCheckpointSchema.safeParse(child.checkpointResult);
+        if (!snapshot.success || snapshot.data.step !== child.step) break;
+      }
+    } else if (link.step !== 'failed') {
+      break;
+    }
+    // Only recovery leaves a terminal failure; direct re-dispatch to build is
+    // resume, not start-over (which enters implementation.plan).
+    if (checkpoint.success && checkpoint.data.step === source.step) {
+      for (const round of checkpoint.data.rounds) {
+        for (const finding of round.findings) {
+          if (finding.source === 'reviewer') ids.add(finding.feedbackId);
+        }
       }
     }
     child = source;

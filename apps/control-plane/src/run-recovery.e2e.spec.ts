@@ -4,10 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { provisionWorkspace } from '@autocatalyst/execution';
-import type { RunUnitOfWork } from '@autocatalyst/core';
+import { createLayeredConvergenceEngine, defaultReviewerWorkspacePolicy,
+  type ControlPlaneService, type ModelRoutingResolution, type RunUnitOfWork } from '@autocatalyst/core';
 import {
   createDrizzleDomainRepositories,
   createSqliteDatabase,
@@ -86,13 +87,14 @@ describe('run recovery (production server wiring)', () => {
     await fs.rm(tempRoot, { recursive: true, force: true });
   });
 
-  async function seedFailedRun(options: {
+  async function seedRecoveryRun(options: {
     readonly repos: DrizzleDomainRepositories;
     readonly title: string;
     readonly failedStep: 'implementation.build' | 'implementation.testing_guide' | 'spec.author';
     readonly seedPriorGuide?: boolean;
     readonly phase: 'implementation' | 'spec';
     readonly commitWork: boolean;
+    readonly leaveActive?: boolean;
   }): Promise<SeededFailedRun> {
     const { repos } = options;
     const project = await repos.projects.create({
@@ -142,13 +144,14 @@ describe('run recovery (production server wiring)', () => {
       await nextStep('implementation.build', 'implementation.testing_guide');
     }
 
-    // Transition the run to the terminal failed state.
-    await repos.runs.recordRunStepTransition({
-      expectedStep: options.failedStep,
-      runId, currentStep: 'failed', terminal: true, failureReason: 'provider_auth_failed',
-      sourceRunStepId: failedStepId,
-      runStep: { phase: null, step: 'failed', role: 'none', startedAt: new Date().toISOString(), endedAt: null, durationMs: null }
-    });
+    if (!options.leaveActive) {
+      await repos.runs.recordRunStepTransition({
+        expectedStep: options.failedStep,
+        runId, currentStep: 'failed', terminal: true, failureReason: 'provider_auth_failed',
+        sourceRunStepId: failedStepId,
+        runStep: { phase: null, step: 'failed', role: 'none', startedAt: new Date().toISOString(), endedAt: null, durationMs: null }
+      });
+    }
 
     return {
       runId, repoRoot: provisioned.repoRoot, runRoot: provisioned.runRoot,
@@ -157,11 +160,108 @@ describe('run recovery (production server wiring)', () => {
     };
   }
 
+  it('settles escalation and failed-attempt findings after build recovery, then allows approval', async () => {
+    const database = createSqliteDatabase({ path: databasePath });
+    await migrateSqliteDatabase(database);
+    const repos = createDrizzleDomainRepositories(database);
+    const { runId } = await seedRecoveryRun({
+      repos, title: 'Escalation recovery', failedStep: 'implementation.build',
+      phase: 'implementation', commitWork: true, leaveActive: true
+    });
+    const failedWrite = vi.spyOn(repos.feedback, 'updateStatusAndAppendThread')
+      .mockRejectedValueOnce(new Error('Injected settlement write failure'));
+    const route = (role: string): ModelRoutingResolution => ({
+      routeId: role, profileId: role, routingTableId: 'table',
+      profile: {
+        mode: 'agent', providerKind: 'anthropic', adapterId: 'claude-code', configurationRecordId: role,
+        model: { model: role }, inferenceSettings: {}, endpoint: {}, connectionMechanism: 'process_environment'
+      },
+      credentialReference: { required: true, secretHandle: 'unused', authTarget: 'process_environment' }
+    });
+    let reviews = 0;
+    const convergenceEngine = createLayeredConvergenceEngine({
+      feedback: repos.feedback, runSteps: repos.runSteps,
+      getPolicy: () => ({ depth: 'build_only', maxRounds: 3 }),
+      routing: {
+        resolveAgentRoute: vi.fn(), resolveDirectRoute: vi.fn(),
+        resolveDistinctAgentRoutes: vi.fn().mockResolvedValue({
+          resolutionsByRole: { implementer: route('implementer'), reviewer: route('reviewer') }
+        })
+      },
+      git: {
+        commitFiles: async () => ({ commitSha: null, changedFileCount: 0, changedFilePaths: [] }),
+        captureCheckpointRef: vi.fn(), readFileAtRef: vi.fn(), listFilesAtRef: vi.fn(), getChangedFiles: vi.fn(),
+        reviewerPolicy: defaultReviewerWorkspacePolicy
+      },
+      dispatcher: {
+        async runRole(input) {
+          const workResult = { directive: 'advance' } as const;
+          if (input.role === 'implementer') {
+            return {
+              workResult,
+              dispositions: input.reviewContext?.requiredDispositions?.map(({ feedbackId }) => ({
+                feedbackId, disposition: 'fixed', summary: 'Updated the implementation.'
+              })) ?? []
+            };
+          }
+          reviews++;
+          if (reviews >= 4) return { workResult, reviewerResult: { status: 'satisfied' } };
+          const finding = reviews <= 2
+            ? { severity: 'blocker' as const, title: 'Missing input guard', body: 'Check input before running.' }
+            : { severity: 'info' as const, title: 'Guard added', body: 'The implementation handles the input.' };
+          return { workResult, reviewerResult: { status: 'findings', findings: [finding] } };
+        }
+      }
+    });
+    let service: ControlPlaneService | undefined;
+    const app = await createControlPlaneServer({
+      databasePath, bearerToken: 'token', masterSecret: 'correct-master-secret',
+      workspaceRoots: { reposRoot, workspacesRoot }, convergenceEngine,
+      unitOfWork: { run: async ({ run }) => run.currentStep === 'implementation.testing_guide'
+        ? { directive: 'advance', result: { instructions: 'Inspect the build.', items: [{ text: 'Check input handling.' }] } }
+        : { directive: 'advance' } },
+      onControlPlaneReady: controlPlane => { service = controlPlane; }
+    });
+    const request = (path: string, payload: object) => app.inject({
+      method: 'POST', url: `/v1/runs/${runId}/${path}`, headers: authorization, payload
+    });
+    try {
+      await service!.tick({ principal: owner, tenant, runId });
+      const paused = await repos.runs.findById(runId);
+      expect(paused?.currentStep).toBe('implementation.awaiting_input');
+      expect(reviews).toBe(2);
+      const escalated = await repos.feedback.listByRun(runId);
+      expect(escalated.map(item => item.status)).toEqual(['open', 'open']);
+
+      expect((await request('replies', { kind: 'guidance', body: 'Add the input guard.' })).statusCode).toBe(200);
+      await vi.waitFor(async () => expect(await repos.runs.findById(runId)).toMatchObject({
+        currentStep: 'failed', failureReason: 'reviewer_feedback_settlement_failed'
+      }));
+      expect(failedWrite).toHaveBeenCalledTimes(1);
+      expect((await repos.feedback.listByRun(runId)).map(item => item.status)).toEqual(['open', 'open', 'open']);
+
+      const recovered = await request('recover', { mode: 'resume' });
+      expect(recovered.statusCode).toBe(200);
+      expect(recovered.json()).toMatchObject({ mode: 'resume', run: { currentStep: 'implementation.build' } });
+      await vi.waitFor(async () => expect((await repos.runs.findById(runId))?.currentStep).toBe('implementation.human_review'));
+      const rows = await repos.feedback.listByRun(runId);
+      expect(rows).toHaveLength(3);
+      for (const row of rows) {
+        expect(row.status).toBe('resolved');
+        expect(row.thread.map(note => note.author.kind)).toEqual(['model', 'system']);
+      }
+      expect((await request('replies', { kind: 'approve' })).statusCode).toBe(200);
+    } finally {
+      await app.close();
+      database.close();
+    }
+  });
+
   it('recovers an implementation failure with committed work (omitted mode → resume) and reaches the next step', async () => {
     const seedDatabase = createSqliteDatabase({ path: databasePath });
     await migrateSqliteDatabase(seedDatabase);
     const repos = createDrizzleDomainRepositories(seedDatabase);
-    const seeded = await seedFailedRun({ repos, title: 'Impl Resume', failedStep: 'implementation.build', phase: 'implementation', commitWork: true });
+    const seeded = await seedRecoveryRun({ repos, title: 'Impl Resume', failedStep: 'implementation.build', phase: 'implementation', commitWork: true });
     seedDatabase.close();
 
     // A stub unit of work lets the reopened run advance past implementation.build so we can
@@ -212,7 +312,7 @@ describe('run recovery (production server wiring)', () => {
     const database = createSqliteDatabase({ path: databasePath });
     await migrateSqliteDatabase(database);
     const repos = createDrizzleDomainRepositories(database);
-    const { runId } = await seedFailedRun({
+    const { runId } = await seedRecoveryRun({
       repos, commitWork, seedPriorGuide: true, title: 'Guide recovery', failedStep: 'implementation.testing_guide', phase: 'implementation'
     });
     const seen: Array<{ step: string; pass?: number }> = [];
@@ -255,7 +355,7 @@ describe('run recovery (production server wiring)', () => {
     const seedDatabase = createSqliteDatabase({ path: databasePath });
     await migrateSqliteDatabase(seedDatabase);
     const repos = createDrizzleDomainRepositories(seedDatabase);
-    const seeded = await seedFailedRun({ repos, title: 'Spec StartOver', failedStep: 'spec.author', phase: 'spec', commitWork: true });
+    const seeded = await seedRecoveryRun({ repos, title: 'Spec StartOver', failedStep: 'spec.author', phase: 'spec', commitWork: true });
     seedDatabase.close();
 
     const app = await createControlPlaneServer({
@@ -280,7 +380,7 @@ describe('run recovery (production server wiring)', () => {
     const seedDatabase = createSqliteDatabase({ path: databasePath });
     await migrateSqliteDatabase(seedDatabase);
     const repos = createDrizzleDomainRepositories(seedDatabase);
-    const seeded = await seedFailedRun({ repos, title: 'Spec Resume', failedStep: 'spec.author', phase: 'spec', commitWork: true });
+    const seeded = await seedRecoveryRun({ repos, title: 'Spec Resume', failedStep: 'spec.author', phase: 'spec', commitWork: true });
     seedDatabase.close();
 
     const app = await createControlPlaneServer({
@@ -304,7 +404,7 @@ describe('run recovery (production server wiring)', () => {
     const seedDatabase = createSqliteDatabase({ path: databasePath });
     await migrateSqliteDatabase(seedDatabase);
     const repos = createDrizzleDomainRepositories(seedDatabase);
-    const seeded = await seedFailedRun({ repos, title: 'Impl StartOver', failedStep: 'implementation.build', phase: 'implementation', commitWork: true });
+    const seeded = await seedRecoveryRun({ repos, title: 'Impl StartOver', failedStep: 'implementation.build', phase: 'implementation', commitWork: true });
     seedDatabase.close();
 
     const app = await createControlPlaneServer({

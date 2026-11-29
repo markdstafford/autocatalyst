@@ -332,16 +332,26 @@ passes the run total; run-summary-totals.ts formats exact currency and displays 
 
 ## Reviewer feedback after build guidance
 
-- `packages/core/src/convergence-checkpoint.ts` walks the contiguous build → answered pause → build
-  chain by occurrence index. The initial resume marker links the new build to its pause; round
-  snapshots replace that marker, so historical links use the persisted guidance and adjacent transition
-  times. Only explicit reviewer IDs from all rounds of valid escalated checkpoints count.
+- `packages/core/src/convergence-checkpoint.ts` walks build → answered pause → build and build →
+  failed → recovered build links by occurrence index. A round snapshot can replace the resume
+  marker; answered pauses still link through persisted guidance and adjacent transition times.
+  Recovery that re-dispatches build follows the preceding build's checkpoint (or resume marker
+  if it failed before its first snapshot). Start-over re-enters `implementation.plan` and breaks
+  the chain. Collect only explicit reviewer IDs from valid build checkpoints.
 - `orchestrator.ts` passes those IDs separately from prompt history. On full convergence,
   `layered-convergence-engine.ts` settles them alongside the current build's reviewer rows under the
   dispatch commit guard. An eligible status write that fails and leaves a blocker stops the build
   with `reviewer_feedback_settlement_failed` (preserved by `packages/execution/src/failure-reasons.ts`).
   The HTTP/SQLite regression in `apps/control-plane/src/integration.spec.ts` covers two pauses and
-  approval, including an unrelated human blocker.
+  approval, including an unrelated human blocker. `run-recovery.e2e.spec.ts` covers a failed
+  settlement write followed by recovery and approval.
+- `PATCH /v1/runs/:id/feedback/:feedbackId` reuses `status: resolved | wont_fix` and a nonblank
+  explanation in `body` for a human operator to close one open or addressed model-authored
+  implementation item at `implementation.human_review`. `control-plane-service.ts` authorizes and
+  routes the scoped item to `orchestrator.ts`, which rechecks the active occurrence and appends
+  the human reason in the same compare-and-set write. This covers abandoned pauses, review
+  `request_changes` cycles, and already-stuck runs without sweeping unrelated findings or
+  changing human-originator rules.
 
 ## Source tree
 

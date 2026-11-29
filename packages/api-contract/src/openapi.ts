@@ -761,11 +761,13 @@ export function generateOpenApiDocument(): OpenApiDocument {
     method: 'patch',
     path: updateRunFeedbackPath.replace(':id', '{id}').replace(':feedbackId', '{feedbackId}') as '/v1/runs/{id}/feedback/{feedbackId}',
     tags: ['runs'],
-    summary: 'Resolve or reopen a feedback item',
+    summary: 'Update a feedback item status',
     description:
-      'Resolves an addressed item (status: resolved) or reopens a wont_fix item (status: open, body ' +
-      'required). Only the originating principal may resolve or reopen. Model principals cannot call ' +
-      'this route. Docs feedback requires the current docsReview reference. Reopening a docs item requests a fresh proposal.',
+      'Normally only the originator may resolve an addressed item (status: resolved) or reopen a wont_fix item ' +
+      '(status: open, body required). At implementation.human_review, a human can close an open or addressed ' +
+      'model-authored implementation item with status resolved or wont_fix and a nonblank reason in body. ' +
+      'Model principals cannot call this route. Docs feedback requires the current docsReview reference. ' +
+      'Reopening a docs item requests a fresh proposal.',
     request: {
       params: UpdateRunFeedbackParams,
       body: { content: { 'application/json': { schema: UpdateRunFeedbackRequest } } }
@@ -774,9 +776,9 @@ export function generateOpenApiDocument(): OpenApiDocument {
       [updateRunFeedbackSuccessStatusCode]: jsonResponse(FeedbackResponse, 'Updated feedback item.'),
       400: jsonResponse(ErrorResponse, 'Invalid request body.'),
       401: jsonResponse(ErrorResponse, 'Unauthorized.'),
-      403: jsonResponse(ErrorResponse, 'Not the originator, or a model principal.'),
+      403: jsonResponse(ErrorResponse, 'Caller cannot perform this status change.'),
       404: jsonResponse(ErrorResponse, 'Run or feedback item not found.'),
-      409: jsonResponse(ErrorResponse, 'Invalid lifecycle transition, or reopen not applicable at the current gate.')
+      409: jsonResponse(ErrorResponse, 'Invalid lifecycle transition or change not applicable at the current gate.')
     }
   });
 

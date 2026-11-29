@@ -113,6 +113,22 @@ describe('convergence checkpoint helpers', () => {
         .toEqual(['earlier', 'latest']);
     });
 
+    it('follows recovery back to an answered pause even when the failed build never wrote a round snapshot', () => {
+      const { build, pause, resumed } = makeChain();
+      const failed = makeRunStep({
+        id: 'failed', phase: null, step: 'failed', occurrence: { index: 3, attempt: 1 }, checkpointResult: null
+      });
+      const recovered = makeRunStep({
+        id: 'recovered', step: 'implementation.build', occurrence: { index: 4, attempt: 3 }, checkpointResult: null
+      });
+      const history = [build, pause, { ...resumed, endedAt: failed.startedAt }, failed, recovered];
+      expect(collectResumedReviewerFeedbackIds(recovered, history)).toEqual(['earlier', 'latest']);
+      expect(collectResumedReviewerFeedbackIds({ ...recovered, occurrence: { index: 5, attempt: 3 } }, [
+        ...history.slice(0, -1),
+        { ...recovered, step: 'implementation.plan', endedAt: timestamp }
+      ])).toEqual([]);
+    });
+
     it('stops at abandoned, unrelated, or invalid occurrences', () => {
       const { build, pause, resumed } = makeChain();
       const marker = pause.checkpointResult as { pause: { humanGuidance: string } };
