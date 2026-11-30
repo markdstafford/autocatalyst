@@ -32,8 +32,10 @@ describe('Summary totals', () => {
 
   it('formats nano-dollars and compact counts without floating point', () => {
     expect(formatNanoUsd(0)).toBe('$0.00');
-    expect(formatNanoUsd(300_000_001)).toBe('$0.300000001');
-    expect(formatNanoUsd(Number.MAX_SAFE_INTEGER)).toBe('$9,007,199.254740991');
+    expect(formatNanoUsd(8_789_669_900)).toBe('$8.79');
+    expect(formatNanoUsd(8_994_999_999)).toBe('$8.99');
+    expect(formatNanoUsd(8_995_000_000)).toBe('$9.00');
+    expect(formatNanoUsd(Number.MAX_SAFE_INTEGER)).toBe('$9,007,199.25');
     expect(formatCompactTokens(1_200n)).toBe('1.2K');
   });
 

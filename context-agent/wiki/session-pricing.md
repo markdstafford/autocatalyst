@@ -24,7 +24,8 @@
 - The run read authorizes first. The session repository reads ordered evidence and relevant
   tenant history in one transaction; the core pricing module uses bigint and adds separate
   amount-only overflow gaps. Browser Summary formats its API subtotal and counts normalized
-  groups independently of price completeness.
+  groups independently of price completeness. Summary rounds to US cents for display.
+  The session and run amounts returned by the API retain nano-dollar precision.
 - Codex's unmatched `last` does not qualify as a request-size hint. In worked fixture 4,
   using size 120 would select band 101, contrary to the example's band 0. Without separate
   evidence, capture leaves the hint absent and pricing returns 468000 with `lowest_feasible`.
@@ -52,3 +53,5 @@ usage groups, priced amounts, gaps, and selected rate revisions. Report exact,
 estimated, and unpriced shares of known disjoint tokens separately, alongside
 unknown counts and overflow. Retain the selected revisions so the estimate can
 be reproduced later. Synthetic fixture prices do not count as a live baseline.
+
+The run summary and session activity show “Includes estimates” by itself when estimated request size is the only pricing gap. Other gaps still show “Incomplete.”

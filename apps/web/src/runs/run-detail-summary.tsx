@@ -16,7 +16,7 @@ import type { ReactNode } from 'react';
 import { CELL_DASH } from './run-fields.js';
 import type { PullRequestCheck, PullRequestFact, SessionsFact } from './run-detail-facts.js';
 import { formatRunFailureReason } from './run-failure-reason.js';
-import { describeRunCost, formatDurationMs, formatNanoUsd, summaryDuration, summaryTokens } from './run-summary-totals.js';
+import { describeRunCost, formatDurationMs, formatNanoUsd, hasIncompleteCost, summaryDuration, summaryTokens } from './run-summary-totals.js';
 import { DescriptionItem, DescriptionList } from '../ui/description-list.js';
 import { Button } from '../ui/button.js';
 import { Tooltip } from '../ui/tooltip.js';
@@ -184,7 +184,7 @@ function renderCost(fact: SessionsFact, running: boolean): ReactNode {
   return (
     <Tooltip label={describeRunCost(total)} delay={0}>
       <span data-testid="pane-summary-cost" tabIndex={0} className="tabular-nums underline decoration-dotted">
-        {amount}{progress} · API list price{!total.complete ? ' · Incomplete' : ''}{estimates ? ' · Includes estimates' : ''}
+        {amount}{progress} · API list price{hasIncompleteCost(total) ? ' · Incomplete' : ''}{estimates ? ' · Includes estimates' : ''}
       </span>
     </Tooltip>
   );

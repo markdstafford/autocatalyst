@@ -288,6 +288,7 @@ class ClaudeLiveQuery {
   readonly #controller = new AbortController();
   readonly #messages;
   root?: string;
+  usageBaseline: ReturnType<ClaudeUsage['liveBaseline']>;
   readonly seenAssistantIds = new Set<string>();
   closed = false;
 
@@ -486,7 +487,7 @@ export async function* realSDKLaunch(
   const retainedEvents = new Set<string>();
   const linkedTools = new Set<string>();
   const currentAssistantIds = new Set<string>();
-  const accounting = new ClaudeUsage(retention?.resumeId !== undefined || previous !== undefined);
+  const accounting = new ClaudeUsage(retention?.resumeId !== undefined || previous !== undefined, previous?.usageBaseline);
   if (root) accounting.bindRoot(root);
   const invalidRetainedRoot = () => new ProviderProtocolError('invalid_provider_event', 'Claude root conversation did not match the current query.');
   try {
@@ -582,6 +583,7 @@ export async function* realSDKLaunch(
             retention?.completed(root);
             if (live) {
               live.root = root;
+              live.usageBaseline = accounting.liveBaseline();
               for (const id of currentAssistantIds) live.seenAssistantIds.add(id);
               // Do not prune old IDs and accidentally bill a replay after the cap.
               keep = live.seenAssistantIds.size <= 16_384;

@@ -5,7 +5,7 @@ import { useEffect, useId, useState } from 'react';
 import type { RunActivityBuffer } from './run-activity-buffer.js';
 import { groupActivity, placeSessions, projectActivity, type ActivityRow, type ActivityState } from './run-activity-path.js';
 import type { ActivityFacts, SessionsFact } from './run-detail-facts.js';
-import { formatDurationMs, formatNanoUsd, summaryTokens } from './run-summary-totals.js';
+import { formatDurationMs, formatNanoUsd, hasIncompleteCost, summaryTokens } from './run-summary-totals.js';
 import { docsActivities, docsActivityCopy, docsStepLabel } from './docs-review-state.js';
 import { Tooltip } from '../ui/tooltip.js';
 
@@ -156,7 +156,7 @@ function SessionLine({ session }: { session: Session }) {
       {session.role} · round {session.round} · {session.model.model} · {session.durationMs === null ? '—' : formatDurationMs(session.durationMs)}
       {' · '}<Tooltip label={tokens.detail} delay={0}><span tabIndex={0}>Tokens: {tokens.text}</span></Tooltip>
       {' · '}{priced?.usd == null ? 'Unknown' : formatNanoUsd(priced.usd)} API list price
-      {priced && !priced.complete ? ' · Incomplete' : ''}
+      {priced && hasIncompleteCost(priced) ? ' · Incomplete' : ''}
       {priced?.gaps.some(gap => gap.code === 'estimated_request_size') ? ' · Includes estimates' : ''}
       {' · '}{session.outcome}
     </li>

@@ -1774,17 +1774,18 @@ describe('Claude provider cancellation', () => {
       message: { id: messageId, model: 'claude-sonnet-4-6', content: [{ type: 'text', text: messageId }],
         usage: { input_tokens: 2, output_tokens: 3, cache_read_input_tokens: read, cache_creation_input_tokens: write } }
     });
-    const result = (read: number, write: number) => ({
+    const result = (read: number, write: number, input = 10, output = 20) => ({
       type: 'result', subtype: 'success', session_id: 'root', result: 'OK',
       usage: { input_tokens: 10, output_tokens: 20, cache_read_input_tokens: read, cache_creation_input_tokens: write },
-      modelUsage: { 'claude-sonnet-4-6': { inputTokens: 10, outputTokens: 20, cacheReadInputTokens: read, cacheCreationInputTokens: write } }
+      modelUsage: { 'claude-sonnet-4-6': { inputTokens: input, outputTokens: output, cacheReadInputTokens: read, cacheCreationInputTokens: write } }
     });
     const packets = [
       { type: 'system', subtype: 'init', session_id: 'root' },
       assistant('req-1', 'msg-1', 100, 50), result(100, 50),
       assistant(undefined, 'msg-1', 100, 50), assistant('req-1', 'alternate-old', 100, 50),
       { ...assistant('replayed', 'flagged', 100, 50), isReplay: true }, assistant('req-2', 'msg-2', 7, 9), result(107, 59),
-      assistant('req-2', 'msg-2', 7, 9), result(200, 99)
+      assistant('req-2', 'msg-2', 7, 9), result(200, 99),
+      assistant('req-3', 'msg-3', 8, 4), result(208, 103, 12, 25)
     ];
     const query = vi.fn(() => ({
       close: vi.fn(),
@@ -1796,7 +1797,7 @@ describe('Claude provider cancellation', () => {
     let resource: { close(): void } | undefined;
     try {
       const usage = [];
-      for (let turn = 0; turn < 3; turn++) {
+      for (let turn = 0; turn < 4; turn++) {
         const session = await adapter.startSession({ ...input, runInput: { ...input.runInput,
           nativeConversation: { mode: 'in_memory', ...(resource ? { resource } : {}), verifyLaunch: async () => true,
             ready: live => { resource = live; } } } });
@@ -1809,6 +1810,7 @@ describe('Claude provider cancellation', () => {
       expect(usage[0]).toMatchObject({ usage: { coverage: 'complete', totals: { cacheRead: 100, cacheWrite: 50 } } });
       expect(usage[1]).toMatchObject({ usage: { coverage: 'partial', totals: { cacheRead: 7, cacheWrite: 9 } } });
       expect(usage[2]).toMatchObject({ available: false });
+      expect(usage[3]).toMatchObject({ usage: { coverage: 'complete', totals: { freshInput: 2, cacheRead: 8, cacheWrite: 4, output: 5 } } });
     } finally {
       resource?.close();
       vi.doUnmock('@anthropic-ai/claude-agent-sdk');
