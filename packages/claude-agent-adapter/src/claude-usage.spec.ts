@@ -79,6 +79,38 @@ describe('Claude SDK accounting', () => {
     expect(tracker.evidence().usage).toMatchObject({ coverage: 'partial', totals: { freshInput: 40 } });
   });
 
+  it('counts disjoint usage across three turns on one live query', () => {
+    const first = init();
+    const helper = { helper: Object.values(keyed(20, 0, 0, 2))[0] };
+    const result = (tracker: ClaudeUsage, input: number, writes: number, output: number) =>
+      terminal(tracker, { subtype: 'success', modelUsage: { ...keyed(input, 0, writes, output), ...helper } });
+    result(first, 2, 570, 3);
+    const second = new ClaudeUsage(true, first.liveBaseline());
+    second.bindRoot(id);
+    assistant(second, 'new', raw(2, 0, 77665, 1, '1h'));
+    result(second, 4, 78235, 7);
+    expect(second.evidence().usage).toMatchObject({ coverage: 'complete',
+      totals: { freshInput: 2, cacheWrite: 77665, output: 4, cacheWriteByRetention: { '1h': 77665 } } });
+    const third = new ClaudeUsage(true, second.liveBaseline());
+    third.bindRoot(id);
+    assistant(third, 'third', raw(10, 0, 0, 1));
+    result(third, 14, 78235, 9);
+    expect(third.evidence().usage).toMatchObject({ coverage: 'complete', totals: { freshInput: 10, output: 2 } });
+  });
+
+  it('keeps only observed work when live counters vanish, reset, or contradict the requests', () => {
+    const first = init();
+    terminal(first, { subtype: 'success', modelUsage: keyed(100, 20, 4, 10) });
+    for (const counters of [{}, keyed(99, 30, 4, 20), keyed(101, 30, 4, 20),
+      { other: Object.values(keyed(100, 20, 4, 10))[0] }]) {
+      const next = new ClaudeUsage(true, first.liveBaseline());
+      next.bindRoot(id);
+      assistant(next, 'current', raw(5, 10, 0, 4));
+      terminal(next, { subtype: 'success', modelUsage: counters });
+      expect(next.evidence().usage).toMatchObject({ coverage: 'partial', totals: { freshInput: 5, output: 4 } });
+    }
+  });
+
   it('compacts 5,000 owned exact requests to 256 groups while keeping totals and range bounds', () => {
     const tracker = init();
     for (let i = 1; i <= 5_000; i++) assistant(tracker, String(i), raw(i, 0, 0, 1));

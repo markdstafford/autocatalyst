@@ -174,7 +174,7 @@ describe('RunDetailSummary', () => {
         ], priced)}
       />
     );
-    expect(screen.getByTestId('pane-summary-cost').textContent).toContain('$0.300000001');
+    expect(screen.getByTestId('pane-summary-cost').textContent).toBe('$0.30 so far · API list price');
   });
 
   it('distinguishes empty, unavailable, incomplete and estimated cost', async () => {
@@ -195,11 +195,20 @@ describe('RunDetailSummary', () => {
         provider: 'openai', model: 'served', hasUnknownTokenCount: false, sessionCount: 1 }]
     })} />);
     const cost = screen.getByTestId('pane-summary-cost');
-    expect(cost.textContent).toBe('$0.00 so far · API list price · Incomplete · Includes estimates');
+    expect(cost.textContent).toBe('$0.00 so far · API list price · Includes estimates');
     await user.tab();
     await user.tab();
     expect(document.activeElement).toBe(cost);
     expect(await screen.findByText(/Long-context pricing band estimated.*50 tokens/)).toBeDefined();
+    expect(screen.queryByText(/This is the known subtotal/)).toBeNull();
+    rerender(<RunDetailSummary run={run} pullRequest={noPr} sessions={sessionsOk(sessions, {
+      ...priced, complete: false, gaps: [
+        { code: 'estimated_request_size', method: 'nearest_sample', tokenClass: 'freshInput', tokenCount: '50',
+          hasUnknownTokenCount: false, sessionCount: 1 },
+        { code: 'partial_usage', tokenCount: null, hasUnknownTokenCount: true, sessionCount: 1 }
+      ]
+    })} />);
+    expect(cost.textContent).toContain('Incomplete · Includes estimates');
   });
 
   it('reveals the token breakdown in a tooltip on hover', async () => {

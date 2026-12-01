@@ -138,7 +138,7 @@ it('keeps independent errors and recordings visible, distinguishing incomplete, 
   expect(within(sessions).getAllByRole('listitem').map(row => row.textContent)).toEqual([
     'implementer · round 0 · claude-opus-4 · 1s · Tokens: 165 · Legacy · Unknown API list price · succeeded',
     'implementer · round 0 · claude-opus-4 · 1s · Tokens: 165 · Legacy · $0.00 API list price · Incomplete · succeeded',
-    'reviewer · round 2 · review-model · 1m 30s · Tokens: 1.2K · $0.300000001 API list price · failed'
+    'reviewer · round 2 · review-model · 1m 30s · Tokens: 1.2K · $0.30 API list price · failed'
   ]);
   expect(container.querySelector('[data-activity-state="unreached"]')).toBeNull();
   expect(screen.queryByRole('heading', { name: 'Prepare' })).toBeNull();

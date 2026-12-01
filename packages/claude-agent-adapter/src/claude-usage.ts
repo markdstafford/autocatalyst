@@ -42,7 +42,35 @@ export class ClaudeUsage {
   #uncertain = false;
   readonly anomalies = new Set<ClaudeAccountingAnomaly>();
 
-  constructor(readonly resumed: boolean) {}
+  constructor(readonly resumed: boolean, private readonly baseline?: ReadonlyMap<string, UsageGroup>) {}
+
+  // Only a successful result on the same live query establishes the next turn's baseline.
+  liveBaseline(): ReadonlyMap<string, UsageGroup> | undefined {
+    const terminal = this.#result;
+    if (terminal?.['subtype'] !== 'success' || terminal['is_error'] === true) return undefined;
+    const groups = new Map<string, UsageGroup>();
+    for (const [name, raw] of Object.entries(usageRecord(terminal['modelUsage']))) {
+      const model = usageBillingKey('anthropic', name);
+      const tokens = this.#tokens(raw, true);
+      if (model === null || usageTokenClasses.some(key => typeof tokens[key] !== 'number')) return undefined;
+      groups.set(name, usageGroup(model, tokens, false));
+    }
+    return groups.size > 0 ? groups : undefined;
+  }
+
+  private liveTurnGroups(): UsageGroup[] | undefined {
+    const current = this.liveBaseline();
+    if (!current || !this.baseline) return undefined;
+    for (const name of this.baseline.keys()) if (!current.has(name)) return undefined;
+    const groups: UsageGroup[] = [];
+    for (const [name, group] of current) {
+      const prior = this.baseline.get(name);
+      const tokens = prior ? residual(group.tokens, [prior]) : group.tokens;
+      if (!tokens) return undefined;
+      groups.push(usageGroup(group.model, tokens, false));
+    }
+    return groups;
+  }
 
   bindRoot(id: string): void { this.#sessionId ??= id; }
 
@@ -156,11 +184,12 @@ export class ClaudeUsage {
     }
 
     const terminal = this.#result;
-    if (this.resumed || this.#replayed || terminal === undefined) {
+    const turnGroups = this.resumed ? this.liveTurnGroups() : undefined;
+    if ((this.resumed && (!turnGroups || work.length === 0)) || this.#replayed || terminal === undefined) {
       return normalizeSessionUsage(compactUsageGroups(work), false);
     }
     const modelUsage = usageRecord(terminal['modelUsage']);
-    const keyed = Object.entries(modelUsage).flatMap(([name, raw]) => {
+    const keyed = turnGroups ?? Object.entries(modelUsage).flatMap(([name, raw]) => {
       const tokens = this.#tokens(raw, true);
       const model = usageBillingKey('anthropic', name);
       return hasMeasuredUsage(tokens) && model !== null ? [usageGroup(model, tokens, false)] : [];
@@ -193,10 +222,10 @@ export class ClaudeUsage {
       });
       if (!allAttributed || reconciled.some(({ difference, finals }) => difference === null && finals.length > 0)) {
         this.anomalies.add('aggregate_overlap');
-        return normalizeSessionUsage(keyed, false);
+        return normalizeSessionUsage(turnGroups ? compactUsageGroups(work) : keyed, false);
       }
       const remainder = reconciled.flatMap(({ entry, difference, finals }) =>
-        finals.length === 0 ? [attachHint(entry)] : difference !== null && hasPositive(difference)
+        finals.length === 0 ? (turnGroups && !hasPositive(entry.tokens) ? [] : [attachHint(entry)]) : difference !== null && hasPositive(difference)
           ? [attachHint(usageGroup(entry.model, difference, false))] : []);
       return normalizeSessionUsage(compactUsageGroups([...work, ...remainder]), !this.#uncertain && keyed.length === Object.keys(modelUsage).length);
     }

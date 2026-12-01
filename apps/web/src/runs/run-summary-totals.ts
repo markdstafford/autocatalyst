@@ -60,9 +60,13 @@ const gapCopy: Record<SessionCostTotal['gaps'][number]['code'], string> = {
   amount_overflow: 'Amount exceeds the displayable range'
 };
 
+export function hasIncompleteCost(cost: { complete: boolean; gaps: ReadonlyArray<Pick<SessionCostTotal['gaps'][number], 'code'>> }): boolean {
+  return !cost.complete && (cost.gaps.length === 0 || cost.gaps.some(gap => gap.code !== 'estimated_request_size'));
+}
+
 export function describeRunCost(total: SessionCostTotal): string {
   const lines = ['Recorded sessions only. API list price is not a subscription charge.'];
-  if (!total.complete && total.knownSubtotalUsd !== null) lines.push('This is the known subtotal.');
+  if (hasIncompleteCost(total) && total.knownSubtotalUsd !== null) lines.push('This is the known subtotal.');
   for (const gap of total.gaps) {
     const key = [gap.provider, gap.model].filter(Boolean).join('/');
     const details = [
@@ -114,8 +118,9 @@ export function formatCompactTokens(total: bigint): string {
 }
 
 export function formatNanoUsd(nanoUsd: number): string {
-  const amount = BigInt(nanoUsd);
-  const unit = 1_000_000_000n;
-  const digits = String(amount % unit).padStart(9, '0').replace(/0+$/u, '').padEnd(2, '0');
-  return '$' + (amount / unit).toLocaleString('en-US') + '.' + digits;
+  const nanoUsdPerCent = 10_000_000n;
+  const cents = (BigInt(nanoUsd) + nanoUsdPerCent / 2n) / nanoUsdPerCent;
+  const dollars = (cents / 100n).toLocaleString('en-US');
+  const fraction = String(cents % 100n).padStart(2, '0');
+  return '$' + dollars + '.' + fraction;
 }
