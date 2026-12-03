@@ -259,11 +259,11 @@ Last updated: 2026-11-29 (Project implementer sandbox settings, #225).
 ## Integration and project verification (#230)
 
 - `packages/core/src/run-verification.ts` defines system placements, pins, activity, typed handoffs, and the execution port. `orchestrator.ts` runs the guarded slots and binds the implementation gate and PR attestation to their verification occurrence.
-- `apps/control-plane/src/publication-git.ts` shares pinned local integration with publication. `native-verification.ts` prepares independently packed detached checkouts, starts native process groups, and owns scoped raw logs; an interrupted executor lease fails closed.
+- `apps/control-plane/src/publication-git.ts` shares pinned local integration with publication. `native-verification.ts` packs once per occurrence, prepares separately imported detached checkouts, and owns scoped raw logs. `verification-lease.ts` gates Git and native process-group launch on a host-side ownership record, reclaims proven-dead owners, and retains ambiguous holds for inspection. Shutdown drains active system operations before closing persistence.
 - `packages/api-contract/src/project-verification.ts` and `verification-activity.ts` define the project declarations and typed Activity and log surfaces. Migration `0020_project_verification.sql` adds the nullable declaration and default-off host opt-in.
 - `packages/core/src/run-recovery.ts` and `control-plane-service.ts` route a handoff to pre-build integration; the control-plane Git adapter validates the expected source or two exact resolution parents. Both build roles receive diagnostic context.
 - `apps/web/src/runs/verification-evidence.tsx` displays durable evidence and downloads logs through the authenticated SDK. See [host verification and conflict recovery](project-verification.md) for operating constraints.
-- Focused tests: `native-verification.spec.ts`, `project-verification.spec.ts` (contract and SQLite), and the verification cases in `fake/fake-mode.integration.spec.ts`.
+- Focused tests: `native-verification.spec.ts`, `verification-lease.spec.ts`, `project-verification.spec.ts` (contract and SQLite), the recovery cases in `fake/fake-mode.integration.spec.ts`, and `apps/web/src/runs/verification-evidence.spec.tsx` (gate attachment and hold copy).
 
 ## Guarded PR publication and CI repair (#201)
 

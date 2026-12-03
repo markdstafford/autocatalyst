@@ -294,6 +294,10 @@ export function createWorkspaceProvisioner(dependencies: WorkspaceProvisionerDep
 
     const baseSha = await driver.resolveBaseCommit?.({ hostRepositoryPath: paths.hostRepositoryPath, baseRef });
 
+    if (options.removeExisting && request.expectedDefaultSha !== undefined && baseSha !== request.expectedDefaultSha) {
+      throw new WorkspaceProvisioningError('branch_guard_failed', 'The fetched default branch does not preserve the approved candidate');
+    }
+
     if (options.removeExisting) {
       await removeRunDerivedState({
         driver,

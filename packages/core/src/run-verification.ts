@@ -53,7 +53,8 @@ export function pinDeclaration(declaration: ProjectVerification | null) {
 
 export const verificationRecoverySchema = z.object({
   originStepId: z.string().min(1),
-  expectedSource: verificationShaSchema
+  expectedSource: verificationShaSchema,
+  adoptedResolutionSha: verificationShaSchema.optional()
 }).strict();
 const handoffBase = {
   runId: z.string().min(1), occurrenceId: z.string().min(1), placement: verificationPlacementSchema,
@@ -97,6 +98,26 @@ export function repairHandoff(step: RunStep): VerificationRepairHandoff | undefi
   if (handoff.trigger === 'merge_conflict') return checkpoint.activity.outcome === 'conflict' ? handoff : undefined;
   return checkpoint.activity.outcome === 'failed' && handoff.candidateSha === checkpoint.activity.candidateSha &&
     handoff.failedPhase.status === 'failed' && handoff.failedPhase.logKey !== undefined ? handoff : undefined;
+}
+
+/** Follow only the current rework lane; a fresh plan or subsequent integration consumes it. */
+export function verificationRecovery(steps: readonly RunStep[], through: RunStep) {
+  const eligible = new Set(['implementation.integrate_before_build', 'implementation.build', 'implementation.awaiting_input', 'pr.integrate', 'failed']);
+  for (const step of [...steps].sort((a, b) => b.occurrence.index - a.occurrence.index)) {
+    if (step.occurrence.index > through.occurrence.index) continue;
+    if (!eligible.has(step.step)) break;
+    const stored = verificationCheckpoint(step);
+    const read = verificationRecoverySchema.safeParse(stored?.recovery ?? step.checkpointResult);
+    if (read.success && steps.some(origin => origin.id === read.data.originStepId && repairHandoff(origin))) {
+      return {
+        ...read.data,
+        ...(through.step === 'implementation.build' && stored?.activity.outcome === 'integrated' && stored.activity.candidateSha
+          ? { expectedSource: stored.activity.candidateSha } : {})
+      };
+    }
+    if (step.step === 'implementation.integrate_before_build' || step.step === 'pr.integrate') break;
+  }
+  return undefined;
 }
 
 export function priorOccurrence(steps: readonly RunStep[], step: RunStep): RunStep | undefined {

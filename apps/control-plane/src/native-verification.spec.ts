@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it } from 'vitest';
 import { projectVerificationSchema } from '@autocatalyst/api-contract';
 import { createNativeVerification } from './native-verification.js';
@@ -29,7 +30,7 @@ async function fixture(root: string, name: string) {
   await git('commit', '-qm', 'fixture');
   const candidateSha = (await git('rev-parse', 'HEAD')).stdout.trim();
   await writeFile(join(repoRoot, 'tracked.txt'), 'dirty live checkout\n');
-  return { repoRoot, scratch, candidateSha, occurrenceId: name };
+  return { repoRoot, scratch, candidateSha, occurrenceId: name, git };
 }
 
 nativeTest('checks committed bytes and shares generated outputs only with the paired phase', async () => {
@@ -74,6 +75,28 @@ nativeTest('fails a clean exit with tracked mutation and keeps later phases unop
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+nativeTest.each(['submodule', 'transformed'] as const)('names the checkout prerequisite for a %s candidate', async reason => {
+  const root = await mkdtemp(join(tmpdir(), 'verification-test-'));
+  try {
+    const input = await fixture(root, 'run');
+    await input.git('restore', 'tracked.txt');
+    if (reason === 'submodule') {
+      await input.git('update-index', '--add', '--cacheinfo', '160000,' + input.candidateSha + ',module');
+    } else {
+      await writeFile(join(input.repoRoot, '.gitattributes'), '*.txt eol=crlf\n');
+      await input.git('add', '--', '.gitattributes');
+    }
+    await input.git('commit', '-qm', 'unsupported checkout');
+    const candidateSha = (await input.git('rev-parse', 'HEAD')).stdout.trim();
+    const result = await executor.execute({
+      ...input, candidateSha, signal: new AbortController().signal, authorize: async () => true,
+      declaration: projectVerificationSchema.parse([{ name: 'never started', command: 'exit 43' }])
+    });
+    expect(result).toMatchObject({ outcome: 'blocked', reason: 'verification_checkout_' + reason,
+      phases: [{ status: 'not_run' }] });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 nativeTest('runs twenty entries with default timeouts and no aggregate admission limit', async () => {
   const root = await mkdtemp(join(tmpdir(), 'verification-test-'));
   try {
@@ -94,12 +117,18 @@ nativeTest('times out a phase with an attached grandchild and never certifies a 
   const root = await mkdtemp(join(tmpdir(), 'verification-test-'));
   try {
     const input = await fixture(root, 'run');
+    const heartbeat = join(root, 'heartbeat');
+    const worker = 'trap "" TERM HUP; while test -d "$1"; do echo alive >> "$2"; /bin/sleep 0.05; done';
     const result = await executor.execute({
       ...input, signal: new AbortController().signal, authorize: async () => true,
       declaration: projectVerificationSchema.parse([{ name: 'timeout', timeoutSeconds: 1,
-        command: 'sleep 60 & wait' }])
+        command: "/bin/sh -c '" + worker + "' heartbeat " + JSON.stringify(root) + ' ' + JSON.stringify(heartbeat) + ' & wait' }])
     });
     expect(result).toMatchObject({ outcome: 'failed', phases: [{ status: 'failed', termination: 'timeout' }] });
+    const stoppedAt = await readFile(heartbeat, 'utf8');
+    expect(stoppedAt.split('alive').length).toBeGreaterThan(2);
+    await delay(300);
+    expect(await readFile(heartbeat, 'utf8')).toBe(stoppedAt);
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 15_000);
 

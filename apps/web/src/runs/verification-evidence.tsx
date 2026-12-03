@@ -26,6 +26,8 @@ const outcomes = {
   blocked: 'Blocked', canceled: 'Canceled', skipped: 'Not run — no project verification declared', reused: 'Reused passing verification'
 } as const;
 
+const hostProcedure = 'https://github.com/markdstafford/autocatalyst/blob/main/context-agent/wiki/project-verification.md';
+
 const prerequisites: Record<string, string> = {
   verification_platform_mismatch: 'Run verification on the declared platform.',
   verification_executor_unavailable: 'An authorized human must enable unsandboxed host verification on a supported host before commands can launch.',
@@ -34,7 +36,17 @@ const prerequisites: Record<string, string> = {
   verification_target_unavailable: 'Restore access to the target branch before resuming.',
   verification_binding_unavailable: 'Correct the project repository or code-host credential before resuming.',
   verification_process_state_unknown: 'A host operator must confirm earlier verification processes have stopped.',
-  verification_declaration_corrupt: 'Correct the stored project verification declaration before resuming.'
+  verification_declaration_corrupt: 'Correct the stored project verification declaration before resuming.',
+  verification_no_workspace_backend: 'No repository workspace is configured for this run.',
+  verification_workspace_held: 'The workspace is held. Follow the host inspection procedure before using Resume.',
+  verification_publication_custody_unavailable: 'Restore the exact approved candidate or existing pull request binding before resuming.',
+  verification_integration_stale: 'The prior integration no longer applies. Autocatalyst must integrate again before running checks.',
+  verification_evidence_unavailable: 'Verification did not return usable phase evidence. Inspect the host executor before resuming.',
+  verification_scratch_unavailable: 'Restore the run’s writable scratch directory before resuming.',
+  verification_log_unavailable: 'Restore writable space for verification logs before resuming.',
+  verification_checkout_or_log_unavailable: 'The disposable checkout or its logs could not be prepared. Check host disk and repository access.',
+  verification_checkout_submodule: 'The exact native checkout cannot materialize this candidate’s Git submodules.',
+  verification_checkout_transformed: 'Checkout bytes differ from the committed blobs. Check Git attributes such as eol, ident, and working-tree-encoding.'
 };
 
 export function VerificationEvidence({ step, readLog }: { step: RunStep; readLog?: ReadVerificationLog | undefined }) {
@@ -42,7 +54,7 @@ export function VerificationEvidence({ step, readLog }: { step: RunStep; readLog
   const evidence = verificationEvidence(step);
   if (!evidence) return null;
   return <section className="space-y-1 border-l border-border pl-3 text-sm break-words" aria-label="Verification evidence">
-    <p className="font-medium">{outcomes[evidence.outcome]}</p>
+    <p className="font-medium">{evidence.reason === 'verification_no_workspace_backend' ? 'Not run — no repository workspace configured' : outcomes[evidence.outcome]}</p>
     {evidence.outcome !== 'reused' ? <time dateTime={evidence.timestamp}>{evidence.timestamp}</time> : null}
     {evidence.executionMode === 'native_unsandboxed' ? <p>Native host execution (unsandboxed)</p> : null}
     {evidence.branch ? <p>Run branch <code>{evidence.branch}</code></p> : null}
@@ -53,14 +65,17 @@ export function VerificationEvidence({ step, readLog }: { step: RunStep; readLog
     {evidence.reusedFromStepId ? <p><a className="text-primary underline" href={'#verification-' + evidence.reusedFromStepId}>Original verification in Activity</a></p> : null}
     {evidence.outcome === 'conflict' ? <p>
       An authorized host operator must commit the merge resolution for the recorded source and target on the retained run branch before Resume.
-      {' '}<a className="text-primary underline" href="https://github.com/markdstafford/autocatalyst/blob/main/context-agent/wiki/project-verification.md#resolve-a-pinned-merge-conflict">Host procedure</a>
+      {' '}<a className="text-primary underline" href={hostProcedure + '#resolve-a-pinned-merge-conflict'}>Host procedure</a>
     </p> : null}
     {evidence.cleanup ? <p>{evidence.cleanup === 'restored' ? 'The original clean source was restored.' : 'Cleanup could not be proved. The workspace is held for host inspection.'}</p> : null}
     {evidence.paths?.length ? <ul className="list-inside list-disc">{evidence.paths.map(path => <li key={path}>{path}</li>)}</ul> : null}
     {evidence.pathsTruncated ? <p>More conflicting paths were retained in the handoff.</p> : null}
     {evidence.outcome === 'failed' && evidence.cleanup !== 'inspection_required' ? <p>Resume sends the candidate back to build with the failure evidence.</p> : null}
-    {evidence.outcome === 'blocked' && evidence.reason ?
-      <p>{prerequisites[evidence.reason] ?? 'Correct the reported prerequisite before resuming: ' + evidence.reason}</p> : null}
+    {evidence.outcome === 'blocked' && evidence.reason ? <p>
+      {prerequisites[evidence.reason] ?? 'Correct the reported prerequisite before resuming: ' + evidence.reason}
+      {evidence.cleanup === 'inspection_required' || evidence.reason === 'verification_workspace_held' ?
+        <> <a className="text-primary underline" href={hostProcedure + '#release-a-held-workspace'}>Host inspection procedure</a></> : null}
+    </p> : null}
     {evidence.phases?.map(phase => <details key={phase.commandIndex + ':' + phase.phase}>
       <summary>{phase.name} · {phase.phase} · {phase.status === 'not_run' ? 'Not run' : phase.status}</summary>
       {phase.command ? <pre className="whitespace-pre-wrap">{phase.command}</pre> : null}

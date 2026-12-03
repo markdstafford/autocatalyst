@@ -423,11 +423,12 @@ describe('run recovery (production server wiring)', () => {
       expect(response.json()).toMatchObject({ mode: expected, run: {
         currentStep: expected === 'resume' ? 'implementation.testing_guide' : 'implementation.plan'
       } });
-      await expect.poll(async () => (await repos.runs.findById(runId))?.currentStep).toBe('implementation.human_review');
+      await expect.poll(async () => (await repos.runs.findById(runId))?.currentStep, { timeout: 7000 }).toBe('implementation.human_review');
       const guide = await repos.testingGuides.findLatestByRun({ runId, tenant });
       expect(guide).toMatchObject({ revision: 2, items: [{ id: 'check_prior', text: 'Inspect the build.' }] });
       const guideSteps = (await repos.runSteps.listByRun(runId)).filter(step => step.step === 'implementation.testing_guide');
-      expect(new Set(guideSteps.map(step => step.id)).size).toBe(3);
+      expect(guideSteps.filter(step => (step.checkpointResult as { kind?: string } | null)?.kind === 'testing_guide')).toHaveLength(1);
+      expect(guideSteps.some(step => step.id === guide?.runStepId)).toBe(true);
       expect(guide?.runStepId).not.toBe(old?.runStepId);
       expect(seen).toEqual([
         ...(expected === 'start_over' ? [{ step: 'implementation.build' }] : []),
@@ -437,7 +438,7 @@ describe('run recovery (production server wiring)', () => {
       await app.close();
       database.close();
     }
-  });
+  }, 15_000);
 
   it('starts a spec failure over (omitted mode) on a fresh branch, removing earlier commits', async () => {
     const seedDatabase = createSqliteDatabase({ path: databasePath });

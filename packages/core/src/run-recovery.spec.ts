@@ -145,6 +145,16 @@ describe('publication-specific Resume', () => {
     expect(resolveRecoveryPlan({ ...input, explicitMode: 'start_over' })).toMatchObject({ baseKind: 'current_default_branch' });
   });
 
+  it('returns to guarded PR open to reconcile an already recorded push', () => {
+    const code = 'pr_target_verification_failed';
+    const input = { stoppedStep: step('pr.open', { checkpointResult: { kind: 'publication_stop', code } }),
+      failureReason: code, hasCommittedCheckpoints: true, reconcilePublicationPush: true };
+    expect(resolveRecoveryPlan(input)).toMatchObject({
+      mode: 'resume', reDispatchStep: 'pr.open', existingWorkspaceBehavior: 'keep'
+    });
+    expect(resolveRecoveryPlan({ ...input, explicitMode: 'start_over' }).reDispatchStep).toBe('pr.integrate');
+  });
+
   it('retains unrelated create recovery and rejects unmatched host markers', () => {
     const input = {
       stoppedStep: step('pr.open', { checkpointResult: { kind: 'publication_stop', code: 'pr_integration_conflict' } }),

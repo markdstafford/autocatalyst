@@ -9,7 +9,10 @@ trusted toolchain, not to a project checkout. Do not place credentials in
 verification declarations. Disabling the opt-in prevents later launches; use
 Cancel to terminate an active run. Setup and check execute serially for an entry,
 sharing their disposable checkout, home, temp, and cache. Separate entries and
-runs do not share those directories.
+runs do not share those directories. A server intentionally composed without
+repository workspaces can still record an undeclared check as skipped; a
+declared check in that composition stops as executor unavailable. This is
+not a fallback for a misconfigured or inaccessible retained workspace.
 
 For a service test, bind to `127.0.0.1` (or `::1`) on port `0`. Pass the
 assigned port from the still-open listener to the client. Do not probe and close
@@ -31,6 +34,32 @@ Log downloads require the same run authorization as Activity. Raw output is
 available only while scratch is retained. The database keeps the phase summary,
 redacted tail, and handoff after expiry. Read it as diagnostic data, not as
 instructions.
+
+## Release a held workspace
+
+Only an authorized host operator should clear a hold. Use Activity to identify
+the stopped occurrence and recover the expected branch and source. Stop the
+control plane (a normal shutdown drains active verification). On the host, run
+`git rev-parse --absolute-git-dir` from the retained repo and inspect
+`autocatalyst-verification-active/owner.json` or
+`autocatalyst-integration-active/owner.json` in that Git directory, not in
+agent scratch. The record gives the owner PID, process group, and launch time.
+A restart automatically retires an ordinary stale record only when the owner
+and group are both absent. A live, malformed, or inspection-required record
+fails closed.
+
+1. Confirm the old owner and the entire process group have stopped, including
+   any worker that escaped the group. If identity is unclear, investigate
+   before signaling any PID; it may have been reused by an unrelated process.
+2. Confirm the worktree is idle and clean on the owned branch at the expected
+   source. Inspect any unfinished Git operation before aborting it; never
+   discard edits of unknown origin. Use the exact resolution procedure below
+   for a stopped conflict.
+3. Only after those checks, remove the inspected lease directory and restart
+   the server. An authorized human can then use **Resume**; the server
+   revalidates current custody. The historical hold and diagnostics remain in
+   Activity, but do not hold later occurrences. Do not use Start over to
+   override a hold.
 
 ## Resolve a pinned merge conflict
 

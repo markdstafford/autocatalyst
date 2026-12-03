@@ -22,14 +22,14 @@ const agentSandbox = { network: 'registries', allowLocalBinding: true } as const
 const noOptIn = { network: 'off', allowLocalBinding: false };
 const sentinel = 'never-log-stored-setting-bytes';
 
-async function seedRun(databasePath: string, corrupt: boolean) {
+async function seedRun(databasePath: string, corrupt: boolean, upstream: string) {
   const db = createSqliteDatabase({ path: databasePath });
   try {
     await migrateSqliteDatabase(db);
     const { projects } = createDrizzleDomainRepositories(db);
     const owner = principal;
     const project = await projects.create({
-      owner, tenant, displayName: 'Fixture', repoUrl: 'https://github.com/test/demo',
+      owner, tenant, displayName: 'Fixture', repoUrl: 'file://' + upstream,
       hostRepository: { provider: 'github', owner: 'test', name: 'demo' }, workspaceRootOverride: null,
       issueTrackerSetting: null, codeHostSetting: null, credentialRefs: [], agentSandbox
     });
@@ -71,7 +71,7 @@ it.each([
     git('remote', 'add', 'origin', upstream);
     git('fetch', 'origin');
     git('remote', 'set-head', 'origin', 'main');
-    const { runId, projectId } = await seedRun(databasePath, corrupt);
+    const { runId, projectId } = await seedRun(databasePath, corrupt, upstream);
     const codex = provider === 'Codex';
     const providerKind = codex ? codexProviderKind : claudeProviderKind;
     const adapterId = codex ? codexAgentAdapterId : claudeAgentAdapterId;

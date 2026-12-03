@@ -15,11 +15,13 @@ export type SpecFreezeErrorCode = 'spec_freeze_failed';
 export class SpecFreezeError extends Error {
   readonly code: SpecFreezeErrorCode = 'spec_freeze_failed';
   override readonly cause?: unknown;
+  readonly completedFreeze?: SpecFreezeResult;
 
-  constructor(message: string, options: { cause?: unknown } = {}) {
+  constructor(message: string, options: { cause?: unknown; completedFreeze?: SpecFreezeResult } = {}) {
     super(message);
     this.name = 'SpecFreezeError';
     if (options.cause !== undefined) this.cause = options.cause;
+    if (options.completedFreeze !== undefined) this.completedFreeze = options.completedFreeze;
   }
 }
 
@@ -139,7 +141,8 @@ export async function freezeRunSpecForPullRequest(
     throw new SpecFreezeError('Failed to commit frozen spec file.', { cause });
   }
 
-  // Step 7: update artifact cached status to `published`.
+  const completedFreeze = { artifactPath: relativePath, shippedAt, commitSha, expectedContents: updatedContents };
+  // The commit is already durable even if the cache update fails.
   try {
     await artifacts.updateCachedStatus({
       artifactId: artifact.id,
@@ -147,13 +150,7 @@ export async function freezeRunSpecForPullRequest(
       updatedAt: shippedAt
     });
   } catch (cause) {
-    throw new SpecFreezeError('Failed to update spec artifact cached status after freeze.', { cause });
+    throw new SpecFreezeError('Failed to update spec artifact cached status after freeze.', { cause, completedFreeze });
   }
-
-  return {
-    artifactPath: relativePath,
-    shippedAt,
-    commitSha,
-    expectedContents: updatedContents
-  };
+  return completedFreeze;
 }

@@ -219,7 +219,7 @@ describe('DrizzleDomainRepositories round-trip', () => {
 
       const returnToReview = async () => {
         await repos.runs.recordRunStepTransition({
-          runId: run.id, expectedStep: 'implementation.build', currentStep: gateName, terminal: false, runStep: step(gateName)
+          runId: run.id, expectedStep: 'implementation.integrate_before_build', currentStep: gateName, terminal: false, runStep: step(gateName)
         });
       };
       await returnToReview();

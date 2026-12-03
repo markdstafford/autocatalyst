@@ -82,10 +82,10 @@ import type { ResolveCodeHostCredential } from './code-host.js';
 import type { CodeHostRegistry } from './code-host-registry.js';
 import type { RunWorkspaceGitPort } from './run-workspace-git.js';
 import { handlePullRequestOpen, matchesPublication } from './pr-open-handler.js';
-import { pinDeclaration, priorOccurrence, repairHandoff, verificationCheckpoint, verificationRecoverySchema, verificationReference,
+import { pinDeclaration, priorOccurrence, repairHandoff, verificationCheckpoint, verificationRecovery, verificationRecoverySchema, verificationReference,
   verificationSatisfied, verificationSlot, unstartedPhases, type VerificationCheckpoint, type VerificationExecutionPort,
   type VerificationRepairHandoff } from './run-verification.js';
-import { fullGitSha, initialPullRequestBase, publicationAttestation, publicationEpoch, resolvePublicationBinding, resolvePublicationProject, type PublicationGitPort } from './pr-publication.js';
+import { fullGitSha, initialPullRequestBase, publicationAttestation, publicationEpoch, resolveIntegrationBinding, resolvePublicationBinding, resolvePublicationProject, type PublicationGitPort } from './pr-publication.js';
 import { buildCumulativeImplementationSummary, buildImplementationSummaryRoundInputs } from './implementation-summary.js';
 import {
   detectPullRequestMerges,
@@ -460,6 +460,7 @@ export class DefaultOrchestrator implements Orchestrator {
   readonly #batchCursor = new Map<string, { createdAt: string; id: string }>();
   readonly #pullRequestOpenDependencies: PullRequestOpenWiringDependencies | undefined;
   readonly #autoDispatchEnabled: boolean;
+  #shuttingDown = false;
   readonly #dispatchReservations = new Map<string, DispatchReservation>();
   readonly #runMutationTails = new Map<string, Promise<void>>();
 
@@ -653,7 +654,7 @@ export class DefaultOrchestrator implements Orchestrator {
 
     let launch: DispatchReservation | undefined;
     const admit = async (result: DispatchSource, force = false) => {
-      if ((!force && !this.#autoDispatchEnabled) || result.run.terminal || !this.#shouldAutoDispatch(result.run)) return;
+      if (this.#shuttingDown || (!force && !this.#autoDispatchEnabled) || result.run.terminal || !this.#shouldAutoDispatch(result.run)) return;
       const occupied = this.#dispatchReservations.get(key);
       if (occupied !== undefined) {
         occupied.continuation = result;
@@ -1130,7 +1131,7 @@ export class DefaultOrchestrator implements Orchestrator {
       try {
         result = await this.#dispatchQueue.enqueueForRun(run.id, async () => {
           const controller = await this.#withRunMutation(input, async () => {
-            if (!await this.#dispatchSourceMatches(reservation)) throw new StaleDispatchError();
+            if (this.#shuttingDown || !await this.#dispatchSourceMatches(reservation)) throw new StaleDispatchError();
             return reservation.controller = new AbortController();
           });
           try {
@@ -1171,9 +1172,17 @@ export class DefaultOrchestrator implements Orchestrator {
     void perform().catch(reservation.reject);
   }
 
+  async stopDispatching(): Promise<void> {
+    this.#shuttingDown = true;
+    const active = [...this.#dispatchReservations.values()].filter(job => job.controller);
+    for (const job of active) job.controller?.abort();
+    await Promise.allSettled(active.filter(job => verificationSlot(job.run.currentStep)).map(job => job.result));
+  }
+
   async dispatch(input: DispatchRunInput): Promise<OrchestratedRunResult> {
     let launch: DispatchReservation | undefined;
     const reservation = await this.#withRunMutation(input, async () => {
+      if (this.#shuttingDown) throw new OrchestratorError('conflict', 'The server is shutting down.');
       const run = await this.#runs.findById(input.runId);
       if (run === null) throw new OrchestratorError('missing_run', `Run '${input.runId}' does not exist.`);
       if (run.tenant !== input.tenant) throw new OrchestratorError('forbidden', 'Run is not accessible.');
@@ -1229,7 +1238,10 @@ export class DefaultOrchestrator implements Orchestrator {
       const steps = await this.#runSteps?.listByRun(run.id) ?? [];
       const previous = priorOccurrence(steps, source.runStep);
       const continuation = convergenceCheckpointSchema.safeParse(source.runStep.checkpointResult).success ||
-        previous?.step === 'implementation.awaiting_input';
+        previous?.step === 'implementation.awaiting_input' ||
+        // An ordinary failed build resumes its convergence history; verification handoffs
+        // reopen at pre-build integration instead of using this continuation.
+        (previous?.step === 'failed' && priorOccurrence(steps, previous)?.step === 'implementation.build');
       if (!continuation) {
         const integration = verificationCheckpoint(previous);
         if (previous?.step !== 'implementation.integrate_before_build' || integration?.activity.outcome !== 'integrated') {
@@ -1366,11 +1378,7 @@ export class DefaultOrchestrator implements Orchestrator {
         }
         return undefined;
       })();
-      const recoveryEntry = verificationCheckpoint(priorOccurrence(runSteps, runStep))?.recovery ??
-        [...runSteps].reverse().find(step => step.step === 'implementation.integrate_before_build' &&
-          step.occurrence.index < runStep.occurrence.index)?.checkpointResult;
-      const recovery = verificationRecoverySchema.safeParse(recoveryEntry && typeof recoveryEntry === 'object' &&
-        'recovery' in recoveryEntry ? recoveryEntry.recovery : recoveryEntry);
+      const recovery = verificationRecoverySchema.safeParse(verificationRecovery(runSteps, runStep));
       const stopped = recovery.success ? runSteps.find(step => step.id === recovery.data.originStepId) : undefined;
       const failure = stopped ? repairHandoff(stopped) : undefined;
       const phaseLog = failure?.trigger === 'verification_failed' && failure.failedPhase.logKey && this.#verification
@@ -1378,7 +1386,7 @@ export class DefaultOrchestrator implements Orchestrator {
           this.#verification?.executor.readLog(meta.workspaceRepoRoot, failure.failedPhase.logKey!).catch(() => null) : null)
         : null;
       const failureGuidance = failure && recovery.success ? JSON.stringify({ ...failure,
-        ...(failure.trigger === 'merge_conflict' ? { adoptedResolutionSha: recovery.data.expectedSource } : {}),
+        ...(failure.trigger === 'merge_conflict' ? { adoptedResolutionSha: recovery.data.adoptedResolutionSha ?? recovery.data.expectedSource } : {}),
         ...(failure.trigger === 'verification_failed' && failure.failedPhase.logKey ? {
           log: phaseLog ? '/v1/runs/' + encodeURIComponent(run.id) + '/steps/' + encodeURIComponent(failure.occurrenceId) +
             '/verification-logs/' + failure.failedPhase.commandIndex + '?phase=' + failure.failedPhase.phase : 'Unavailable (expired or not retained)'
@@ -1390,7 +1398,7 @@ export class DefaultOrchestrator implements Orchestrator {
         ? await this.#resolveWorkspaceContext({ runId: input.runId }).catch(() => undefined)
         : undefined;
       const finalHumanGuideGateRevisions = runSteps.some(step =>
-        step.step === 'implementation.human_review' && step.endedAt !== null && step.checkpointResult === null)
+        step.step === 'implementation.human_review' && step.endedAt !== null && (step.checkpointResult === null || verificationReference(step)))
         ? await this.#testResults?.listFinalHumanGuideGateRevisions?.({ runId: run.id, tenant: run.tenant })
         : undefined;
       const reviewerHistory = collectBuildReviewerHistory(runStep, runSteps.filter(step => !repairOutcomes.has(step.id)),
@@ -1719,12 +1727,16 @@ export class DefaultOrchestrator implements Orchestrator {
             }
           } catch (cause) {
             const safeCode = cause instanceof SpecFreezeError ? cause.code : 'spec_freeze_failed';
+            const freeze = cause instanceof SpecFreezeError ? cause.completedFreeze : undefined;
+            const frozenSourceSha = freeze?.commitSha && integrated &&
+              await publication?.verifyFreeze(integrated.workspace, integrated.headSha, freeze) ? freeze.commitSha : undefined;
             this.#logger?.warn('Spec freeze failed before pr.open.', { runId: input.runId, code: safeCode, ...this.#safeCause(cause) });
             return apply({
               runId: input.runId,
               directive: 'fail',
               tenant: input.tenant,
               reason: 'spec_freeze_failed',
+              ...(frozenSourceSha ? { checkpointResult: { kind: 'publication_freeze_recovery', frozenSourceSha } } : {}),
               origin: 'runner'
             });
           }
@@ -1776,7 +1788,7 @@ export class DefaultOrchestrator implements Orchestrator {
 
   async #verificationBinding(run: Run) {
     if (!this.#pullRequestOpenDependencies || !this.#runWorkspaceMetadata) throw new Error('verification_binding_unavailable');
-    return resolvePublicationBinding(run, { ...this.#pullRequestOpenDependencies, runWorkspaceMetadata: this.#runWorkspaceMetadata });
+    return resolveIntegrationBinding(run, { ...this.#pullRequestOpenDependencies, runWorkspaceMetadata: this.#runWorkspaceMetadata });
   }
 
   async #dispatchVerification(
@@ -1792,8 +1804,9 @@ export class DefaultOrchestrator implements Orchestrator {
     const git = deps?.publicationGit;
     const history = [...await repository.listByRun(run.id)].sort((a, b) => a.occurrence.index - b.occurrence.index);
     const previous = priorOccurrence(history, step);
+    const lastStopped = previous?.step === 'failed' ? priorOccurrence(history, previous) : undefined;
     const existing = verificationCheckpoint(step);
-    const recovery = verificationRecoverySchema.safeParse(existing?.recovery ?? step.checkpointResult);
+    const recovery = verificationRecoverySchema.safeParse(existing?.recovery ?? (step.checkpointResult as { recovery?: unknown } | null)?.recovery ?? step.checkpointResult);
     const publicationInput = slot.placement === 'pr_finalization'
       ? existing?.publicationInput ?? (slot.integrate ? step.checkpointResult : verificationCheckpoint(previous)?.publicationInput ?? step.checkpointResult)
       : undefined;
@@ -1834,8 +1847,7 @@ export class DefaultOrchestrator implements Orchestrator {
     };
     const block = (reason: string, hold = false) => finish('blocked', reason, undefined, hold);
     const executor = this.#verification?.executor;
-    if (!git || !deps || !executor) return block('verification_executor_unavailable');
-    if (history.some(row => verificationCheckpoint(row)?.workspaceHold)) return block('verification_workspace_held', true);
+    if (!deps) return block('verification_binding_unavailable');
     if (signal.aborted) throw new StaleDispatchError();
     const project = await resolvePublicationProject(run, deps).catch(() => null);
     if (!project) return block('verification_binding_unavailable');
@@ -1852,12 +1864,22 @@ export class DefaultOrchestrator implements Orchestrator {
     };
     await recordRunning();
 
+    // Repository-free compositions cannot integrate or execute. They can still
+    // distinguish a pinned absence from an unavailable configured verifier.
+    if (!git) {
+      if (declaration) return block('verification_executor_unavailable');
+      activity.executionMode = 'none';
+      return finish('skipped', slot.integrate ? 'verification_no_workspace_backend' : 'verification_not_declared');
+    }
+
     try {
       if (slot.integrate && slot.placement === 'before_build') await this.#verification?.prepare(run);
     } catch { return block('verification_workspace_unavailable'); }
     const binding = await this.#verificationBinding(run).catch(() => null);
     if (!binding || binding.project.id !== project.id) return block('verification_binding_unavailable');
     const { workspace } = binding;
+    if ((slot.integrate && await executor?.workspaceHeld?.(workspace.workspaceRepoRoot)) ||
+        (!slot.integrate && await git.workspaceHeld?.(workspace))) return block('verification_workspace_held', true);
     activity.repository = workspace.repository;
     activity.branch = workspace.branch;
     activity.base = workspace.base;
@@ -1867,7 +1889,7 @@ export class DefaultOrchestrator implements Orchestrator {
       (await deps.projects.findById(run.tenant, project.id))?.allowUnsandboxedHostVerification === true;
     const prerequisite = async () => {
       if (!declaration) return undefined;
-      if (executor.platform !== 'darwin' && executor.platform !== 'linux') return 'verification_executor_unavailable';
+      if (executor?.platform !== 'darwin' && executor?.platform !== 'linux') return 'verification_executor_unavailable';
       if (declaration.some(entry => entry.platform && entry.platform !== executor.platform)) return 'verification_platform_mismatch';
       return await authorize() ? undefined : 'verification_executor_unavailable';
     };
@@ -1907,6 +1929,13 @@ export class DefaultOrchestrator implements Orchestrator {
         return marker.refreshSourceSha;
       }
       if ((await this.#requireWorkflow({ kind: 'existing_run', run })).variant === 'docs_v1') throw new Error('verification_docs_custody');
+      if (previous?.step === 'pr.human_review') {
+        const pr = await deps.pullRequests.findByRun(run.id);
+        const head = pr && await deps.pullRequests.readPublishedHead?.({ runId: run.id, tenant: run.tenant, pullRequestId: pr.id });
+        if (!pr || pr.state !== 'open' || pr.branch !== workspace.branch || !head ||
+            await git.readSource(workspace) !== head) throw new Error('verification_publication_custody');
+        return head;
+      }
       if (approved?.candidateSha) return approved.candidateSha;
       const reviewedBuild = approval ? [...history].reverse().find(row =>
         row.step === 'implementation.build' && row.occurrence.index < approval.occurrence.index) : undefined;
@@ -1917,6 +1946,11 @@ export class DefaultOrchestrator implements Orchestrator {
 
     if (slot.integrate) {
       let expectedSource = state.recovery?.expectedSource ?? existing?.activity.sourceSha;
+      if (!expectedSource && lastStopped?.step === step.step) {
+        expectedSource = verificationCheckpoint(lastStopped)?.activity.sourceSha;
+      } else if (!expectedSource && step.step === 'implementation.integrate' && lastStopped?.step === 'implementation.verify') {
+        expectedSource = verificationCheckpoint(lastStopped)?.activity.candidateSha;
+      }
       if (expectedSource === undefined && previous?.step === 'implementation.build') {
         const build = convergenceCheckpointSchema.safeParse(previous.checkpointResult);
         if (build.success) expectedSource = [...build.data.rounds].reverse()
@@ -1935,7 +1969,9 @@ export class DefaultOrchestrator implements Orchestrator {
         if (reason) return block(reason);
       }
       if (signal.aborted || !await this.#dispatchSourceMatches(source)) throw new StaleDispatchError();
+      if (expectedSource !== undefined) activity.sourceSha = expectedSource;
       const integrated = await git.integrate(workspace, expectedSource, {
+        signal,
         async pin(sourceSha, targetSha) {
           if (signal.aborted) return false;
           Object.assign(activity, { sourceSha, targetSha });
@@ -1966,7 +2002,15 @@ export class DefaultOrchestrator implements Orchestrator {
       return finish('integrated');
     }
 
-    const integration = verificationCheckpoint(previous)?.activity;
+    let priorIntegration = previous;
+    // A branch-preserving technical Resume can reuse the preceding integration
+    // receipt. Walk only adjacent failed/blocked visits to this same verifier.
+    while (priorIntegration?.step === 'failed') {
+      const stoppedVerify = priorOccurrence(history, priorIntegration);
+      if (stoppedVerify?.step !== step.step || verificationCheckpoint(stoppedVerify)?.activity.outcome !== 'blocked') break;
+      priorIntegration = priorOccurrence(history, stoppedVerify);
+    }
+    const integration = verificationCheckpoint(priorIntegration)?.activity;
     if (!integration || integration.outcome !== 'integrated' || integration.repository !== workspace.repository ||
         integration.base !== workspace.base || integration.branch !== workspace.branch || integration.placement !== slot.placement ||
         integration.declarationDigest !== activity.declarationDigest || !integration.candidateSha ||
@@ -2019,6 +2063,7 @@ export class DefaultOrchestrator implements Orchestrator {
     if (reason) return block(reason);
     activity.executionMode = 'native_unsandboxed';
     await recordRunning();
+    if (!executor) return block('verification_executor_unavailable');
     const result = await executor.execute({ repoRoot: workspace.workspaceRepoRoot, occurrenceId: step.id, candidateSha,
       declaration, signal, authorize: async () => !signal.aborted && await this.#dispatchSourceMatches(source) && await authorize(),
       reportProgress: async phases => {
@@ -2028,16 +2073,16 @@ export class DefaultOrchestrator implements Orchestrator {
     activity.phases = result.phases;
     if (signal.aborted || result.outcome === 'canceled') throw new StaleDispatchError();
     if (result.outcome === 'blocked') return block(result.reason, result.hold);
-    if (result.outcome === 'passed' && result.hold) return block('verification_process_state_unknown', true);
+    if (result.hold) return block('verification_process_state_unknown', true);
     activity.testedSha = candidateSha;
     if (result.outcome === 'failed') {
       const failedPhase = result.phases.find(phase => phase.status === 'failed');
-      if (!failedPhase) return block('verification_evidence_unavailable', result.hold);
+      if (!failedPhase) return block('verification_evidence_unavailable');
       return finish('failed', 'verification_failed', {
         runId: run.id, occurrenceId: step.id, trigger: 'verification_failed', placement: slot.placement,
         repository: workspace.repository, base: workspace.base, branch: workspace.branch, sourceSha, targetSha, candidateSha, failedPhase,
         returnSlot: slot.placement === 'pr_finalization' ? 'pr.integrate' : 'implementation.integrate'
-      }, result.hold);
+      });
     }
     const current = await this.#verificationBinding(run).catch(() => null);
     if (!current || current.workspace.remote !== workspace.remote || current.workspace.repository !== workspace.repository ||
@@ -2071,7 +2116,8 @@ export class DefaultOrchestrator implements Orchestrator {
       const binding = await this.#verificationBinding(run).catch(() => null);
       if (verifiedStep?.step !== 'implementation.verify' || !verificationSatisfied(evidence) || !binding ||
           !evidence?.candidateSha || await this.#pullRequestOpenDependencies?.publicationGit?.readCandidate(binding.workspace) !== evidence.candidateSha) {
-        return commitTransition(apply => apply({ ...scope, expectedStepId: runStep.id, directive: 'revise', origin: 'system' }));
+        return commitTransition(apply => apply({ ...scope, expectedStepId: runStep.id, directive: 'revise', origin: 'system',
+          checkpointResult: { kind: 'testing_guide_verification_required' } }));
       }
       candidateSha = evidence.candidateSha;
     }
@@ -2345,11 +2391,9 @@ export class DefaultOrchestrator implements Orchestrator {
     if (rows.some(row => row.workspaceHold)) return true;
     const run = await this.#runs.findById(input.runId);
     if (!run || run.tenant !== input.tenant) return false;
-    const steps = await this.#runSteps?.listByRun(input.runId) ?? [];
-    if (steps.some(step => verificationCheckpoint(step)?.workspaceHold)) return true;
     const meta = await this.#runWorkspaceMetadata?.findByRunId(run.id);
     if (meta && await this.#verification?.executor.workspaceHeld?.(meta.workspaceRepoRoot)) return true;
-    const binding = this.#verification ? await this.#verificationBinding(run).catch(() => null) : null;
+    const binding = this.#pullRequestOpenDependencies?.publicationGit ? await this.#verificationBinding(run).catch(() => null) : null;
     return binding !== null && await this.#pullRequestOpenDependencies?.publicationGit?.workspaceHeld?.(binding.workspace) === true;
   }
 

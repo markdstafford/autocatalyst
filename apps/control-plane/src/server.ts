@@ -70,7 +70,8 @@ import {
   RunDispatchQueue,
   RunRecoveryWorkspaceError,
   type RunRecoveryDependencies,
-  resolvePublicationBinding,
+  resolveIntegrationBinding,
+  matchesPublication,
   verificationSlot,
   StaticIssueTrackerRegistry,
   type AutoDispatchOptions,
@@ -2383,16 +2384,41 @@ export async function createControlPlaneServer(
         roots: { reposRoot: recoveryRoots.reposRoot, workspacesRoot: recoveryRoots.workspacesRoot }
       };
     };
+    const recoveryBinding = (run: Run, requireCredential = false) => resolveIntegrationBinding(run, {
+      ...pullRequestOpenDependencies, runWorkspaceMetadata: domainRepos.runWorkspaceMetadata
+    }, requireCredential);
     recoveryDependencies = {
+      async validateVerificationSource(run, expectedSource) {
+        try {
+          const { workspace } = await recoveryBinding(run);
+          const git = pullRequestOpenDependencies.publicationGit;
+          const head = await git?.readCandidate(workspace);
+          return head && (expectedSource === undefined || head === expectedSource) ? head : null;
+        } catch { return null; }
+      },
+      async validateExistingPublication(run, id, source) {
+        try {
+          const { workspace, target, credential } = await recoveryBinding(run, true);
+          const git = pullRequestOpenDependencies.publicationGit;
+          const pr = await domainRepos.pullRequests.findByRun(run.id);
+          if (!git || !pr || !credential || pr.id !== id || pr.tenant !== run.tenant ||
+              pr.state !== 'open' || pr.branch !== workspace.branch) return false;
+          const marker = await domainRepos.pullRequests.readPublishedHead({ runId: run.id, tenant: run.tenant, pullRequestId: id });
+          const provider = await pullRequestOpenDependencies.codeHosts.get(target.provider).read({ target, credential, number: pr.number });
+          const local = await git.readCandidate(workspace);
+          return Boolean(marker && provider && provider.number === pr.number && provider.url === pr.url &&
+            matchesPublication(provider, workspace, marker, target.provider) && await git.readSource(workspace) === marker && local &&
+            (source === undefined || local === source) && (local === marker || await git.isAncestor?.(workspace, marker, local)));
+        } catch { return false; }
+      },
       async validateVerificationRecovery(run, handoff) {
         try {
-          const { workspace } = await resolvePublicationBinding(run, {
+          const { workspace } = await resolveIntegrationBinding(run, {
             ...pullRequestOpenDependencies, runWorkspaceMetadata: domainRepos.runWorkspaceMetadata
           });
           const git = pullRequestOpenDependencies.publicationGit;
           if (!git || workspace.repository !== handoff.repository || workspace.base !== handoff.base || workspace.branch !== handoff.branch) return null;
           if (handoff.trigger === 'merge_conflict') {
-            if (handoff.cleanup !== 'restored') return null;
             return await git.validateResolution?.(workspace, handoff.sourceSha, handoff.targetSha) ?? null;
           }
           const head = await git.readCandidate(workspace);
@@ -2426,17 +2452,22 @@ export async function createControlPlaneServer(
         });
         return changed.length > 0;
       },
-      materializeWorkspace: async ({ run, baseKind, existingWorkspaceBehavior }) => {
+      materializeWorkspace: async ({ run, baseKind, existingWorkspaceBehavior, expectedDefaultSha }) => {
         if (await orchestrator.workspaceHeld({ runId: run.id, tenant: run.tenant })) {
           throw new RunRecoveryWorkspaceError('materialization_failed', 'The workspace is held for authorized host inspection.');
         }
         const request = await buildRecoveryProvisionRequest(run);
         if (request === null) return { provisioningOutcome: 'none' };
-        if (existingWorkspaceBehavior === 'replace') agentConversations.invalidateWorkspace(run.tenant, run.id);
+        if (existingWorkspaceBehavior === 'replace' && !expectedDefaultSha) agentConversations.invalidateWorkspace(run.tenant, run.id);
         let result;
         try {
-          result = await provisionWorkspace({ ...request, materializationBase: { kind: baseKind }, existingWorkspaceBehavior });
+          result = await provisionWorkspace({ ...request, materializationBase: { kind: baseKind }, existingWorkspaceBehavior,
+            ...(expectedDefaultSha ? { expectedDefaultSha } : {}) });
+          if (existingWorkspaceBehavior === 'replace' && expectedDefaultSha) agentConversations.invalidateWorkspace(run.tenant, run.id);
         } catch (error) {
+          if (expectedDefaultSha && error instanceof WorkspaceProvisioningError && error.code === 'branch_guard_failed') {
+            throw new RunRecoveryWorkspaceError('publication_custody', 'The current default branch differs from the approved candidate. The workspace was not replaced; use Resume.');
+          }
           if (error instanceof WorkspaceProvisioningError && error.code === 'run_branch_missing') {
             throw new RunRecoveryWorkspaceError('run_branch_missing', 'Run branch is missing.');
           }
@@ -2674,6 +2705,7 @@ export async function createControlPlaneServer(
     app.addHook('onClose', async () => { ticker.stop(); });
   }
 
+  app.addHook('preClose', () => orchestrator.stopDispatching());
   app.addHook('onClose', async () => {
     reviewedLiveConversations.close();
     database.close();

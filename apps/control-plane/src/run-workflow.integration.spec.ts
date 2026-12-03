@@ -216,11 +216,14 @@ describe('production workflow reads with scripted sessions', () => {
       expect(body.transitions).toContainEqual({ from: 'intake', directive: 'advance', to: 'implementation.plan' });
 
       await harness.tick(run.id);
-      expect((await harness.run(run.id)).currentStep).toBe('implementation.build');
+      expect((await harness.run(run.id)).currentStep).toBe('implementation.integrate_before_build');
+      await harness.tick(run.id);
+      expect((await harness.run(run.id)).currentStep).toBe('implementation.integrate');
       await harness.tick(run.id);
       expect((await harness.run(run.id)).currentStep).toBe('implementation.human_review');
+      const path = expectedPath(body);
       expect((await harness.history(run.id)).map(({ step }) => step))
-        .toEqual(expectedPath(body).slice(0, 5));
+        .toEqual(path.slice(0, path.indexOf('implementation.human_review') + 1));
       expect(await harness.workflow(run.id)).toEqual(body);
     } finally {
       database.close();

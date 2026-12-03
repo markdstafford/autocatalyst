@@ -1,12 +1,13 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { closeSync, constants, fsyncSync, openSync, writeSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, readFile, readlink, realpath, rm, unlink } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, readFile, readlink, realpath, rm } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import { verificationPlatformSchema, type VerificationPhaseEvidence } from '@autocatalyst/api-contract';
 import { fullGitSha, unstartedPhases, type VerificationExecutionPort } from '@autocatalyst/core';
+import { processGroupExists as group, VerificationLease, verificationLeaseHeld, verificationLeaseName } from './verification-lease.js';
 
 const exec = promisify(execFile);
 const logLimit = 32 * 1024 * 1024;
@@ -31,35 +32,36 @@ function completion(child: ChildProcess) {
   });
 }
 
-async function pack(cwd: string, args: string[], input: number | string, output: number | 'ignore') {
+async function pack(cwd: string, args: string[], input: number | string, output: number | 'ignore', signal: AbortSignal) {
+  signal.throwIfAborted();
   const child = spawn('/usr/bin/git', [...gitArgs, ...args], {
     cwd, env: gitEnvironment, stdio: [typeof input === 'number' ? input : 'pipe', output, 'ignore']
   });
-  const timer = setTimeout(() => child.kill('SIGKILL'), 120_000);
+  const stop = () => child.kill('SIGKILL');
+  const timer = setTimeout(stop, 120_000);
+  signal.addEventListener('abort', stop, { once: true });
   try {
     if (typeof input === 'string') {
       child.stdin?.on('error', () => undefined);
       child.stdin?.end(input + '\n');
     }
     if ((await completion(child)).code !== 0) throw new Error('verification_checkout_failed');
-  } finally { clearTimeout(timer); }
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', stop);
+  }
 }
 
 interface TrackedEntry { readonly path: string; readonly mode: string; readonly object: string }
 
-async function prepare(repoRoot: string, entryRoot: string, candidate: string) {
+async function prepare(entryRoot: string, candidate: string, packPath: string, signal: AbortSignal) {
   const checkout = join(entryRoot, 'checkout');
   const objectFormat = candidate.length === 64 ? 'sha256' : 'sha1';
   await mkdir(checkout);
   await git(checkout, 'init', '--quiet', '--template=', '--object-format=' + objectFormat);
-  const packPath = join(entryRoot, 'objects.pack');
-  const file = await open(packPath, 'wx+', 0o600);
-  try {
-    await pack(repoRoot, ['pack-objects', '--stdout', '--revs', '--no-reuse-delta'], candidate, file.fd);
-  } finally { await file.close(); }
   const packed = await open(packPath, 'r');
-  try { await pack(checkout, ['index-pack', '--stdin'], packed.fd, 'ignore'); }
-  finally { await packed.close(); await unlink(packPath); }
+  try { await pack(checkout, ['index-pack', '--stdin'], packed.fd, 'ignore', signal); }
+  finally { await packed.close(); }
   await git(checkout, '-c', 'core.autocrlf=false', 'checkout', '--detach', '--quiet', candidate);
   const index = await git(checkout, 'ls-files', '--stage', '-z');
   const indexFlags = await git(checkout, 'ls-files', '-v', '-z');
@@ -67,6 +69,7 @@ async function prepare(repoRoot: string, entryRoot: string, candidate: string) {
   if (!Buffer.from(decoded).equals(index)) throw new Error('verification_checkout_invalid_path');
   const tracked: TrackedEntry[] = decoded.split('\0').filter(Boolean).map(value => {
     const match = /^(100644|100755|120000) ([a-f0-9]+) 0\t([\s\S]+)$/u.exec(value);
+    if (value.startsWith('160000 ')) throw new Error('verification_checkout_submodule');
     if (!match || isAbsolute(match[3]!) || match[3]!.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')) {
       throw new Error('verification_checkout_unsupported_entry');
     }
@@ -103,8 +106,12 @@ async function prepare(repoRoot: string, entryRoot: string, candidate: string) {
       return true;
     } catch { return false; }
   }
-  if (!await unchanged()) throw new Error('verification_checkout_not_exact');
+  if (!await unchanged()) throw new Error('verification_checkout_transformed');
   return { checkout, unchanged };
+}
+
+async function gitDirectory(repoRoot: string) {
+  return realpath((await git(repoRoot, 'rev-parse', '--absolute-git-dir')).toString().trim());
 }
 
 async function scratchFor(repoRoot: string) {
@@ -127,19 +134,11 @@ function safeTail(tail: Buffer): string {
   return bytes.subarray(start).toString('utf8');
 }
 
-function group(pid: number | undefined, signal: NodeJS.Signals | 0): boolean {
-  if (pid === undefined) return false;
-  try { process.kill(-pid, signal); return true; }
-  catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
-}
-
 async function runPhase(input: {
-  command: string; timeoutSeconds: number; cwd: string; env: NodeJS.ProcessEnv; signal: AbortSignal; file: number
+  command: string; timeoutSeconds: number; cwd: string; env: NodeJS.ProcessEnv; signal: AbortSignal; file: number; lease: VerificationLease
 }) {
   const start = performance.now();
-  const child = spawn('/bin/sh', ['-c', input.command], {
-    cwd: input.cwd, env: input.env, detached: true, stdio: ['ignore', 'pipe', 'pipe']
-  });
+  const child = input.lease.launch('/bin/sh', ['-c', input.command], { cwd: input.cwd, env: input.env });
   let termination: VerificationPhaseEvidence['termination'];
   let grace: NodeJS.Timeout | undefined;
   let pipeDeadline: NodeJS.Timeout | undefined;
@@ -218,20 +217,28 @@ export function createNativeVerification(toolchainPath: string): VerificationExe
       if (input.declaration.some(entry => entry.platform !== undefined && entry.platform !== platform.data)) return blocked('verification_platform_mismatch');
       const root = await scratchFor(input.repoRoot).catch(() => undefined);
       if (!root) return blocked('verification_scratch_unavailable');
-      const lease = join(root, 'verification-active');
-      try { await mkdir(lease, { mode: 0o700 }); }
-      catch (error) {
-        return (error as NodeJS.ErrnoException).code === 'EEXIST'
-          ? blocked('verification_process_state_unknown', true) : blocked('verification_scratch_unavailable');
-      }
+      const admin = await gitDirectory(input.repoRoot).catch(() => undefined);
+      if (!admin) return blocked('verification_workspace_unavailable');
+      let lease: VerificationLease | undefined;
+      try { lease = VerificationLease.acquire(join(admin, verificationLeaseName)); }
+      catch { return blocked('verification_scratch_unavailable'); }
+      if (!lease) return blocked('verification_process_state_unknown', true);
       let hold = false;
+      let packRoot: string | undefined;
       try {
+        if (input.signal.aborted) return { outcome: 'canceled', phases };
+        packRoot = await mkdtemp(join(root, 'verification-pack-'));
+        const packPath = join(packRoot, 'objects.pack');
+        const candidate = fullGitSha.parse(input.candidateSha);
+        const file = await open(packPath, 'wx', 0o600);
+        try { await pack(input.repoRoot, ['pack-objects', '--stdout', '--revs'], candidate, file.fd, input.signal); }
+        finally { await file.close(); }
         for (const [index, entry] of input.declaration.entries()) {
           if (input.signal.aborted) return { outcome: 'canceled', phases };
           if (!await input.authorize()) return blocked('verification_executor_unavailable');
           const entryRoot = await mkdtemp(join(root, 'verification-entry-'));
           try {
-            const prepared = await prepare(input.repoRoot, entryRoot, fullGitSha.parse(input.candidateSha));
+            const prepared = await prepare(entryRoot, candidate, packPath, input.signal);
             const env = {
               PATH: path, HOME: join(entryRoot, 'home'), TMPDIR: join(entryRoot, 'tmp'),
               XDG_CACHE_HOME: join(entryRoot, 'cache'), GIT_TERMINAL_PROMPT: '0'
@@ -256,8 +263,9 @@ export function createNativeVerification(toolchainPath: string): VerificationExe
                     return blocked('verification_executor_unavailable');
                   }
                 }
-                result = await runPhase({ ...declaration, cwd: prepared.checkout, env, signal: input.signal, file: fd });
+                result = await runPhase({ ...declaration, cwd: prepared.checkout, env, signal: input.signal, file: fd, lease });
                 hold = result.hold;
+                if (!hold) lease.clearGroup();
                 try { fsyncSync(fd); } catch { return blocked('verification_log_unavailable', hold); }
               } finally { closeSync(fd); }
               if (result.writeFailed) return blocked('verification_log_unavailable', hold);
@@ -277,19 +285,20 @@ export function createNativeVerification(toolchainPath: string): VerificationExe
           } finally { if (!hold) await rm(entryRoot, { recursive: true, force: true }); }
         }
         return { outcome: 'passed', phases };
-      } catch {
-        return blocked('verification_checkout_or_log_unavailable', hold);
+      } catch (error) {
+        if (input.signal.aborted) return { outcome: 'canceled', phases, hold };
+        const code = error instanceof Error ? error.message : '';
+        return blocked(['verification_checkout_submodule', 'verification_checkout_transformed'].includes(code)
+          ? code : 'verification_checkout_or_log_unavailable', hold);
       } finally {
-        if (!hold) await rm(lease, { recursive: true, force: true });
+        try { if (packRoot) await rm(packRoot, { recursive: true, force: true }); }
+        finally { lease.release(hold); }
       }
     },
     async workspaceHeld(repoRoot) {
       try {
-        await lstat(join(await scratchFor(repoRoot), 'verification-active'));
-        return true;
-      } catch (error) {
-        return !['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '');
-      }
+        return verificationLeaseHeld(join(await gitDirectory(repoRoot), verificationLeaseName));
+      } catch { return false; }
     },
     async readLog(repoRoot, logKey) {
       if (!/^[a-f0-9-]{36}$/u.test(logKey)) return null;
