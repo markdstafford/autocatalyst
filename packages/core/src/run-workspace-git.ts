@@ -73,6 +73,8 @@ export interface GetChangedFilesInput {
 
 export interface RunWorkspaceGitPort {
   commitFiles(input: RunWorkspaceCommitFilesInput): Promise<RunWorkspaceCommitResult>;
+  /** Read committed HEAD only if the worktree has no pending changes. */
+  readCleanHead?(workspaceRepoRoot: string): Promise<string | null>;
   captureCheckpointRef(input: CaptureCheckpointRefInput): Promise<CaptureCheckpointRefResult>;
   readFileAtRef(input: ReadFileAtRefInput): Promise<string | null>;
   listFilesAtRef(input: ListFilesAtRefInput): Promise<readonly string[]>;

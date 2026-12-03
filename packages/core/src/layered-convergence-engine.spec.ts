@@ -1583,6 +1583,37 @@ describe('createLayeredConvergenceEngine — open human implementation feedback'
     expect(await feedback.findById(prior.id)).toEqual(prior);
   });
 
+  it('does not persist or settle revision verification when HEAD changes after review', async () => {
+    const prior = resumedReviewerFeedback('historical');
+    const feedback = new FullFeedbackRepo();
+    feedback.seed(prior);
+    const readCleanHead = vi.fn().mockResolvedValueOnce('sha_1').mockResolvedValueOnce('changed');
+    const runSteps = new StubRunStepRepo();
+    const engine = createLayeredConvergenceEngine({
+      dispatcher: new ScriptedDispatcher([
+        implResultAdvance(1, 'build', [{ feedbackId: prior.id, disposition: 'fixed', summary: 'Added input validation.' }]),
+        reviewerResultDispatch(1, 'build', {
+          status: 'satisfied',
+          verifiedRevisionFindings: [{ feedbackId: prior.id, verification: 'fixed', reason: 'Checked the empty input test.' }]
+        })
+      ]),
+      git: Object.assign(new StubGit(), { readCleanHead }),
+      feedback, runSteps, routing: makeRouting(true), getPolicy: () => policyOf('build_only')
+    });
+    const result = await engine.run({
+      runId: fakeRun.id, run: fakeRun, tenant: fakeRun.tenant, runStep: fakeRunStep, workspace,
+      stepDefinition: stepDefBoth, workflow: fakeWorkflow,
+      revisionReviewerFindings: new Map([[prior.id, {
+        feedbackId: prior.id, title: prior.title, body: prior.body, severity: 'blocker'
+      }]])
+    });
+    expect(result.workResult).toEqual({ directive: 'fail', reason: 'reviewer_feedback_settlement_failed' });
+    expect(readCleanHead).toHaveBeenCalledTimes(2);
+    expect(runSteps.checkpoints).toHaveLength(1); // Round snapshot only; no settlement receipt.
+    expect(runSteps.checkpoints[0]?.checkpointResult).not.toHaveProperty('revisionSettlement');
+    expect(await feedback.findById(prior.id)).toEqual(prior);
+  });
+
   it.each(['wont_fix', 'addressed', 'write error'] as const)(
     'does not overwrite a competing status, or advance with an unsettled finding (%s)',
     async (scenario) => {

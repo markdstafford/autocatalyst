@@ -245,6 +245,23 @@ describe('discriminated union branch constraints (INIT-2)', () => {
       expect(reviewerResultSchema.safeParse({ status: 'findings', findings: [] }).success).toBe(false);
       expect(reviewerResultSchema.safeParse({ status: 'satisfied', findings: [{ title: 'Bad', body: 'Bad', severity: 'blocker' }] }).success).toBe(false);
     });
+
+    it('projects optional ID-specific verification for implementation reviewers, not spec reviewers', () => {
+      for (const target of ['openai_agents_output_type', 'claude_output_format'] as const) {
+        const schemaId = 'autocatalyst.reviewer_result.v1';
+        const schema = reviewerResultSchema;
+        expect(projectStepResultSchemaForProvider({ schemaId, schema, target, step: 'implementation.build' }).schema)
+          .toHaveProperty('properties.verifiedRevisionFindings');
+        expect(projectStepResultSchemaForProvider({ schemaId, schema, target, step: 'spec.author' }).schema)
+          .not.toHaveProperty('properties.verifiedRevisionFindings');
+      }
+      const verified = { feedbackId: 'old', verification: 'not_applicable', reason: 'The affected handler was removed.' };
+      expect(reviewerResultSchema.parse({ status: 'satisfied', verifiedRevisionFindings: [verified] }))
+        .toMatchObject({ verifiedRevisionFindings: [verified] });
+      expect(reviewerResultSchema.safeParse({
+        status: 'satisfied', verifiedRevisionFindings: [{ ...verified, reason: '  ' }]
+      }).success).toBe(false);
+    });
   });
 
   describe('autocatalyst.implementer_dispositions.v1', () => {

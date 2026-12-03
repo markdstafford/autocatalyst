@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -27,6 +27,7 @@ import {
   runListResponseSchema,
   runReplyResponseSchema,
   runSchema,
+  type Principal,
   runSpecResponseSchema,
   runStepListResponseSchema,
   type RunnerEvent
@@ -66,8 +67,10 @@ import {
   migrateSqliteDatabase,
   SqliteSecretStore
 } from '@autocatalyst/persistence';
+import { provisionWorkspace } from '@autocatalyst/execution';
 
 import { createFakeLaunchHarness } from './fake/launch-harness.js';
+import { createRunWorkspaceGitPort } from './run-workspace-git-port.js';
 import { createControlPlaneServer, startControlPlaneServer } from './server.js';
 
 const BEARER_TOKEN = 'integration-token';
@@ -3840,6 +3843,184 @@ async function seedRunAtImplementationBuild(
 }
 
 describe('run replies integration', () => {
+  it.each(['recover', 'block'] as const)('reconciles historical reviewer findings on a gate revision: %s', async (scenario) => {
+    await withTempDatabasePath(async databasePath => {
+      const root = dirname(databasePath);
+      const upstream = await createLocalGitRepository(root);
+      const roots = { reposRoot: join(root, 'repos'), workspacesRoot: join(root, 'workspaces') };
+      await Promise.all(Object.values(roots).map(dir => mkdir(dir, { recursive: true })));
+      const { projectId } = await seedFeatureProject({ databasePath, repoUrl: `file://${upstream}` });
+      const { runId } = await seedRunAtImplementationBuild(databasePath, projectId);
+      const database = createSqliteDatabase({ path: databasePath });
+      const { feedback, runSteps, runs, projects, runWorkspaceMetadata } = createDrizzleDomainRepositories(database);
+      const owner = hardcodedDevelopmentPrincipal;
+      const tenant = owner.tenantId;
+      const timestamp = new Date().toISOString();
+      const author = { kind: 'model', id: 'legacy-reviewer', tenantId: tenant } as const;
+      const workspace = await provisionWorkspace({
+        runId, runKind: 'bug', topicSlug: 'reply-awaiting-input-topic', shortRunId: runId.replace(/^run_/, '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8),
+        project: (await projects.findById(projectId))!, defaultBranch: 'main', roots
+      });
+      if (workspace.shape !== 'two_roots') throw new Error('Expected a Git workspace.');
+      await runWorkspaceMetadata.upsert({
+        runId, workspaceHandle: workspace.branchName, workspaceRepoRoot: workspace.repoRoot,
+        provisionedBaseRef: workspace.provisionedBaseRef, createdAt: timestamp
+      });
+      for (const [key, value] of [['user.email', 'test@example.test'], ['user.name', 'Integration Test']]) {
+        await execFileAsync('git', ['config', key!, value!], { cwd: workspace.repoRoot });
+      }
+      const git = createRunWorkspaceGitPort({ workspacesRoot: roots.workspacesRoot });
+      const issue = (title: string, status: 'open' | 'addressed', principal: Principal = author) =>
+        feedback.create({
+          runId, owner, tenant, title, body: `Original concern: ${title}.`, target: 'implementation', status,
+          thread: [{ id: randomUUID(), author: principal, body: title, createdAt: timestamp }]
+        });
+      const missing = await issue('Missing input guard', 'open');
+      const obsolete = await issue('Obsolete compatibility branch', 'addressed');
+      const unrelated = scenario === 'block' ? await issue('Unrelated model comment', 'addressed') : undefined;
+      const human = scenario === 'block' ? await issue('Human comment', 'addressed', owner) : undefined;
+      const deterministic = scenario === 'block' ? await issue('Deterministic drift', 'open', { kind: 'system', id: 'system', tenantId: tenant }) : undefined;
+      // Reproduce a legacy build which recorded findings in several rounds but did not
+      // settle them before the guide and gate.
+      await runs.recordRunStepTransition({
+        runId, expectedStep: 'implementation.build', currentStep: 'implementation.testing_guide', terminal: false,
+        runStep: { phase: 'implementation', step: 'implementation.testing_guide', role: 'none', startedAt: timestamp, endedAt: null, durationMs: null },
+        checkpointResult: {
+          kind: 'convergence_review', step: 'implementation.build', maxRounds: 3, routing: { distinct: true },
+          outcome: 'converged', openFeedbackIds: [], lastPositions: {},
+          rounds: [
+            [missing, ...(deterministic ? [deterministic] : [])], [obsolete], []
+          ].map((items, i) => ({
+            round: i + 1, changedFileCount: 0, altitude: 'build', outcome: items.length ? 'continue' : 'converged',
+            dispositions: [],
+            findings: items.map(item => ({
+              feedbackId: item.id, title: item.title, body: item.body, severity: 'blocker', blocking: true,
+              source: item === deterministic ? 'build_drift' : 'reviewer', signature: item.id
+            }))
+          }))
+        }
+      });
+      let pass = 1;
+      const update = feedback.updateStatusAndAppendThread.bind(feedback);
+      const failure = scenario === 'recover' ? vi.spyOn(feedback, 'updateStatusAndAppendThread') : undefined;
+      if (failure) {
+        failure.mockImplementation(async input => {
+          if (input.feedbackId === obsolete.id) throw new Error('Settlement interrupted after first write.');
+          return update(input);
+        });
+      }
+      const verifiedFix = { feedbackId: missing.id, verification: 'fixed', reason: 'Tests exercise the input guard.' } as const;
+      const verifiedObsolete = { feedbackId: obsolete.id, verification: 'not_applicable', reason: 'The compatibility branch is gone.' } as const;
+      const runRole = vi.fn<Parameters<typeof createLayeredConvergenceEngine>[0]['dispatcher']['runRole']>(async input => {
+        const workResult = { directive: 'advance' } as const;
+        if (input.role === 'implementer') {
+          expect(input.reviewContext?.revisionFindings?.map(finding => finding.feedbackId).sort())
+            .toEqual([missing.id, obsolete.id].sort());
+          await writeFile(join(workspace.repoRoot, 'input.ts'), `// revision ${pass}\n`);
+          return { workResult, dispositions: scenario === 'block' && pass === 1 ? [] : [
+            { feedbackId: missing.id, disposition: 'fixed', summary: 'Validated the guard in input.ts.' },
+            { feedbackId: obsolete.id, disposition: 'declined', reason: 'The legacy branch may be gone.' }
+          ] };
+        }
+        const candidate = await git.readHead(workspace.repoRoot);
+        expect(input.reviewContext?.revisionReview).toMatchObject({ candidateSha: candidate });
+        if (scenario === 'block' && pass === 1) return { workResult, reviewerResult: { status: 'satisfied' } };
+        expect(input.reviewContext?.revisionReview?.findings).toEqual(expect.arrayContaining([
+          expect.objectContaining({ feedbackId: missing.id, disposition: expect.objectContaining({ summary: 'Validated the guard in input.ts.' }) })
+        ]));
+        if (scenario === 'block') return { workResult, reviewerResult: {
+          status: 'findings',
+          findings: [{ externalId: missing.id, title: 'Input is not always guarded', body: 'A retry bypasses the check.', severity: 'info' }],
+          verifiedRevisionFindings: [verifiedFix, { ...verifiedObsolete, feedbackId: unrelated!.id }]
+        } };
+        return { workResult, reviewerResult: { status: 'satisfied', verifiedRevisionFindings: [verifiedFix, verifiedObsolete] } };
+      });
+      const start = (onControlPlaneReady?: (service: ControlPlaneService) => void) => {
+        const route = (role: string) => ({ profileId: role, profile: { model: { provider: 'test', model: role } } });
+        const engine = createLayeredConvergenceEngine({
+          feedback, runSteps, dispatcher: { runRole },
+          routing: {
+            resolveAgentRoute: vi.fn(), resolveDirectRoute: vi.fn(),
+            resolveDistinctAgentRoutes: vi.fn().mockResolvedValue({
+              resolutionsByRole: { implementer: route('implementer'), reviewer: route('reviewer') }
+            })
+          },
+          git
+        });
+        return createControlPlaneServer({
+          databasePath, bearerToken: BEARER_TOKEN, masterSecret: MASTER_SECRET, workspaceRoots: roots,
+          ...(onControlPlaneReady ? { onControlPlaneReady } : {}),
+          convergenceEngine: engine,
+          unitOfWork: { run: async ({ run }) => run.currentStep === 'implementation.testing_guide'
+            ? { directive: 'advance', result: { instructions: 'Verify the revision.', items: [{ text: 'Check input handling.' }] } }
+            : { directive: 'advance' } }
+        });
+      };
+      let service: ControlPlaneService | undefined;
+      let app = await start(value => { service = value; });
+      const headers = { authorization: `Bearer ${BEARER_TOKEN}` };
+      const url = `/v1/runs/${runId}`;
+      const post = (path: string, payload: object) => app.inject({ method: 'POST', url: `${url}/${path}`, payload, headers });
+      const waitFor = (step: string) => vi.waitFor(async () => expect((await runs.findById(runId))?.currentStep).toBe(step));
+      try {
+        await service!.tick({ principal: owner, tenant, runId });
+        await waitFor('implementation.human_review');
+        expect((await post('replies', { kind: 'request_changes' })).statusCode).toBe(200);
+        if (scenario === 'recover') {
+          await waitFor('failed');
+          expect((await runs.findById(runId))?.failureReason).toBe('reviewer_feedback_settlement_failed');
+          const firstResolution = await feedback.findById(missing.id);
+          expect(firstResolution).toMatchObject({ status: 'resolved' });
+          expect((await feedback.findById(obsolete.id))?.status).toBe('addressed');
+          failure!.mockRestore();
+          await app.close();
+          app = await start();
+          expect((await post('recover', { mode: 'resume' })).statusCode).toBe(200);
+          await waitFor('implementation.human_review');
+          expect(runRole).toHaveBeenCalledTimes(2);
+          expect(await feedback.findById(missing.id)).toEqual(firstResolution);
+          const candidate = await git.readHead(workspace.repoRoot);
+          for (const [item, reason] of [[missing, verifiedFix.reason], [obsolete, verifiedObsolete.reason]] as const) {
+            const row = await feedback.findById(item.id);
+            expect(row?.status).toBe('resolved');
+            expect(row?.thread.map(entry => entry.author.kind)).toEqual(['model', 'system']);
+            expect(row?.thread[1]?.body).toContain(candidate);
+            expect(row?.thread[1]?.body).toContain(reason);
+          }
+          expect((await post('replies', { kind: 'approve' })).statusCode).toBe(200);
+        } else {
+          const blockers = [missing, obsolete, unrelated!, deterministic!];
+          for (let revision = 1; revision <= 2; revision++) {
+            await waitFor('implementation.human_review');
+            const approval = await post('replies', { kind: 'approve' });
+            expect(approval.statusCode).toBe(409);
+            expect(approval.json().error.details).toMatchObject({
+              code: 'feedback_gate_blocked', blockingFeedbackIds: expect.arrayContaining(blockers.map(item => item.id))
+            });
+            for (const row of blockers) expect(await feedback.findById(row.id)).toEqual(row);
+            expect((await feedback.findById(human!.id))?.status).toBe('resolved'); // Existing approver confirmation.
+            if (revision === 1) {
+              pass++;
+              expect((await post('replies', { kind: 'request_changes' })).statusCode).toBe(200);
+            }
+          }
+          const guide = (await app.inject({ method: 'GET', url: `${url}/testing-guide`, headers })).json();
+          const id = guide.items[0].id;
+          expect((await app.inject({
+            method: 'PUT', url: `${url}/testing-guide/results`, headers,
+            payload: { guideRevision: guide.revision, items: [{ id, outcome: 'failed', note: 'Input still fails.' }] }
+          })).statusCode).toBe(200);
+          const approval = await post('replies', { kind: 'approve' });
+          expect(approval.statusCode).toBe(409);
+          expect(approval.json().error.details).toMatchObject({ code: 'failed_test_items', failedItemIds: [id] });
+        }
+      } finally {
+        await app.close();
+        database.close();
+      }
+    });
+  });
+
   it('does not let the approver close an unrelated model finding at implementation review', async () => {
     await withTempDatabasePath(async (databasePath) => {
       const { runId } = await seedRunAtImplementationHumanReview(databasePath);

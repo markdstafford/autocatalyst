@@ -59,7 +59,8 @@ import { validatePullRequestFinalizeResult } from './pr-finalize-result-validati
 import {
   ConvergenceCheckpointError,
   buildConvergenceEscalationPause,
-  collectResumedReviewerFeedbackIds,
+  collectBuildReviewerHistory,
+  implementationRevisionMarker,
   getConvergenceEscalationPause
 } from './convergence-checkpoint.js';
 
@@ -897,7 +898,8 @@ export class DefaultOrchestrator implements Orchestrator {
       : undefined;
 
     const origin = input.origin ?? 'runner';
-    const checkpoint = input.checkpointResult;
+    const checkpoint = fromStep === 'implementation.human_review' && input.directive === 'revise' &&
+      origin === 'human' && input.principal?.kind === 'human' ? implementationRevisionMarker : input.checkpointResult;
     if (origin === 'system' && (fromStep === 'pr.finalize' || fromStep === 'pr.open') &&
         checkpoint !== null && typeof checkpoint === 'object' && !Array.isArray(checkpoint) &&
         'kind' in checkpoint && checkpoint.kind === 'publication_stop' && 'code' in checkpoint) {
@@ -1004,7 +1006,7 @@ export class DefaultOrchestrator implements Orchestrator {
         ...(docsTransition === undefined ? {} : { docsTransition }),
         ...(input.refreshPublication ? { refreshPublication: true } : {}),
         ...(input.publicationProvenance !== undefined ? { publicationProvenance: input.publicationProvenance } : {}),
-        ...(input.checkpointResult !== undefined ? { checkpointResult: input.checkpointResult } : {}),
+        ...(checkpoint !== undefined ? { checkpointResult: checkpoint } : {}),
         ...(input.destinationCheckpointResult !== undefined ? { destinationCheckpointResult: input.destinationCheckpointResult } : {}),
         ...(normalizedFailureReason !== undefined ? { reason: normalizedFailureReason } : {}),
         ...(this.#clock !== undefined ? { clock: this.#clock } : {})
@@ -1315,6 +1317,7 @@ export class DefaultOrchestrator implements Orchestrator {
       const resolvedWorkspace = this.#resolveWorkspaceContext !== undefined
         ? await this.#resolveWorkspaceContext({ runId: input.runId }).catch(() => undefined)
         : undefined;
+      const reviewerHistory = collectBuildReviewerHistory(runStep, runSteps.filter(step => !repairOutcomes.has(step.id)));
       const result = await convergenceEngine.run({
         runId: input.runId,
         run,
@@ -1325,7 +1328,9 @@ export class DefaultOrchestrator implements Orchestrator {
         commitResult: commit,
         signal,
         stillOwns: () => this.#dispatchSourceMatches(source),
-        resumedReviewerFeedbackIds: collectResumedReviewerFeedbackIds(runStep, runSteps.filter(step => !repairOutcomes.has(step.id))),
+        resumedReviewerFeedbackIds: [...reviewerHistory.resumed],
+        revisionReviewerFindings: reviewerHistory.revisionFindings,
+        ...(reviewerHistory.settlementCheckpoint ? { retryRevisionSettlement: reviewerHistory.settlementCheckpoint } : {}),
         ...(() => {
           for (const prior of [...runSteps].reverse()) {
             if (prior.id === runStep.id || prior.step !== 'implementation.build') continue;
@@ -2632,6 +2637,8 @@ export class DefaultOrchestrator implements Orchestrator {
       throw new OrchestratorError('invalid_transition', `Reply not supported for step '${input.run.currentStep}'.`);
     }
     const target = getHumanReviewGateFeedbackTarget(input.run.currentStep);
+    const canRequestChangesOver = (item: Feedback) => item.target === target && item.tenant === input.tenant &&
+      (item.status === 'open' || (target === 'implementation' && item.status === 'addressed' && item.thread[0]?.author.kind === 'model'));
 
     const results = this.#testResults;
     const guides = this.#testingGuides;
@@ -2666,8 +2673,8 @@ export class DefaultOrchestrator implements Orchestrator {
     if (gate && guide && pass && input.request.kind !== 'approve') {
       const deps = this.#feedbackLifecycleDependencies;
       if (input.request.kind === 'request_changes' && failedItemIds.length === 0 &&
-          !(await deps.feedback.listByRun(input.runId)).some(item => item.target === 'implementation' && item.status === 'open')) {
-        throw new OrchestratorError('invalid_transition', 'There is no open implementation feedback and no failed check.', {
+          !(await deps.feedback.listByRun(input.runId)).some(canRequestChangesOver)) {
+        throw new OrchestratorError('invalid_transition', 'There is no blocking implementation feedback to revise and no failed check.', {
           details: { code: 'request_changes_conflict' }
         });
       }
@@ -2699,16 +2706,15 @@ export class DefaultOrchestrator implements Orchestrator {
 
     if (input.request.kind === 'request_changes') {
       // Request changes operates over feedback already raised; it creates no item. It applies the
-      // revise directive at a human-review gate (spec or implementation) when at least one open
-      // feedback item exists for that gate's target. When no open feedback exists for the target,
-      // it is a conflict (mapped to 409), matching other inapplicable replies. The target is
-      // resolved per gate step by getHumanReviewGateFeedbackTarget above.
+      // revise directive over existing feedback. An addressed model finding still blocks
+      // implementation approval, so allow another revision even if no item is open.
       const items = await this.#feedbackLifecycleDependencies.feedback.listByRun(input.run.id);
-      const openForTarget = items.filter((item) => item.target === target && item.status === 'open');
-      if (openForTarget.length === 0) {
+      if (!items.some(canRequestChangesOver)) {
         throw new OrchestratorError(
           'invalid_transition',
-          `No open feedback exists for '${target}'; raise feedback before requesting changes.`,
+          target === 'implementation'
+            ? 'No blocking feedback is eligible for an implementation revision; raise feedback before requesting changes.'
+            : `No open feedback exists for '${target}'; raise feedback before requesting changes.`,
           { details: { code: 'request_changes_conflict' } }
         );
       }

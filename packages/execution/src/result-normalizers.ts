@@ -232,28 +232,26 @@ export const reviewerNullFindingsNormalizer: ResultNormalizer = {
   normalize(input) {
     if (input.schemaId !== REVIEWER_RESULT_SCHEMA_ID) return { status: 'unchanged' };
     if (!isPlainObject(input.candidate)) return { status: 'unchanged' };
-    if (Object.prototype.hasOwnProperty.call(input.candidate, 'findings') && input.candidate['findings'] === null) {
-      const { findings: _discarded, ...rest } = input.candidate;
-      return {
-        status: 'changed',
-        candidate: rest,
-        message: 'Stripped null findings from reviewer result.'
-      };
-    }
-
-    if (!Array.isArray(input.candidate['findings'])) return { status: 'unchanged' };
+    const candidate = { ...input.candidate };
     let changed = false;
-    const findings = input.candidate['findings'].map((finding) => {
-      if (!isPlainObject(finding) || finding['externalId'] !== null) return finding;
-      const { externalId: _discarded, ...rest } = finding;
+    for (const key of ['findings', 'verifiedRevisionFindings']) {
+      if (candidate[key] !== null) continue;
+      delete candidate[key];
       changed = true;
-      return rest;
-    });
+    }
+    if (Array.isArray(candidate['findings'])) {
+      candidate['findings'] = candidate['findings'].map((finding) => {
+        if (!isPlainObject(finding) || finding['externalId'] !== null) return finding;
+        const { externalId: _discarded, ...rest } = finding;
+        changed = true;
+        return rest;
+      });
+    }
     if (!changed) return { status: 'unchanged' };
     return {
       status: 'changed',
-      candidate: { ...input.candidate, findings },
-      message: 'Stripped null optional fields from reviewer findings: findings[].externalId.'
+      candidate,
+      message: 'Stripped null optional fields from reviewer result.'
     };
   }
 };

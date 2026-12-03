@@ -216,6 +216,9 @@ export interface ConvergenceEngineInput {
   readonly priorCheckpoint?: ConvergenceCheckpoint;
   /** Host-derived settlement evidence from answered build escalation pauses, not prompt history. */
   readonly resumedReviewerFeedbackIds?: readonly string[];
+  /** Historical reviewer findings beyond a human-gate revision; never automatic settlement authority. */
+  readonly revisionReviewerFindings?: ReadonlyMap<string, ReviewerFindingContext>;
+  readonly retryRevisionSettlement?: ConvergenceCheckpoint;
   readonly stillOwns?: () => Promise<boolean>;
 }
 

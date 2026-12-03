@@ -17,7 +17,7 @@ superseded_by: null
 
 ## Reviewer feedback lifecycle (same engine)
 **Decision:** A regular build resolves reviewer findings from its own rounds and its contiguous guidance and recovery chain only after all altitudes converge.
-**Rationale:** Both `open` and `addressed` block approval. Answered pauses and direct build recovery preserve the chain across redispatch. Abandoned pauses, `request_changes` after human review, and start-over recovery do not carry settlement evidence into a new build.
+**Rationale:** Both `open` and `addressed` block approval. Answered pauses and direct build recovery preserve the chain across redispatch. A human-gate revision starts a separate settlement scope (see [implementation-revision-reviewer-feedback](implementation-revision-reviewer-feedback.md)); it never carries automatic settlement authority across the gate. Abandoned pauses and start-over are not links.
 **Constraints:** Use reviewer IDs from persisted rounds, not the latest blocker list or prompt history. Check run, tenant, target, and model originator. Compare-and-set status with a system thread entry under the dispatch guard. If settlement fails and a finding still blocks, fail rather than enter the gate. Exclude CI repair outcome occurrences and leave deterministic finding paths unchanged. Do not backfill runs already at the gate.
 **Rejected:** Sweeping model-authored feedback across the run — that would silently close unrelated findings. Closing on escalation — guidance has not settled the disagreement. Letting a human close model-authored implementation findings via PATCH — that would change the gate's originator confirmation policy.
 
