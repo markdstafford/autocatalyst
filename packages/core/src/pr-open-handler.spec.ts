@@ -15,6 +15,7 @@ import type {
   TopicRepository
 } from './domain-repositories.js';
 import type { RunEventPublisher } from './run-events.js';
+import type { PublicationGitPort } from './pr-publication.js';
 import type { ChangedFileEntry, RunWorkspaceGitPort } from './run-workspace-git.js';
 
 const owner: NonModelPrincipal = { id: 'user_1', kind: 'human', tenantId: 'tenant_1', displayName: 'Ada' };
@@ -868,6 +869,196 @@ describe('guarded publication', () => {
     expect(adoption.create).not.toHaveBeenCalled();
     expect(adoption.applyDirective).toHaveBeenCalledWith(expect.objectContaining({
       publicationProvenance: { pullRequestId: 'pr_1', headSha }
+    }));
+  });
+});
+
+describe('guarded re-finalization without Docs', () => {
+  const oldHead = 'a'.repeat(40);
+  const targetSha = 'b'.repeat(40);
+  const newHead = 'c'.repeat(40);
+  const otherHead = 'd'.repeat(40);
+
+  function fixture(input: { candidate?: string; target?: string; published?: string | null; local?: Partial<PullRequest> } = {}) {
+    const pr = makePullRequest(input.local);
+    const candidate = input.candidate ?? newHead;
+    const target = input.target ?? targetSha;
+    const receipt = (headSha: string) => ({
+      kind: 'publication_push_receipt', runId: pr.runId, repository: 'example/demo', branch: 'feature/run_1', headSha
+    });
+    const current = makeRunStep({ id: 'step_open', step: 'pr.open', occurrence: { index: 6, attempt: 3 } });
+    const steps = [
+      makeRunStep({ id: 'old_open', step: 'pr.open', endedAt: timestamp, occurrence: { index: 1, attempt: 1 },
+        checkpointResult: { kind: 'pull_request_open', receipt: receipt(oldHead) } }),
+      makeRunStep({ id: 'old_gate', step: 'pr.human_review', endedAt: timestamp, occurrence: { index: 2, attempt: 1 } }),
+      makeRunStep({ id: 'step_fin', endedAt: timestamp, occurrence: { index: 5, attempt: 3 },
+        checkpointResult: { ...finalizeCheckpoint, attestation: {
+          repository: 'example/demo', branch: 'feature/run_1', base: 'main', targetSha: target,
+          reviewedSha: candidate, publishSha: candidate
+        } } }),
+      current
+    ];
+    const facts: CodeHostPullRequestFacts = {
+      number: 42, url: 'https://github.com/example/demo/pull/42', provider: 'github', state: 'open',
+      branch: 'feature/run_1', baseBranch: 'main', headRepository: 'example/demo', headSha: oldHead
+    };
+    const remote = { head: oldHead, facts };
+    const seam = makeDeps({
+      existingPullRequest: pr, runSteps: steps, readBehavior: async () => remote.facts
+    });
+    const pushCandidate = vi.fn<PublicationGitPort['pushCandidate']>(async (_workspace, sha, expected, authorize) => {
+      if (expected !== remote.head || !await authorize?.()) return 'unverified';
+      remote.head = sha;
+      remote.facts = { ...remote.facts, headSha: sha };
+      return 'pushed';
+    });
+    const publicationGit = {
+      readTarget: vi.fn(async () => target),
+      readCandidate: vi.fn(async () => candidate),
+      readSource: vi.fn(async () => remote.head),
+      pushCandidate, integrate: vi.fn(), verifyFreeze: vi.fn(), sameTree: vi.fn()
+    };
+    const deps = {
+      ...seam.deps,
+      runs: { ...seam.deps.runs, findLatestOpenRunStep: vi.fn(async () => current) },
+      pullRequests: { ...seam.deps.pullRequests,
+        readPublishedHead: vi.fn(async () => input.published === undefined ? oldHead : input.published) },
+      publicationGit
+    };
+    return { ...seam, deps, publicationGit, pushCandidate, pr, remote, steps, receipt,
+      publish: () => handlePullRequestOpen(pr.runId, pr.tenant, deps) };
+  }
+
+  it('pushes the new attested head to the same PR instead of advancing with its old receipt', async () => {
+    const f = fixture();
+    await f.publish();
+    expect(f.remote.head).toBe(newHead);
+    expect(f.pushCandidate).toHaveBeenCalledExactlyOnceWith(expect.anything(), newHead, oldHead, expect.any(Function));
+    expect(f.create).not.toHaveBeenCalled();
+    expect(f.pullRequestCreate).not.toHaveBeenCalled();
+    expect(f.applyDirective).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      directive: 'advance', expectedStepId: 'step_open',
+      publicationProvenance: { pullRequestId: f.pr.id, expectedHeadSha: oldHead, headSha: newHead }
+    }));
+  });
+
+  it('advances an unchanged verified candidate without pushing or creating', async () => {
+    const f = fixture({ candidate: oldHead });
+    await f.publish();
+    expect(f.pushCandidate).not.toHaveBeenCalled();
+    expect(f.create).not.toHaveBeenCalled();
+    expect(f.applyDirective).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      directive: 'advance', publicationProvenance: { pullRequestId: f.pr.id, expectedHeadSha: oldHead, headSha: oldHead }
+    }));
+  });
+
+  it.each([
+    ['closed provider PR', { state: 'closed' }],
+    ['merged provider PR', { state: 'merged' }],
+    ['wrong number', { number: 99 }],
+    ['wrong URL', { url: 'https://github.com/example/other/pull/42' }],
+    ['wrong head repository', { headRepository: 'other/demo' }],
+    ['wrong source branch', { branch: 'feature/other' }],
+    ['wrong base', { baseBranch: 'develop' }],
+    ['unexpected provider head', { headSha: otherHead }]
+  ] satisfies [string, Partial<CodeHostPullRequestFacts>][])('stops for %s', async (_label, overrides) => {
+    const f = fixture();
+    f.remote.facts = { ...f.remote.facts, ...overrides };
+    await expectStopped(f);
+  });
+
+  it.each([
+    ['closed recorded PR', () => fixture({ local: { state: 'closed' } })],
+    ['missing published marker despite a historical receipt', () => fixture({ published: null })],
+    ['unexpected remote source head', () => {
+      const f = fixture();
+      f.remote.head = otherHead;
+      return f;
+    }],
+    ['exact candidate on the remote without verified push evidence', () => {
+      const f = fixture();
+      f.remote.head = newHead;
+      f.remote.facts = { ...f.remote.facts, headSha: newHead };
+      return f;
+    }]
+  ] as const)('stops for %s', async (_label, makeFixture) => {
+    await expectStopped(makeFixture());
+  });
+
+  async function expectStopped(f: ReturnType<typeof fixture>) {
+    await f.publish();
+    expect(f.pushCandidate).not.toHaveBeenCalled();
+    expect(f.create).not.toHaveBeenCalled();
+    expect(f.applyDirective).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      directive: 'fail', reason: 'pr_publication_push_unverified'
+    }));
+  }
+
+  it.each(['target', 'local candidate'] as const)('refreshes on %s drift without updating the PR', async (drift) => {
+    const f = fixture();
+    (drift === 'target' ? f.publicationGit.readTarget : f.publicationGit.readCandidate).mockResolvedValueOnce(otherHead);
+    await f.publish();
+    expect(f.pushCandidate).not.toHaveBeenCalled();
+    expect(f.create).not.toHaveBeenCalled();
+    expect(f.applyDirective).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      directive: 'revise', refreshPublication: true, expectedStepId: 'step_open',
+      checkpointResult: expect.objectContaining({ refreshCount: 1 })
+    }));
+  });
+
+  it('does not authorize a push if the open occurrence or the published marker has changed', async () => {
+    const staleOccurrence = fixture();
+    staleOccurrence.deps.runs.findLatestOpenRunStep.mockResolvedValueOnce(makeRunStep({ id: 'different_open' }));
+    const staleMarker = fixture();
+    staleMarker.deps.pullRequests.readPublishedHead.mockResolvedValueOnce(oldHead).mockResolvedValueOnce(otherHead);
+    for (const f of [staleOccurrence, staleMarker]) {
+      await f.publish();
+      expect(f.remote.head).toBe(oldHead);
+      expect(f.create).not.toHaveBeenCalled();
+      expect(f.deps.runSteps.updateCheckpoint).not.toHaveBeenCalled();
+      expect(f.applyDirective).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        directive: 'fail', reason: 'pr_publication_push_unverified'
+      }));
+    }
+  });
+
+  it('refreshes after a verified push and uses its receipt as the source lease on the next candidate', async () => {
+    const newTarget = 'e'.repeat(40);
+    const first = fixture();
+    first.publicationGit.readTarget.mockResolvedValueOnce(targetSha).mockResolvedValueOnce(newTarget);
+    await first.publish();
+    expect(first.remote.head).toBe(newHead);
+    expect(first.applyDirective).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      directive: 'revise', refreshPublication: true,
+      checkpointResult: expect.objectContaining({ receipt: first.receipt(newHead), refreshCount: 1 })
+    }));
+
+    const next = fixture({ candidate: otherHead, target: newTarget });
+    next.steps.splice(2, 0, {
+      ...first.steps.at(-1)!, id: 'refresh_stop', endedAt: timestamp, occurrence: { index: 4, attempt: 2 },
+      checkpointResult: first.applyDirective.mock.calls[0]![0].checkpointResult
+    });
+    next.remote.head = newHead;
+    next.remote.facts = { ...next.remote.facts, headSha: newHead };
+    await next.publish();
+    expect(next.pushCandidate).toHaveBeenCalledExactlyOnceWith(expect.anything(), otherHead, newHead, expect.any(Function));
+    expect(next.applyDirective).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      directive: 'advance', publicationProvenance: { pullRequestId: next.pr.id, expectedHeadSha: oldHead, headSha: otherHead }
+    }));
+  });
+
+  it.each(['live', 'earlier'] as const)('recovers an interrupted initial create using a %s push receipt', async (receiptLocation) => {
+    const f = fixture({ published: null });
+    f.remote.head = newHead;
+    f.remote.facts = { ...f.remote.facts, headSha: newHead };
+    f.steps.splice(1, 1); // No review gate was ever opened.
+    const open = receiptLocation === 'live' ? f.steps.at(-1)! : f.steps[0]!;
+    open.checkpointResult = { kind: 'publication_pushed', receipt: f.receipt(newHead) };
+    await f.publish();
+    expect(f.pushCandidate).not.toHaveBeenCalled();
+    expect(f.create).not.toHaveBeenCalled();
+    expect(f.applyDirective).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      directive: 'advance', publicationProvenance: { pullRequestId: f.pr.id, headSha: newHead }
     }));
   });
 });
