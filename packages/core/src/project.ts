@@ -1,3 +1,4 @@
+import { projectVerificationSchema } from '@autocatalyst/api-contract';
 import type {
   CreateProjectRequest,
   NonModelPrincipal,
@@ -170,6 +171,9 @@ export async function createProject(
 ): Promise<Project> {
   const owner = assertNonModelPrincipal(input.principal, 'create');
   const { request } = input;
+  if (request.allowUnsandboxedHostVerification === true && owner.kind !== 'human') {
+    throw new ProjectServiceError('forbidden', 'Only a human operator may enable unsandboxed host verification.');
+  }
 
   await assertCredentialReferencesExist(secretExistence, collectCreateCredentialReferences(request));
 
@@ -197,6 +201,8 @@ export async function createProject(
     issueTrackerSetting: request.issueTrackerSetting ?? null,
     codeHostSetting: request.codeHostSetting ?? null,
     credentialRefs: request.credentialRefs ?? [],
+    ...(request.verification !== undefined ? { verification: request.verification } : {}),
+    ...(request.allowUnsandboxedHostVerification !== undefined ? { allowUnsandboxedHostVerification: request.allowUnsandboxedHostVerification } : {}),
     ...(request.agentSandbox !== undefined ? { agentSandbox: request.agentSandbox } : {})
   });
 }
@@ -233,6 +239,9 @@ export async function updateProject(
 ): Promise<Project | null> {
   const owner = assertNonModelPrincipal(input.principal, 'update');
   const { request } = input;
+  if (request.allowUnsandboxedHostVerification === true && owner.kind !== 'human') {
+    throw new ProjectServiceError('forbidden', 'Only a human operator may enable unsandboxed host verification.');
+  }
 
   // Missing/cross-tenant ids must stay 404. Resolve the project before any credential
   // existence check so an unknown handle on a nonexistent project cannot mask the 404
@@ -245,6 +254,8 @@ export async function updateProject(
   await assertCredentialReferencesExist(secretExistence, collectUpdateCredentialReferences(request));
 
   const update: UpdateProjectInput = {
+    ...(request.verification !== undefined ? { verification: request.verification === null ? null : projectVerificationSchema.parse(request.verification) } : {}),
+    ...(request.allowUnsandboxedHostVerification !== undefined ? { allowUnsandboxedHostVerification: request.allowUnsandboxedHostVerification } : {}),
     ...(request.displayName !== undefined ? { displayName: request.displayName } : {}),
     ...(request.issueTrackerSetting !== undefined ? { issueTrackerSetting: request.issueTrackerSetting } : {}),
     ...(request.codeHostSetting !== undefined ? { codeHostSetting: request.codeHostSetting } : {}),

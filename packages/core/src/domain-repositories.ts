@@ -48,6 +48,8 @@ import type {
  * key is left unchanged.
  */
 export interface UpdateProjectInput {
+  readonly verification?: Project['verification'] | null;
+  readonly allowUnsandboxedHostVerification?: boolean;
   readonly displayName?: string;
   readonly issueTrackerSetting?: Project['issueTrackerSetting'];
   readonly codeHostSetting?: Project['codeHostSetting'];
@@ -67,6 +69,8 @@ export interface ProjectWithAgentSandboxState {
 }
 
 export interface ProjectRepository {
+  /** Invalid stored evidence is not equivalent to an absent declaration. */
+  hasCorruptVerification?(tenant: string, id: string): Promise<boolean>;
   create(input: CreateProjectInput): Promise<Project>;
   /** Global lookup by id, used by orchestrator/workspace resolution. */
   findById(id: string): Promise<Project | null>;
@@ -165,6 +169,7 @@ export class TestingGuidePassConflictError extends Error {
 export interface RecordRunStepTransitionInput {
   readonly expectedStep: string;
   readonly abandonInput?: boolean;
+  readonly docsVerificationSupersession?: true;
   readonly runId: string;
   readonly currentStep: string;
   readonly terminal: boolean;
@@ -195,6 +200,7 @@ export interface RecordRunStepTransitionResult {
 export interface RecoverFailedRunInput {
   readonly runId: string;
   readonly reDispatchStep: string;
+  readonly expectedFailedOccurrenceId?: string;
   readonly runStep: LifecycleRunStepInput;
   readonly destinationCheckpointResult?: JsonValue;
 }

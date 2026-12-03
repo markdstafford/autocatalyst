@@ -53,6 +53,7 @@ export interface ImplementationBuildReviewContext {
     readonly findingCategories?: readonly string[];
   };
   readonly humanGuidance?: string;
+  readonly recoveryDiagnostics?: string;
 }
 
 export interface ImplementationBuildPromptInput {
@@ -87,6 +88,7 @@ export interface ImplementationBuildTaskInputs {
   readonly requiredDispositions?: ImplementationBuildReviewContext['requiredDispositions'];
   readonly previousRoundCount?: number;
   readonly humanGuidance?: string;
+  readonly recoveryDiagnostics?: string;
   readonly outputContract?: {
     readonly schemaId: typeof REVIEWER_RESULT_SCHEMA_ID | typeof IMPLEMENTER_DISPOSITIONS_SCHEMA_ID;
     readonly resultFile: string;
@@ -184,6 +186,7 @@ export function buildImplementationBuildPrompt(input: ImplementationBuildPromptI
         ...input.reviewContext.revisionFindings.map(finding => `  - ${JSON.stringify(finding)}`),
         '- Use their original feedback IDs in your dispositions. For each fix, give a concrete summary (code path, behavior, or test evidence). If a finding no longer applies, explain why. Omitted or declined findings still need independent reviewer verification to be resolved.'
       ] : []),
+      ...(input.reviewContext?.recoveryDiagnostics ? [input.reviewContext.recoveryDiagnostics] : []),
       input.reviewContext?.humanGuidance !== undefined ? `- Human guidance: ${input.reviewContext.humanGuidance}` : '- Human guidance: none supplied.',
       '',
       'Do not write a reviewer verdict. Do not emit a spec-shaped result.',
@@ -205,6 +208,7 @@ export function buildImplementationBuildPrompt(input: ImplementationBuildPromptI
     '- This is a read-only review session. Inspect files and test output; do not modify the workspace.',
     '- Check whether the implementer satisfied the approved spec, required dispositions, altitude contract, and test expectations.',
     '- Do not write patches, do not commit, and do not change files.',
+    ...(input.reviewContext?.recoveryDiagnostics ? [input.reviewContext.recoveryDiagnostics] : []),
     ...(input.reviewContext?.revisionReview ? [
       `- Verify the following earlier findings against committed revision ${input.reviewContext.revisionReview.candidateSha}, not a prior diff or working-tree changes:`,
       ...input.reviewContext.revisionReview.findings.map(finding => `  - ${JSON.stringify(finding)}`),
@@ -251,6 +255,7 @@ export function buildImplementationBuildTaskInputs(input: ImplementationBuildPro
     ...(input.reviewContext?.requiredDispositions !== undefined && input.reviewContext.requiredDispositions.length > 0 ? { requiredDispositions: input.reviewContext.requiredDispositions } : {}),
     ...(input.reviewContext?.previousRounds !== undefined && input.reviewContext.previousRounds.length > 0 ? { previousRoundCount: input.reviewContext.previousRounds.length } : {}),
     ...(input.reviewContext?.humanGuidance !== undefined ? { humanGuidance: input.reviewContext.humanGuidance } : {}),
+    ...(input.reviewContext?.recoveryDiagnostics ? { recoveryDiagnostics: input.reviewContext.recoveryDiagnostics } : {}),
     ...(input.role === 'reviewer'
       ? {
           outputContract: {

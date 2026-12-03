@@ -72,6 +72,7 @@ import {
   nonModelPrincipalSchema,
   principalSchema,
   projectAgentSandboxSchema,
+  projectVerificationSchema,
   projectSchema,
   publicationSchema,
   pullRequestSchema,
@@ -293,6 +294,8 @@ export class DrizzleProjectRepository implements ProjectRepository {
       issueTrackerSetting: parsed.issueTrackerSetting,
       codeHostSetting: parsed.codeHostSetting,
       credentialRefs: parsed.credentialRefs,
+      ...(parsed.verification ? { verification: parsed.verification } : {}),
+      allowUnsandboxedHostVerification: parsed.allowUnsandboxedHostVerification ?? false,
       ...(parsed.agentSandbox !== undefined ? { agentSandbox: parsed.agentSandbox } : {}),
       createdAt: now,
       updatedAt: now
@@ -309,6 +312,8 @@ export class DrizzleProjectRepository implements ProjectRepository {
       issueTrackerSettingJson: nullableJsonForRow(projectSettingReferenceSchema, project.issueTrackerSetting),
       codeHostSettingJson: nullableJsonForRow(projectSettingReferenceSchema, project.codeHostSetting),
       credentialRefsJson: stringifyJsonValue(credentialReferenceArraySchema, project.credentialRefs),
+      verificationJson: nullableJsonForRow(projectVerificationSchema, project.verification ?? null),
+      allowUnsandboxedHostVerification: project.allowUnsandboxedHostVerification ? 1 : 0,
       agentSandboxJson: project.agentSandbox === undefined ? null : stringifyJsonValue(projectAgentSandboxSchema, project.agentSandbox),
       createdAt: project.createdAt,
       updatedAt: project.updatedAt
@@ -367,6 +372,12 @@ export class DrizzleProjectRepository implements ProjectRepository {
     if (input.credentialRefs !== undefined) {
       changes.credentialRefsJson = stringifyJsonValue(credentialReferenceArraySchema, input.credentialRefs);
     }
+    if (input.verification !== undefined) {
+      changes.verificationJson = nullableJsonForRow(projectVerificationSchema, input.verification);
+    }
+    if (input.allowUnsandboxedHostVerification !== undefined) {
+      changes.allowUnsandboxedHostVerification = input.allowUnsandboxedHostVerification ? 1 : 0;
+    }
     if (input.agentSandbox !== undefined) {
       changes.agentSandboxJson = stringifyJsonValue(projectAgentSandboxSchema, input.agentSandbox);
     }
@@ -386,8 +397,22 @@ export class DrizzleProjectRepository implements ProjectRepository {
     return updated === undefined ? null : this.#rowToProjectWithAgentSandboxState(updated).project;
   }
 
+  async hasCorruptVerification(tenant: string, id: string): Promise<boolean> {
+    const row = this.#database.drizzle.select().from(projects)
+      .where(and(eq(projects.tenant, tenant), eq(projects.id, id))).get();
+    return row === undefined || (row.verificationJson !== null && this.#decodeVerification(row.verificationJson) === undefined) ||
+      ![0, 1].includes(row.allowUnsandboxedHostVerification);
+  }
+
+  #decodeVerification(value: string | null) {
+    if (value === null) return undefined;
+    try { return parseJsonValue(projectVerificationSchema, value); }
+    catch { return undefined; }
+  }
+
   #rowToProjectWithAgentSandboxState(row: typeof projects.$inferSelect): ProjectWithAgentSandboxState {
     const agentSandboxState = decodeProjectAgentSandbox(row.agentSandboxJson);
+    const verification = this.#decodeVerification(row.verificationJson);
     const project = validateEntity(projectSchema, {
       id: row.id,
       owner: parseJsonValue(nonModelPrincipalSchema, row.ownerJson),
@@ -399,6 +424,8 @@ export class DrizzleProjectRepository implements ProjectRepository {
       issueTrackerSetting: parseNullableJsonValue(projectSettingReferenceSchema, row.issueTrackerSettingJson),
       codeHostSetting: parseNullableJsonValue(projectSettingReferenceSchema, row.codeHostSettingJson),
       credentialRefs: parseJsonValue(credentialReferenceArraySchema, row.credentialRefsJson),
+      ...(verification ? { verification } : {}),
+      allowUnsandboxedHostVerification: row.allowUnsandboxedHostVerification === 1,
       ...(agentSandboxState.kind === 'valid' ? { agentSandbox: agentSandboxState.value } : {}),
       createdAt: row.createdAt,
       updatedAt: row.updatedAt
@@ -938,7 +965,8 @@ export class DrizzleRunRepository implements RunRepository {
       const pending = pendingDocs(tx, docsScope);
       if (pending?.id !== input.docsTransition?.operationId) throw new RunTransitionConflictError('source_occurrence_mismatch');
       if (source?.step.startsWith('docs.') && input.docsTransition === undefined && input.currentStep !== 'canceled' &&
-          !(source.step === 'docs.human_review' && input.currentStep === 'implementation.human_review')) docsConflict();
+          !(source.step === 'docs.human_review' && (input.currentStep === 'implementation.human_review' ||
+            ((input.currentStep === 'pr.integrate' || input.currentStep === 'implementation.integrate') && input.docsVerificationSupersession === true)))) docsConflict();
       if (source?.step === 'implementation.human_review' && input.currentStep === 'docs.update') {
         const pinned = docsProducerSchema.safeParse(input.destinationCheckpointResult);
         if (!pinned.success || pinned.data.basis.approvalStepId !== source.id || input.sourceRunStepId !== source.id) docsConflict();
@@ -1003,6 +1031,12 @@ export class DrizzleRunRepository implements RunRepository {
     return this.#database.drizzle.transaction((tx) => {
       const existingRow = tx.select({ topicId: runs.topicId, archivedAt: runs.archivedAt }).from(runs).where(eq(runs.id, input.runId)).limit(1).all()[0];
       const topicId = existingRow?.topicId ?? '';
+      if (input.expectedFailedOccurrenceId !== undefined) {
+        const open = tx.select({ id: runSteps.id }).from(runSteps).where(and(
+          eq(runSteps.runId, input.runId), eq(runSteps.step, 'failed'), isNull(runSteps.endedAt)
+        )).get();
+        if (open?.id !== input.expectedFailedOccurrenceId) throw new RunTransitionConflictError('source_occurrence_mismatch');
+      }
       // Guarded update: only a failed terminal run may be reopened. The WHERE clause asserts
       // the run is currently terminal and at the `failed` step so a concurrent change cannot
       // reopen a non-failed run. Setting terminal=false re-arms the one-active-run-per-topic
@@ -2422,7 +2456,7 @@ function requireDocsDestination(source: typeof runSteps.$inferSelect, decision: 
     if (input.currentStep === 'docs.update') {
       const producer = docsProducerSchema.parse(input.destinationCheckpointResult);
       if (JSON.stringify(producer.basis) !== JSON.stringify(gate.basis)) docsConflict();
-    } else if (input.currentStep === 'pr.finalize') {
+    } else if (input.currentStep === 'pr.integrate') {
       const publication = docsPublicationSchema.parse(input.destinationCheckpointResult);
       if (publication.gateStepId !== source.id || publication.proposalId !== gate.proposalId ||
           publication.approvalStepId !== gate.basis.approvalStepId ||

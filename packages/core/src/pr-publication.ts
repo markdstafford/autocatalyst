@@ -22,10 +22,14 @@ export type PublicationIntegration =
   | { readonly kind: 'integrated'; readonly sourceSha: string; readonly targetSha: string; readonly headSha: string }
   | { readonly kind: 'conflict'; readonly sourceSha: string; readonly targetSha: string; readonly paths: readonly string[]; readonly cleanup: 'restored' | 'inspection_required' }
   | { readonly kind: 'target_unverified'; readonly sourceSha?: string }
-  | { readonly kind: 'workspace_unavailable' };
+  | { readonly kind: 'workspace_unavailable'; readonly hold?: boolean; readonly sourceSha?: string; readonly targetSha?: string };
 
 export interface PublicationGitPort {
-  integrate(input: PublicationWorkspace, expectedSource?: string): Promise<PublicationIntegration>;
+  integrate(input: PublicationWorkspace, expectedSource?: string, options?: {
+    readonly pin?: (sourceSha: string, targetSha: string) => Promise<boolean>;
+  }): Promise<PublicationIntegration>;
+  workspaceHeld?(input: PublicationWorkspace): Promise<boolean>;
+  validateResolution?(input: PublicationWorkspace, source: string, target: string): Promise<string | null>;
   readTarget(input: PublicationWorkspace): Promise<string | null>;
   readSource(input: PublicationWorkspace): Promise<string | null>;
   readCandidate(input: PublicationWorkspace): Promise<string | null>;
@@ -44,14 +48,19 @@ export interface PublicationBindingDependencies {
   readonly publicationRemoteOverride?: string;
 }
 
-export async function resolvePublicationBinding(run: Run, deps: PublicationBindingDependencies) {
+export async function resolvePublicationProject(run: Run, deps: Pick<PublicationBindingDependencies, 'topics' | 'conversations' | 'projects'>) {
   const topic = await deps.topics.findById(run.topicId);
   if (topic?.tenant !== run.tenant) throw new Error('publication_binding_invalid');
   const conversation = await deps.conversations.findById(topic.conversationId);
   if (conversation?.tenant !== run.tenant) throw new Error('publication_binding_invalid');
   const project = await deps.projects.findById(conversation.projectId);
-  if (project?.tenant !== run.tenant ||
-      project.codeHostSetting?.provider !== project.hostRepository.provider ||
+  if (project?.tenant !== run.tenant) throw new Error('publication_binding_invalid');
+  return project;
+}
+
+export async function resolvePublicationBinding(run: Run, deps: PublicationBindingDependencies) {
+  const project = await resolvePublicationProject(run, deps);
+  if (project.codeHostSetting?.provider !== project.hostRepository.provider ||
       project.codeHostSetting.credentialRef === undefined) throw new Error('publication_binding_invalid');
   const meta = await deps.runWorkspaceMetadata.findByRunId(run.id);
   if (meta === null) throw new Error('publication_workspace_missing');
@@ -68,7 +77,7 @@ export async function resolvePublicationBinding(run: Run, deps: PublicationBindi
     repository: repositorySlug(target),
     token: credential.token
   };
-  return { target, workspace, credential };
+  return { target, workspace, credential, project };
 }
 
 const attestationSchema = z.object({
@@ -78,6 +87,7 @@ const attestationSchema = z.object({
   targetSha: fullGitSha,
   reviewedSha: fullGitSha,
   publishSha: fullGitSha,
+  verificationStepId: z.string().min(1).optional(),
   reviewedTree: fullGitSha.optional(),
   reviewOccurrenceId: z.string().min(1).optional()
 }).strict();

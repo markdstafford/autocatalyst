@@ -18,7 +18,8 @@ export default defineConfig({
       '@autocatalyst/execution': resolve(__dirname, '../../packages/execution/src/index.ts'),
       '@autocatalyst/openai-agent-adapter': resolve(__dirname, '../../packages/openai-agent-adapter/src/index.ts'),
       '@autocatalyst/openai-direct-adapter': resolve(__dirname, '../../packages/openai-direct-adapter/src/index.ts'),
-      '@autocatalyst/persistence': resolve(__dirname, '../../packages/persistence/src/index.ts')
+      '@autocatalyst/persistence': resolve(__dirname, '../../packages/persistence/src/index.ts'),
+      '@autocatalyst/sdk': resolve(__dirname, '../../packages/sdk/src/index.ts')
     }
   },
   test: {

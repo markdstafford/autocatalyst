@@ -12,6 +12,7 @@ export const runReplyRequestSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('approve'),
     docsReview: docsReviewReferenceSchema.optional(),
+    implementationReviewStepId: z.string().min(1).optional(),
     body: z.string().min(1).optional()
   }).strict(),
   z.object({

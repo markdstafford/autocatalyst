@@ -31,7 +31,7 @@ describe('phaseFirstStep', () => {
     expect(phaseFirstStep('spec')).toBe('spec.author');
     expect(phaseFirstStep('implementation')).toBe('implementation.plan');
     expect(phaseFirstStep('docs')).toBe('docs.update');
-    expect(phaseFirstStep('pr')).toBe('pr.finalize');
+    expect(phaseFirstStep('pr')).toBe('pr.integrate');
     expect(phaseFirstStep(null)).toBeNull();
   });
 });
@@ -101,6 +101,33 @@ describe('resolveRecoveryPlan', () => {
   });
 });
 
+describe('verification handoff recovery', () => {
+  it.each([['implementation.verify', 'after_build', 'implementation.integrate', 'implementation.plan'],
+    ['pr.verify', 'pr_finalization', 'pr.integrate', 'pr.integrate']] as const)(
+    'resumes %s through build unless the operator requests start_over', (slot, placement, returnSlot, startOver) => {
+      const stopped = step(slot);
+      const sha = 'a'.repeat(40);
+      const binding = { repository: 'fixtures/repo', base: 'main', branch: 'feature/run',
+        sourceSha: sha, targetSha: sha, candidateSha: sha };
+      const input = { hasCommittedCheckpoints: false, stoppedStep: { ...stopped, checkpointResult: {
+        kind: 'verification_slot', activity: { kind: 'project_verification', key: stopped.id, timestamp: ts, placement, outcome: 'failed', ...binding },
+        repairHandoff: { runId: stopped.runId, occurrenceId: stopped.id, placement, trigger: 'verification_failed',
+          failedPhase: { name: 'check', commandIndex: 0, phase: 'check', status: 'failed', logKey: 'a1234567-aaaa-4aaa-aaaa-a123456789ab' },
+          returnSlot, ...binding }
+      } } };
+      expect(resolveRecoveryPlan(input)).toMatchObject({ mode: 'resume', reDispatchStep: 'implementation.integrate_before_build', baseKind: 'run_branch' });
+      expect(resolveRecoveryPlan({ ...input, explicitMode: 'resume' })).toEqual(resolveRecoveryPlan(input));
+      expect(resolveRecoveryPlan({ ...input, explicitMode: 'start_over' })).toMatchObject({ mode: 'start_over', reDispatchStep: startOver,
+        baseKind: 'current_default_branch' });
+    }
+  );
+
+  it('keeps a technical block at the same branch-preserving placement', () => {
+    expect(resolveRecoveryPlan({ stoppedStep: step('implementation.integrate_before_build'), hasCommittedCheckpoints: false }))
+      .toMatchObject({ mode: 'resume', reDispatchStep: 'implementation.integrate_before_build', baseKind: 'run_branch' });
+  });
+});
+
 describe('publication-specific Resume', () => {
   it.each([
     ['pr.finalize', 'pr_integration_conflict'],
@@ -112,7 +139,7 @@ describe('publication-specific Resume', () => {
       stoppedStep: step(stopped, { checkpointResult: { kind: 'publication_stop', code } }),
       failureReason: code, hasCommittedCheckpoints: false
     };
-    const expected = { mode: 'resume', reDispatchStep: 'pr.finalize', baseKind: 'run_branch', existingWorkspaceBehavior: 'keep' };
+    const expected = { mode: 'resume', reDispatchStep: 'pr.integrate', baseKind: 'run_branch', existingWorkspaceBehavior: 'keep' };
     expect(resolveRecoveryPlan(input)).toEqual(expected);
     expect(resolveRecoveryPlan({ ...input, explicitMode: 'resume' })).toEqual(expected);
     expect(resolveRecoveryPlan({ ...input, explicitMode: 'start_over' })).toMatchObject({ baseKind: 'current_default_branch' });

@@ -415,6 +415,7 @@ export function createLayeredConvergenceEngine(
         previousRounds: [...(input.priorCheckpoint?.rounds ?? []), ...state.allRounds],
         routingDistinct: routes.routingInfo.distinct,
         ...(revisionFindings.length > 0 ? { revisionFindings } : {}),
+        ...(input.recoveryDiagnostics ? { recoveryDiagnostics: input.recoveryDiagnostics } : {}),
         ...(state.allRounds.length === 0 && input.humanGuidance !== undefined
           ? { humanGuidance: input.humanGuidance }
           : {}),
@@ -603,6 +604,7 @@ export function createLayeredConvergenceEngine(
           previousRounds: [...(input.priorCheckpoint?.rounds ?? []), ...state.allRounds],
           routingDistinct: routes.routingInfo.distinct,
           ...(revisionReview ? { revisionReview } : {}),
+          ...(input.recoveryDiagnostics ? { recoveryDiagnostics: input.recoveryDiagnostics } : {}),
           altitudeContext: {
             altitude,
             altitudeRound: roundNumber,

@@ -9,10 +9,10 @@ import {
 } from './run-workflows.js';
 
 const expectedPaths = {
-  feature: ['intake', 'spec.author', 'spec.human_review', 'implementation.plan', 'implementation.build', 'implementation.testing_guide', 'implementation.human_review', 'pr.finalize', 'pr.open', 'pr.human_review', 'done'],
-  enhancement: ['intake', 'spec.author', 'spec.human_review', 'implementation.plan', 'implementation.build', 'implementation.testing_guide', 'implementation.human_review', 'pr.finalize', 'pr.open', 'pr.human_review', 'done'],
-  bug: ['intake', 'spec.author', 'implementation.plan', 'implementation.build', 'implementation.testing_guide', 'implementation.human_review', 'pr.finalize', 'pr.open', 'pr.human_review', 'done'],
-  chore: ['intake', 'implementation.plan', 'implementation.build', 'implementation.testing_guide', 'implementation.human_review', 'pr.finalize', 'pr.open', 'pr.human_review', 'done'],
+  feature: ['intake', 'spec.author', 'spec.human_review', 'implementation.plan', 'implementation.integrate_before_build', 'implementation.build', 'implementation.integrate', 'implementation.verify', 'implementation.testing_guide', 'implementation.human_review', 'pr.integrate', 'pr.verify', 'pr.finalize', 'pr.open', 'pr.human_review', 'done'],
+  enhancement: ['intake', 'spec.author', 'spec.human_review', 'implementation.plan', 'implementation.integrate_before_build', 'implementation.build', 'implementation.integrate', 'implementation.verify', 'implementation.testing_guide', 'implementation.human_review', 'pr.integrate', 'pr.verify', 'pr.finalize', 'pr.open', 'pr.human_review', 'done'],
+  bug: ['intake', 'spec.author', 'implementation.plan', 'implementation.integrate_before_build', 'implementation.build', 'implementation.integrate', 'implementation.verify', 'implementation.testing_guide', 'implementation.human_review', 'pr.integrate', 'pr.verify', 'pr.finalize', 'pr.open', 'pr.human_review', 'done'],
+  chore: ['intake', 'implementation.plan', 'implementation.integrate_before_build', 'implementation.build', 'implementation.integrate', 'implementation.verify', 'implementation.testing_guide', 'implementation.human_review', 'pr.integrate', 'pr.verify', 'pr.finalize', 'pr.open', 'pr.human_review', 'done'],
   file_issue: ['intake', 'spec.author', 'issues.file', 'done'],
   question: ['intake', 'question.answer', 'done']
 } as const;
@@ -31,9 +31,9 @@ describe('run workflows', () => {
     expect(getRunStepDefinition('implementation.testing_guide')).toEqual({
       id: 'implementation.testing_guide', phase: 'implementation', kind: 'work', waitingOn: 'ai', roles: ['implementer']
     });
-    expect(transitions['implementation.build']).toEqual({ advance: 'implementation.testing_guide', needs_input: 'implementation.awaiting_input' });
-    expect(transitions['implementation.testing_guide']).toEqual({ advance: 'implementation.human_review' });
-    expect(transitions['implementation.human_review']?.revise).toBe('implementation.build');
+    expect(transitions['implementation.build']).toEqual({ advance: 'implementation.integrate', needs_input: 'implementation.awaiting_input', revise: 'implementation.integrate_before_build' });
+    expect(transitions['implementation.testing_guide']).toEqual({ advance: 'implementation.human_review', revise: 'implementation.integrate' });
+    expect(transitions['implementation.human_review']?.revise).toBe('implementation.integrate_before_build');
     expect(transitions['pr.finalize']?.revise).toBe('implementation.human_review');
   });
 
@@ -57,9 +57,9 @@ describe('run workflows', () => {
 
   it('keeps revise and needs_input behavior in workflow transition tables', () => {
     expect(runWorkflows.feature.transitions['spec.human_review']?.revise).toBe('spec.author');
-    expect(runWorkflows.feature.transitions['implementation.human_review']?.revise).toBe('implementation.build');
+    expect(runWorkflows.feature.transitions['implementation.human_review']?.revise).toBe('implementation.integrate_before_build');
     expect(runWorkflows.feature.transitions['pr.finalize']?.revise).toBe('implementation.human_review');
-    expect(runWorkflows.feature.transitions['pr.human_review']?.revise).toBe('pr.finalize');
+    expect(runWorkflows.feature.transitions['pr.human_review']?.revise).toBe('pr.integrate');
     expect(runWorkflows.feature.transitions['spec.author']?.needs_input).toBe('spec.awaiting_input');
     expect(runWorkflows.feature.transitions['spec.awaiting_input']?.advance).toBe('spec.author');
     expect(runWorkflows.feature.transitions['implementation.build']?.needs_input).toBe('implementation.awaiting_input');
@@ -86,8 +86,8 @@ describe('B1 workflow paths', () => {
   it('feature workflow skips docs phase', () => {
     expect(runWorkflows.feature.steps).toEqual([
       'intake', 'spec.author', 'spec.human_review', 'implementation.plan',
-      'implementation.build', 'implementation.testing_guide', 'implementation.human_review',
-      'pr.finalize', 'pr.open', 'pr.human_review', 'done'
+      'implementation.integrate_before_build', 'implementation.build', 'implementation.integrate', 'implementation.verify', 'implementation.testing_guide', 'implementation.human_review',
+      'pr.integrate', 'pr.verify', 'pr.finalize', 'pr.open', 'pr.human_review', 'done'
     ]);
   });
 
@@ -97,15 +97,15 @@ describe('B1 workflow paths', () => {
 
   it('bug workflow skips docs phase', () => {
     expect(runWorkflows.bug.steps).toEqual([
-      'intake', 'spec.author', 'implementation.plan', 'implementation.build', 'implementation.testing_guide',
-      'implementation.human_review', 'pr.finalize', 'pr.open', 'pr.human_review', 'done'
+      'intake', 'spec.author', 'implementation.plan', 'implementation.integrate_before_build', 'implementation.build', 'implementation.integrate', 'implementation.verify', 'implementation.testing_guide',
+      'implementation.human_review', 'pr.integrate', 'pr.verify', 'pr.finalize', 'pr.open', 'pr.human_review', 'done'
     ]);
   });
 
   it('chore workflow skips docs phase', () => {
     expect(runWorkflows.chore.steps).toEqual([
-      'intake', 'implementation.plan', 'implementation.build', 'implementation.testing_guide',
-      'implementation.human_review', 'pr.finalize', 'pr.open', 'pr.human_review', 'done'
+      'intake', 'implementation.plan', 'implementation.integrate_before_build', 'implementation.build', 'implementation.integrate', 'implementation.verify', 'implementation.testing_guide',
+      'implementation.human_review', 'pr.integrate', 'pr.verify', 'pr.finalize', 'pr.open', 'pr.human_review', 'done'
     ]);
   });
 
@@ -117,8 +117,8 @@ describe('B1 workflow paths', () => {
     expect(runWorkflows.question.steps).not.toContain('pr.finalize');
   });
 
-  it('feature: implementation.human_review advances to pr.finalize', () => {
-    expect(runWorkflows.feature.transitions['implementation.human_review']?.advance).toBe('pr.finalize');
+  it('feature: implementation.human_review advances to pr.integrate', () => {
+    expect(runWorkflows.feature.transitions['implementation.human_review']?.advance).toBe('pr.integrate');
   });
 
   it('feature: pr.finalize revise returns to implementation.human_review', () => {
@@ -129,11 +129,11 @@ describe('B1 workflow paths', () => {
     expect(runWorkflows.feature.transitions['pr.open']?.advance).toBe('pr.human_review');
   });
 
-  it('bug: implementation.human_review advances to pr.finalize', () => {
-    expect(runWorkflows.bug.transitions['implementation.human_review']?.advance).toBe('pr.finalize');
+  it('bug: implementation.human_review advances to pr.integrate', () => {
+    expect(runWorkflows.bug.transitions['implementation.human_review']?.advance).toBe('pr.integrate');
   });
 
-  it('chore: implementation.human_review advances to pr.finalize', () => {
-    expect(runWorkflows.chore.transitions['implementation.human_review']?.advance).toBe('pr.finalize');
+  it('chore: implementation.human_review advances to pr.integrate', () => {
+    expect(runWorkflows.chore.transitions['implementation.human_review']?.advance).toBe('pr.integrate');
   });
 });

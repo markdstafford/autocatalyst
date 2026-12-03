@@ -256,6 +256,15 @@ Last updated: 2026-11-29 (Project implementer sandbox settings, #225).
   Chromium and a loopback server must be available; the managed worktree sandbox blocked
   both at validation time.
 
+## Integration and project verification (#230)
+
+- `packages/core/src/run-verification.ts` defines system placements, pins, activity, typed handoffs, and the execution port. `orchestrator.ts` runs the guarded slots and binds the implementation gate and PR attestation to their verification occurrence.
+- `apps/control-plane/src/publication-git.ts` shares pinned local integration with publication. `native-verification.ts` prepares independently packed detached checkouts, starts native process groups, and owns scoped raw logs; an interrupted executor lease fails closed.
+- `packages/api-contract/src/project-verification.ts` and `verification-activity.ts` define the project declarations and typed Activity and log surfaces. Migration `0020_project_verification.sql` adds the nullable declaration and default-off host opt-in.
+- `packages/core/src/run-recovery.ts` and `control-plane-service.ts` route a handoff to pre-build integration; the control-plane Git adapter validates the expected source or two exact resolution parents. Both build roles receive diagnostic context.
+- `apps/web/src/runs/verification-evidence.tsx` displays durable evidence and downloads logs through the authenticated SDK. See [host verification and conflict recovery](project-verification.md) for operating constraints.
+- Focused tests: `native-verification.spec.ts`, `project-verification.spec.ts` (contract and SQLite), and the verification cases in `fake/fake-mode.integration.spec.ts`.
+
 ## Guarded PR publication and CI repair (#201)
 
 - The pinned review snapshot checks credential-like filename patterns at token boundaries. Ordinary filenames such as `task-decomposition.md` must still materialize.

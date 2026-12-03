@@ -2154,8 +2154,8 @@ describe('DefaultOrchestrator.dispatch — reviewed step selection', () => {
 
   it('applies returned convergence directives through centralized transition path', async () => {
     const existing = makeRun({ currentStep: 'implementation.build' });
-    const updated = makeRun({ currentStep: 'implementation.testing_guide' });
-    const updatedStep = makeRunStep({ id: 'step_2', step: 'implementation.testing_guide', phase: 'implementation' });
+    const updated = makeRun({ currentStep: 'implementation.integrate' });
+    const updatedStep = makeRunStep({ id: 'step_2', step: 'implementation.integrate', phase: 'implementation' });
     const currentRunStep = makeRunStep({ step: 'implementation.build', phase: 'implementation' });
     const recordTransition = vi.fn().mockResolvedValue({ run: updated, runStep: updatedStep });
     const runs = makeFakeRunRepo({
@@ -2187,8 +2187,8 @@ describe('DefaultOrchestrator.dispatch — reviewed step selection', () => {
     expect(recordTransition).toHaveBeenCalledTimes(1);
     const transitionCall = recordTransition.mock.calls[0]?.[0];
     // recordRunStepTransition receives { runId, currentStep, terminal, runStep, failureReason, ... }
-    expect(transitionCall?.currentStep).toBe('implementation.testing_guide');
-    expect(result.run.currentStep).toBe('implementation.testing_guide');
+    expect(transitionCall?.currentStep).toBe('implementation.integrate');
+    expect(result.run.currentStep).toBe('implementation.integrate');
   });
 
   it('applies fail directive when convergence engine returns fail', async () => {
@@ -2321,10 +2321,10 @@ describe('reviewed step integration — transitions and checkpoint persistence',
     expect(result.run.currentStep).toBe('implementation.plan');
   });
 
-  it('implementation.build convergence advances run to implementation.testing_guide', async () => {
+  it('implementation.build convergence advances run to post-build integration', async () => {
     const existing = makeRun({ currentStep: 'implementation.build' });
-    const updated = makeRun({ currentStep: 'implementation.testing_guide' });
-    const updatedStep = makeRunStep({ id: 'step_2', step: 'implementation.testing_guide', phase: 'implementation' });
+    const updated = makeRun({ currentStep: 'implementation.integrate' });
+    const updatedStep = makeRunStep({ id: 'step_2', step: 'implementation.integrate', phase: 'implementation' });
     const currentRunStep = makeRunStep({ step: 'implementation.build', phase: 'implementation' });
     const buildCheckpoint = { ...convergedCheckpoint, step: 'implementation.build' };
     const recordTransition = vi.fn().mockResolvedValue({ run: updated, runStep: updatedStep });
@@ -2349,9 +2349,9 @@ describe('reviewed step integration — transitions and checkpoint persistence',
 
     const result = await orchestrator.dispatch({ runId: 'run_1', tenant: 'tenant_1' });
 
-    expect(result.run.currentStep).toBe('implementation.testing_guide');
+    expect(result.run.currentStep).toBe('implementation.integrate');
     const transitionCall = recordTransition.mock.calls[0]?.[0];
-    expect(transitionCall?.currentStep).toBe('implementation.testing_guide');
+    expect(transitionCall?.currentStep).toBe('implementation.integrate');
   });
 
   it('keeps file_issue on the issue-canonical one-shot path', async () => {

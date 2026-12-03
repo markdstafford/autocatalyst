@@ -1,3 +1,4 @@
+import { VerificationEvidence, verificationStepLabels, type ReadVerificationLog } from './verification-evidence.js';
 import { PrSystemActivity } from './pr-system-activity.js';
 import type { Run, Session } from '@autocatalyst/api-contract';
 import { CheckCircle2, ChevronRight, Circle, Hand, Loader2, MinusCircle, Square, XCircle } from 'lucide-react';
@@ -22,8 +23,8 @@ const markers = {
   refreshing: [Square, 'text-overlay', 'Refreshing']
 } as const satisfies Record<ActivityState, readonly [typeof Square, string, string]>;
 
-export function RunActivity({ run, activity, sessions, active }: {
-  run: Run; activity: ActivityFacts; sessions: SessionsFact; active: boolean;
+export function RunActivity({ run, activity, sessions, active, readLog }: {
+  run: Run; activity: ActivityFacts; sessions: SessionsFact; active: boolean; readLog?: ReadVerificationLog | undefined;
 }) {
   const { workflow, steps, buffer } = activity;
   const projection = projectActivity(run, steps.value, workflow.value);
@@ -66,7 +67,7 @@ export function RunActivity({ run, activity, sessions, active }: {
           <ul className="space-y-1">
             {group.rows.map(row => <AttemptRow key={row.key} row={row} now={now}
               current={row.attempt !== undefined && row.attempt === projection.current}
-              buffer={buffer} recordedSessions={placed.get(row.attempt?.id ?? '') ?? []}
+              readLog={readLog} buffer={buffer} recordedSessions={placed.get(row.attempt?.id ?? '') ?? []}
               sessionsStatus={sessions.status}
               open={disclosures.get(row.key) ?? row.state === 'running'}
               onToggle={open => setDisclosures(previous => new Map(previous).set(row.key, open))} />)}
@@ -77,10 +78,10 @@ export function RunActivity({ run, activity, sessions, active }: {
   );
 }
 
-function AttemptRow({ row, now, current, buffer, recordedSessions, sessionsStatus, open, onToggle }: {
+function AttemptRow({ row, now, current, buffer, recordedSessions, sessionsStatus, open, onToggle, readLog }: {
   row: ActivityRow; now: number; current: boolean; buffer: RunActivityBuffer;
   recordedSessions: readonly Session[]; sessionsStatus: SessionsFact['status'];
-  open: boolean; onToggle(open: boolean): void;
+  open: boolean; onToggle(open: boolean): void; readLog?: ReadVerificationLog | undefined;
 }) {
   const [Icon, color, label] = markers[row.state];
   const timeId = useId();
@@ -92,7 +93,7 @@ function AttemptRow({ row, now, current, buffer, recordedSessions, sessionsStatu
   const header = (
     <>
       <Icon size={14} className={`shrink-0 ${color}`} aria-hidden="true" />
-      <span className="min-w-0 break-words font-mono">{docsStepLabel(row.step)}</span>
+      <span className="min-w-0 break-words font-mono">{verificationStepLabels[row.step] ?? docsStepLabel(row.step)}</span>
       {attempt && attempt.occurrence.attempt > 1 ? <span className="shrink-0 text-xs text-subtext">Attempt {attempt.occurrence.attempt}</span> : null}
       {row.state === 'historical-stop' ? null : <span className="text-subtext">{label}</span>}
       {attempt ? <span id={timeId} data-testid="attempt-time" className="ml-auto shrink-0 tabular-nums text-subtext">
@@ -139,7 +140,7 @@ function AttemptRow({ row, now, current, buffer, recordedSessions, sessionsStatu
           ) : null}
         </>
       ) : <div className={lineClass}>{header}</div>}
-      {attempt ? <PrSystemActivity step={attempt} /> : null}
+      {attempt ? <div id={'verification-' + attempt.id}><VerificationEvidence step={attempt} readLog={readLog} /><PrSystemActivity step={attempt} /></div> : null}
       {docsActivities(attempt).map(entry => (
         <p key={entry.key} className="ml-3 border-l border-border py-1 pl-3 text-subtext">{docsActivityCopy[entry.code]}</p>
       ))}

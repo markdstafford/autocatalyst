@@ -1,3 +1,4 @@
+import { verificationCheckpoint, verificationSatisfied } from './run-verification.js';
 import { convergenceCheckpointSchema, type ConvergenceCheckpoint, type JsonValue, type Run, type RunStep } from '@autocatalyst/api-contract';
 import type { RunStepRepository } from './domain-repositories.js';
 
@@ -73,11 +74,16 @@ export function collectBuildReviewerHistory(
   let child = build;
   let crossedRevision = false;
   while (true) {
-    const link = byIndex.get(child.occurrence.index - 1);
-    let source = byIndex.get(child.occurrence.index - 2);
+    let entry = child;
+    const preBuild = byIndex.get(child.occurrence.index - 1);
+    const integration = verificationCheckpoint(preBuild);
+    if (preBuild?.step === 'implementation.integrate_before_build' && integration?.activity.outcome === 'integrated' &&
+        !integration.recovery && preBuild.endedAt === child.startedAt) entry = preBuild;
+    const link = byIndex.get(entry.occurrence.index - 1);
+    let source = byIndex.get(entry.occurrence.index - 2);
     if (!link || !source || source.endedAt !== link.startedAt) break;
     if (link.step === 'implementation.human_review') {
-      if (link.endedAt !== child.startedAt || source.step !== 'implementation.testing_guide') break;
+      if (link.endedAt !== entry.startedAt || source.step !== 'implementation.testing_guide') break;
       const guide = source.checkpointResult as { kind?: unknown; revision?: unknown } | null;
       if (guide?.kind !== 'testing_guide') break;
       const marker = link.checkpointResult as { kind?: unknown } | null;
@@ -93,6 +99,14 @@ export function collectBuildReviewerHistory(
         const failedGuide = byIndex.get(producer.occurrence.index - 1);
         if (failedGuide?.step !== 'implementation.testing_guide' || failedGuide.endedAt !== producer.startedAt) break;
         source = failedGuide;
+        producer = byIndex.get(source.occurrence.index - 1);
+      }
+      if (producer?.step === 'implementation.verify' && producer.endedAt === source.startedAt &&
+          verificationSatisfied(verificationCheckpoint(producer)?.activity)) {
+        const integrated = byIndex.get(producer.occurrence.index - 1);
+        if (integrated?.step !== 'implementation.integrate' || integrated.endedAt !== producer.startedAt ||
+            verificationCheckpoint(integrated)?.activity.outcome !== 'integrated') break;
+        source = integrated;
         producer = byIndex.get(source.occurrence.index - 1);
       }
       if (producer?.step !== 'implementation.build' || producer.endedAt !== source.startedAt ||

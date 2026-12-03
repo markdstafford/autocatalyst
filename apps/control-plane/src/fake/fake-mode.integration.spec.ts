@@ -1,4 +1,4 @@
-import { access, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -186,6 +186,174 @@ it('delays the matched injected failure without recording a session prematurely'
 }, 30_000);
 
 describe('fake mode end-to-end (in-process)', () => {
+  it('stops for a real failed command, passes diagnostics to both resumed build roles, and reuses the resulting pass for publication', async () => {
+    let tenant: string = FAKE_TENANT;
+    const { app, stateDir } = await startFakeServer({
+      resolvePrincipal: () => ({ kind: 'human', id: 'verification-operator', tenantId: tenant })
+    });
+    const client = sdkFor(app);
+    const project = await createSecretAndProject(app);
+    await client.updateProject(project, {
+      allowUnsandboxedHostVerification: true,
+      verification: [{ name: 'Fixture check', command: 'test -f verification-fix.txt || { echo missing-fixture; exit 17; }' }]
+    });
+    const runId = await startRunFromIssue(app, project, 1);
+    await waitForStep(app, runId, 'spec.human_review');
+    await approve(app, runId);
+    await waitForStep(app, runId, 'failed');
+    const activity = async () => (await client.listRunSteps(runId)).steps;
+    const failure = (await activity()).find(step => step.step === 'implementation.verify')!;
+    expect(failure.systemActivity?.[0]).toMatchObject({ outcome: 'failed', phases: [{ exitCode: 17, tail: 'missing-fixture\n' }] });
+    expect((await activity()).some(step => step.step === 'implementation.human_review')).toBe(false);
+    const log = await app.inject({
+      method: 'GET', url: '/v1/runs/' + runId + '/steps/' + failure.id + '/verification-logs/0', headers: AUTH
+    });
+    expect(log.statusCode).toBe(200);
+    expect(log.headers).toMatchObject({ 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+    expect(log.body).toBe('missing-fixture\n');
+
+    const raw = createSqliteDatabase({ path: resolveFakeStatePaths(stateDir).databasePath });
+    try {
+      const original = await createDrizzleDomainRepositories(raw).runSteps.findById(failure.id);
+      expect(original?.checkpointResult).toMatchObject({ repairHandoff: { occurrenceId: failure.id, trigger: 'verification_failed' } });
+    } finally { raw.close(); }
+
+    const workspace = await docsWorkspace(stateDir, runId);
+    const recorded = failure.systemActivity?.find(entry => entry.kind === 'project_verification');
+    if (!recorded || !('phases' in recorded)) throw new Error('Missing recorded phases');
+    const logKey = recorded.phases?.[0]?.logKey;
+    expect(logKey).toBeDefined();
+    tenant = 'other-tenant';
+    await expect(client.readVerificationLog(runId, failure.id, 0)).rejects.toMatchObject({ status: 403 });
+    tenant = FAKE_TENANT;
+    await unlink(join(workspace.root, '..', 'scratch', 'verification-' + logKey + '.log'));
+    await expect(client.readVerificationLog(runId, failure.id, 0)).rejects.toMatchObject({ status: 410 });
+
+    const roles: string[] = [];
+    const prompts: string[] = [];
+    let scriptFailure: unknown;
+    const launch = scriptedLaunch.launchScript;
+    const spy = vi.spyOn(scriptedLaunch, 'launchScript').mockImplementation(input => {
+      const scripted = launch(input);
+      return async function* (options) {
+        prompts.push(options.prompt);
+        if (options.prompt.includes('Host-recorded failure diagnostics') && options.prompt.includes(failure.id)) {
+          if (options.prompt.includes('You are the implementer for')) {
+            roles.push('implementer');
+            await writeFile(join(workspace.root, 'verification-fix.txt'), 'Recovered from verification evidence.').catch(error => { scriptFailure = error; throw error; });
+          } else if (options.prompt.includes('You are the reviewer for')) roles.push('reviewer');
+        }
+        try { yield* scripted(options); } catch (error) { scriptFailure = error; throw error; }
+      };
+    });
+    try {
+      const resumed = await app.inject({ method: 'POST', url: '/v1/runs/' + runId + '/recover', headers: AUTH, payload: {} });
+      expect(resumed.statusCode).toBe(200);
+      await waitForStep(app, runId, 'implementation.human_review').catch(error => {
+        throw scriptFailure ?? new Error(String(error) + JSON.stringify({ roles, prompts: prompts.map(prompt => [prompt.slice(0, 110), prompt.includes('Host-recorded'), prompt.includes(failure.id)]) }));
+      });
+      expect(prompts.filter(prompt => prompt.includes('Host-recorded'))).toEqual(expect.arrayContaining([
+        expect.stringContaining('missing-fixture'), expect.stringContaining('Unavailable (expired or not retained)')
+      ]));
+      expect(roles).toEqual(expect.arrayContaining(['implementer', 'reviewer']));
+      const reviewed = (await activity()).find(step => step.step === 'implementation.human_review' && step.endedAt === null)!;
+      const pass = (await activity()).find(step => step.id === reviewed.verificationStepId);
+      expect(pass?.systemActivity?.[0]).toMatchObject({ outcome: 'passed' });
+      await approve(app, runId);
+      await waitForStep(app, runId, 'pr.human_review');
+      const prVerify = (await activity()).find(step => step.step === 'pr.verify');
+      expect(prVerify?.systemActivity?.[0]).toMatchObject({ outcome: 'reused', reusedFromStepId: pass?.id });
+      const sessions = await client.listRunSessions(runId);
+      expect(sessions.sessions.every(session => !/\.(?:integrate|verify)/u.test(session.step))).toBe(true);
+    } finally { spy.mockRestore(); }
+  }, 45_000);
+
+  it('executes again when the target moves after implementation review and stops before publishing on setup failure', async () => {
+    const { app, stateDir } = await startFakeServer({
+      resolvePrincipal: () => ({ kind: 'human', id: 'verification-operator', tenantId: FAKE_TENANT })
+    });
+    const client = sdkFor(app);
+    const project = await createSecretAndProject(app);
+    await client.updateProject(project, { allowUnsandboxedHostVerification: true,
+      verification: [{ name: 'Integration fixture', setup: { command: 'test ! -f target-breaks-setup.txt' }, command: 'true' }] });
+    const runId = await startRunFromIssue(app, project, 1);
+    await waitForStep(app, runId, 'spec.human_review');
+    await approve(app, runId);
+    await waitForStep(app, runId, 'implementation.human_review');
+
+    const host = resolveFakeStatePaths(stateDir).hostClone;
+    const git = (...args: string[]) => promisify(execFile)('git', args, { cwd: host });
+    await writeFile(join(host, 'target-breaks-setup.txt'), 'Target moved.\n');
+    await git('add', 'target-breaks-setup.txt');
+    await git('-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-m', 'test: break setup on new target');
+    const target = (await git('rev-parse', 'HEAD')).stdout.trim();
+    await git('push', 'origin', 'main');
+
+    await approve(app, runId);
+    await waitForStep(app, runId, 'failed');
+    const { steps } = await client.listRunSteps(runId);
+    expect(steps.find(step => step.step === 'pr.verify')?.systemActivity?.[0]).toMatchObject({
+      outcome: 'failed', targetSha: target, phases: [{ phase: 'setup', status: 'failed' }, { phase: 'check', status: 'not_run' }]
+    });
+    expect(steps.some(step => ['pr.finalize', 'pr.open'].includes(step.step))).toBe(false);
+    await expect(client.getRunPullRequest(runId)).rejects.toMatchObject({ status: 404 });
+  }, 45_000);
+
+  it('requires the exact two-parent resolution of a post-build conflict before Resume', async () => {
+    const { app, stateDir } = await startFakeServer();
+    const host = resolveFakeStatePaths(stateDir).hostClone;
+    const targetGit = (...args: string[]) => promisify(execFile)('git', args, { cwd: host });
+    const identity = ['-c', 'user.name=Operator', '-c', 'user.email=operator@example.test'];
+    await writeFile(join(host, 'conflict.txt'), 'original\n');
+    await targetGit('add', 'conflict.txt');
+    await targetGit(...identity, 'commit', '-m', 'test: add shared fixture file');
+    await targetGit('push', 'origin', 'main');
+
+    const runId = await startRunFromIssue(app, await createSecretAndProject(app), 1);
+    await waitForStep(app, runId, 'spec.human_review');
+    const workspace = await docsWorkspace(stateDir, runId);
+    const launch = scriptedLaunch.launchScript;
+    let advanced = false;
+    const spy = vi.spyOn(scriptedLaunch, 'launchScript').mockImplementation(input => {
+      const scripted = launch(input);
+      return async function* (options) {
+        if (options.prompt.includes('You are the implementer for `implementation.build`') && !advanced) {
+          advanced = true;
+          await writeFile(join(workspace.root, 'conflict.txt'), 'source\n');
+          await writeFile(join(host, 'conflict.txt'), 'target\n');
+          await targetGit('add', 'conflict.txt');
+          await targetGit(...identity, 'commit', '-m', 'test: move target during build');
+          await targetGit('push', 'origin', 'main');
+        }
+        yield* scripted(options);
+      };
+    });
+    try {
+      await approve(app, runId);
+      await waitForStep(app, runId, 'failed');
+      const client = sdkFor(app);
+      const steps = async () => (await client.listRunSteps(runId)).steps;
+      const history = await steps();
+      const conflict = history.find(step => step.step === 'implementation.integrate')?.systemActivity?.[0];
+      expect(conflict).toMatchObject({ outcome: 'conflict', cleanup: 'restored', paths: ['conflict.txt'] });
+      if (!conflict || conflict.kind !== 'target_integration') throw new Error('Missing integration evidence');
+      const resume = () => app.inject({ method: 'POST', url: '/v1/runs/' + runId + '/recover', headers: AUTH, payload: {} });
+      expect((await resume()).statusCode).toBe(409);
+      expect(await steps()).toEqual(history);
+      expect((await workspace.git('rev-parse', 'HEAD')).stdout.trim()).toBe(conflict.sourceSha);
+      await expect(workspace.git(...identity, 'merge', '--no-edit', conflict.targetSha!)).rejects.toBeDefined();
+      await writeFile(join(workspace.root, 'conflict.txt'), 'resolved\n');
+      await workspace.git('add', 'conflict.txt');
+      await workspace.git(...identity, 'commit', '-m', 'test: resolve the pinned merge');
+      const resolution = (await workspace.git('rev-parse', 'HEAD')).stdout.trim();
+      expect((await resume()).statusCode).toBe(200);
+      await waitForStep(app, runId, 'implementation.human_review');
+      const recovered = (await steps()).filter(step => step.step === 'implementation.integrate_before_build').at(-1);
+      expect(recovered?.systemActivity?.[0]).toMatchObject({ outcome: 'integrated', sourceSha: resolution });
+      expect((await steps()).find(step => step.step === 'implementation.verify')?.systemActivity?.[0]).toMatchObject({ outcome: 'skipped' });
+    } finally { spy.mockRestore(); }
+  }, 45_000);
+
   it('drives a feature run from issue intake to done with a deterministic spec', async () => {
     const { app, stateDir } = await startFakeServer();
     const projectId = await createSecretAndProject(app);
@@ -605,7 +773,7 @@ describe('testing guide fake-mode wiring without a listening socket', () => {
     const visits = (await client.listRunSteps(id)).steps.filter(step => step.step === 'implementation.testing_guide');
     expect(visits).toHaveLength(2);
     expect(visits[0]?.id).not.toBe(visits[1]?.id);
-    expect(visits[1]?.checkpointResult).toEqual({ kind: 'testing_guide', revision: 1, itemCount: 4 });
+    expect(visits[1]?.checkpointResult).toMatchObject({ kind: 'testing_guide', revision: 1, itemCount: 4, sourceSha: expect.any(String) });
   }, 30_000);
 
   it('does not fall back past an active table; a role or step default route authorizes the guide', async () => {
@@ -867,12 +1035,21 @@ describe('opt-in documentation review', () => {
       ['--git-dir', resolveFakeStatePaths(stateDir).fixtureRemote, 'show', `refs/heads/${branch}:${path}`]);
     expect((await published(firstPr.pullRequest.branch, humanPath)).stdout).toBe('Reviewed docs 1\n');
 
-    expect((await client.replyToRun(id, { kind: 'feedback', title: 'Follow up', body: 'Revise the implementation.' })).run.currentStep)
-      .toBe('implementation.build');
-    await waitForStep(app, id, 'implementation.human_review');
-    await writeFile(join(root, 'second-pass-code.txt'), 'New implementation for review.\n');
-    await git('add', 'second-pass-code.txt');
-    await git('commit', '-m', 'Second implementation fixture');
+    const launch = scriptedLaunch.launchScript;
+    const change = vi.spyOn(scriptedLaunch, 'launchScript').mockImplementation(input => {
+      const scripted = launch(input);
+      return async function* (options) {
+        if (options.prompt.includes('You are the implementer for `implementation.build`')) {
+          await writeFile(join(root, 'second-pass-code.txt'), 'New implementation for review.\n');
+        }
+        yield* scripted(options);
+      };
+    });
+    try {
+      expect((await client.replyToRun(id, { kind: 'feedback', title: 'Follow up', body: 'Revise the implementation.' })).run.currentStep)
+        .toBe('implementation.integrate_before_build');
+      await waitForStep(app, id, 'implementation.human_review');
+    } finally { change.mockRestore(); }
     const routing = await createDocsRoutingTable(app);
     const implementationGate = await client.listRunSteps(id);
     await expect(client.replyToRun(id, { kind: 'approve' })).rejects.toMatchObject(routeRefusal);
@@ -1064,7 +1241,7 @@ describe('docs review recovery and feedback', () => {
 
       // Preserve the different clean head by returning through implementation approval.
       spy.mockRestore();
-      expect((await after.setRunStep(id, { step: 'implementation.human_review' })).run.currentStep).toBe('implementation.human_review');
+      expect((await after.setRunStep(id, { step: 'implementation.human_review' })).run.currentStep).toBe('implementation.integrate');
       await expect(after.getRunDocDiffProposal(id)).rejects.toMatchObject({ status: 404 });
       await expect(after.replyToRun(id, { kind: 'approve', docsReview: reference })).rejects.toMatchObject({ status: 409, response: { error: { code: 'stale_docs_review' } } });
       expect((await git('rev-parse', 'HEAD')).stdout.trim()).toBe(drift);
@@ -1128,7 +1305,7 @@ describe('docs review recovery and feedback', () => {
     const spy = vi.spyOn(DrizzleRunRepository.prototype, 'recordRunStepTransition').mockImplementation(async function (
       this: DrizzleRunRepository, input
     ) {
-      if (input.expectedStep === 'docs.human_review' && input.currentStep === 'pr.finalize') throw new Error('Test interruption.');
+      if (input.expectedStep === 'docs.human_review' && input.currentStep === 'pr.integrate') throw new Error('Test interruption.');
       return record.call(this, input);
     });
     try {

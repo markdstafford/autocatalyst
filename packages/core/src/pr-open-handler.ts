@@ -1,3 +1,4 @@
+import { verificationCheckpoint, verificationSatisfied } from './run-verification.js';
 import { docsPublicationSchema } from './docs-review.js';
 import { randomUUID } from 'node:crypto';
 
@@ -90,6 +91,7 @@ export interface PullRequestOpenHandlerDependencies {
   readonly clock: () => string;
   readonly runWorkspaceGit: Pick<RunWorkspaceGitPort, 'getChangedFiles'>;
   readonly publicationGit?: PublicationGitPort;
+  readonly requireVerification?: boolean;
   readonly publicationRemoteOverride?: string;
 }
 
@@ -506,8 +508,12 @@ export async function handlePullRequestOpen(
     if (currentTarget !== candidate.targetSha || await guard.git.readCandidate(guard.workspace) !== candidate.publishSha) {
       return guard.refresh(candidate, currentTarget);
     }
-    const pushed = await guard.git.pushCandidate(guard.workspace, candidate.publishSha, expectedRemoteHead, returning ? async () => {
+    if (!guard.verificationMatches(candidate)) return guard.refresh(candidate, currentTarget);
+    const pushed = await guard.git.pushCandidate(guard.workspace, candidate.publishSha, expectedRemoteHead, returning || deps.requireVerification ? async () => {
       if ((await deps.runs.findLatestOpenRunStep?.({ runId, step: 'pr.open' }))?.id !== guard.stepId) return false;
+      if (deps.requireVerification && (await guard.git.readTarget(guard.workspace) !== candidate.targetSha ||
+          await guard.git.readCandidate(guard.workspace) !== candidate.publishSha)) return false;
+      if (!returning) return true;
       const facts = await codeHostPort.read({ target: binding.target, number: returning.number, credential });
       return expectedRemoteHead !== undefined && facts?.number === returning.number && facts.url === returning.url &&
         matchesPublication(facts, guard.workspace, expectedRemoteHead, binding.target.provider);
@@ -541,6 +547,9 @@ export async function handlePullRequestOpen(
       return guard.advance(async () => existingPullRequest, receipt, false);
     }
 
+    if (deps.requireVerification && (await deps.runs.findLatestOpenRunStep?.({ runId, step: 'pr.open' }))?.id !== guard.stepId) {
+      throw new PullRequestOpenHandlerError('invalid_step', 'Publication occurrence changed.');
+    }
     let facts: CodeHostPullRequestFacts | null;
     try {
       facts = await codeHostPort.create({
@@ -748,7 +757,10 @@ async function updateRecordedPublication(input: {
     return guard.advance(async () => pr, receipt, true, marker);
   }
 
+  if (!guard.verificationMatches(candidate)) return guard.refresh(candidate, targetSha, pending, priorPublication);
   const pushed = await git.pushCandidate(workspace, candidate.publishSha, expectedSource, async () => {
+    if (deps.requireVerification && (await git.readTarget(workspace) !== candidate.targetSha ||
+        await git.readCandidate(workspace) !== candidate.publishSha)) return false;
     return matches(await observe(), expectedSource) && await readMarker() === marker &&
       (await deps.runs.findLatestOpenRunStep?.({ runId: run.id, step: 'pr.open' }))?.id === guard.stepId;
   });
@@ -790,7 +802,11 @@ function makePublicationGuard(
     ...(code === 'pr_publication_refreshed'
       ? { directive: 'revise', refreshPublication: true,
           ...(docsBinding.success ? { destinationCheckpointResult: { kind: 'docs_publication_refresh', docsPublication: docsBinding.data,
-            refreshSourceSha: candidate?.publishSha ?? finalizationEvidence?.refreshSourceSha ?? null } } : {}) }
+            refreshSourceSha: candidate?.publishSha ?? finalizationEvidence?.refreshSourceSha ?? null } } :
+            candidate?.publishSha || finalizationEvidence?.refreshSourceSha ? {
+              destinationCheckpointResult: { kind: 'publication_verification_refresh',
+                refreshSourceSha: (candidate?.publishSha ?? finalizationEvidence?.refreshSourceSha)! }
+            } : {}) }
       : { directive: 'fail', reason: code }),
     checkpointResult: {
       kind: 'publication_stop', code, safeReason, timestamp: deps.clock(), base: workspace.base,
@@ -805,6 +821,16 @@ function makePublicationGuard(
   });
   return {
     stepId: current.id, current, finalize, workspace, git, stop,
+    verificationMatches(candidate: NonNullable<ReturnType<typeof publicationAttestation>>) {
+      if (!deps.requireVerification) return true;
+      const receipt = steps.find(step => step.id === candidate.verificationStepId &&
+        step.runId === run.id && step.step === 'pr.verify' && step.endedAt !== null &&
+        step.occurrence.index < (finalize?.occurrence.index ?? -1));
+      const activity = verificationCheckpoint(receipt)?.activity;
+      return verificationSatisfied(activity) && activity?.placement === 'pr_finalization' &&
+        activity.repository === candidate.repository && activity.base === candidate.base && activity.branch === candidate.branch &&
+        activity.targetSha === candidate.targetSha && activity.candidateSha === candidate.reviewedSha;
+    },
     async recordPush(receipt: PublicationPushReceipt, priorPublication?: PriorPublication) {
       // A cancellation may have closed this occurrence during the push.
       const checkpoint = { kind: 'publication_pushed', receipt,

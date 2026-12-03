@@ -52,15 +52,15 @@ describe('workflow projection', () => {
     const result = projectRunWorkflow('feature', validateRunWorkflow('feature', definition));
     const ids = result.steps.map(step => step.id);
     expect(ids).toEqual([
-      'intake', 'spec.author', 'spec.human_review', 'implementation.plan', 'implementation.build', 'implementation.testing_guide',
-      'implementation.human_review', 'pr.finalize', 'pr.open', 'pr.human_review', 'done',
+      'intake', 'spec.author', 'spec.human_review', 'implementation.plan', 'implementation.integrate_before_build', 'implementation.build', 'implementation.integrate', 'implementation.verify', 'implementation.testing_guide',
+      'implementation.human_review', 'pr.integrate', 'pr.verify', 'pr.finalize', 'pr.open', 'pr.human_review', 'done',
       'spec.awaiting_input', 'implementation.awaiting_input', 'canceled', 'failed'
     ]);
     expect(new Set(ids).size).toBe(ids.length);
     expect(result.phases).toEqual([
       { ...spec, steps: ['spec.author', 'spec.human_review', 'spec.awaiting_input'] },
-      { ...implementation, steps: ['implementation.plan', 'implementation.build', 'implementation.testing_guide', 'implementation.human_review', 'implementation.awaiting_input'] },
-      { ...pr, steps: ['pr.finalize', 'pr.open', 'pr.human_review'] }
+      { ...implementation, steps: ['implementation.plan', 'implementation.integrate_before_build', 'implementation.build', 'implementation.integrate', 'implementation.verify', 'implementation.testing_guide', 'implementation.human_review', 'implementation.awaiting_input'] },
+      { ...pr, steps: ['pr.integrate', 'pr.verify', 'pr.finalize', 'pr.open', 'pr.human_review'] }
     ]);
     expect(result.steps.filter(step => !step.onPath).map(step => step.id)).toEqual(ids.slice(-4));
     expect(result.steps.find(({ id }) => id === 'spec.author')).toEqual({
@@ -78,17 +78,26 @@ describe('workflow projection', () => {
       ['spec.author', 'needs_input', 'spec.awaiting_input'],
       ['spec.human_review', 'advance', 'implementation.plan'],
       ['spec.human_review', 'revise', 'spec.author'],
-      ['implementation.plan', 'advance', 'implementation.build'],
-      ['implementation.build', 'advance', 'implementation.testing_guide'],
+      ['implementation.plan', 'advance', 'implementation.integrate_before_build'],
+      ['implementation.integrate_before_build', 'advance', 'implementation.build'],
+      ['implementation.build', 'advance', 'implementation.integrate'],
       ['implementation.build', 'needs_input', 'implementation.awaiting_input'],
+      ['implementation.build', 'revise', 'implementation.integrate_before_build'],
+      ['implementation.integrate', 'advance', 'implementation.verify'],
+      ['implementation.verify', 'advance', 'implementation.testing_guide'],
+      ['implementation.verify', 'revise', 'implementation.integrate'],
       ['implementation.testing_guide', 'advance', 'implementation.human_review'],
-      ['implementation.human_review', 'advance', 'pr.finalize'],
-      ['implementation.human_review', 'revise', 'implementation.build'],
+      ['implementation.testing_guide', 'revise', 'implementation.integrate'],
+      ['implementation.human_review', 'advance', 'pr.integrate'],
+      ['implementation.human_review', 'revise', 'implementation.integrate_before_build'],
+      ['pr.integrate', 'advance', 'pr.verify'],
+      ['pr.verify', 'advance', 'pr.finalize'],
+      ['pr.verify', 'revise', 'pr.integrate'],
       ['pr.finalize', 'advance', 'pr.open'],
       ['pr.finalize', 'revise', 'implementation.human_review'],
       ['pr.open', 'advance', 'pr.human_review'],
       ['pr.human_review', 'advance', 'done'],
-      ['pr.human_review', 'revise', 'pr.finalize'],
+      ['pr.human_review', 'revise', 'pr.integrate'],
       ['spec.awaiting_input', 'advance', 'spec.author'],
       ['implementation.awaiting_input', 'advance', 'implementation.build']
     ]);

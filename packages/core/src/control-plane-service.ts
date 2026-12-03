@@ -75,12 +75,14 @@ import type { RunEventReplayResult } from '@autocatalyst/api-contract';
 import { parseSpecFrontmatter } from './spec-frontmatter.js';
 import type { WorkspaceFileSystemPort } from './spec-authoring-service.js';
 import { getRunStepDefinition } from './run-step-catalog.js';
+import { repairHandoff, verificationCheckpoint, verificationReference, verificationSlot, type VerificationExecutionPort } from './run-verification.js';
 import { buildEntryRunStep } from './run-lifecycle.js';
 
 // --- Error types ---
 
 export type ControlPlaneServiceErrorCode =
   | 'not_found'
+  | 'gone'
   | 'forbidden'
   | 'intake_routing_error'
   | 'active_run_conflict'
@@ -302,6 +304,7 @@ export interface ControlPlaneService {
   getRun(input: ServiceGetRunInput): Promise<ServiceGetRunResult>;
   getRunWorkflow(input: ServiceGetRunWorkflowInput): Promise<RunWorkflowResponse>;
   listRunSteps(input: ServiceListRunStepsInput): Promise<ServiceListRunStepsResult>;
+  readVerificationLog?(input: ServiceListRunStepsInput & { stepId: string; commandIndex: number; phase: 'setup' | 'check' }): Promise<Buffer>;
   subscribeRunEvents(input: ServiceSubscribeRunEventsInput): Promise<RunEventSubscription>;
   replayRunEvents(input: ServiceReplayRunEventsInput): Promise<RunEventReplayResult>;
   tick(input: ServiceTickInput): Promise<ServiceTickResult>;
@@ -357,6 +360,7 @@ export interface DefaultControlPlaneServiceOptions {
    */
   readonly recovery?: RunRecoveryDependencies;
   readonly prActivity?: RepairActivityReader;
+  readonly verificationLogs?: Pick<VerificationExecutionPort, 'readLog'>;
 }
 
 // --- Implementation ---
@@ -552,6 +556,7 @@ export class DefaultControlPlaneService implements ControlPlaneService {
   readonly #sessions: SessionRepository;
   readonly #recovery: RunRecoveryDependencies | undefined;
   readonly #prActivity: RepairActivityReader | undefined;
+  readonly #verificationLogs: DefaultControlPlaneServiceOptions['verificationLogs'];
 
   constructor(options: DefaultControlPlaneServiceOptions) {
     this.#orchestrator = options.orchestrator;
@@ -576,6 +581,7 @@ export class DefaultControlPlaneService implements ControlPlaneService {
     this.#sessions = options.sessions;
     this.#recovery = options.recovery;
     this.#prActivity = options.prActivity;
+    this.#verificationLogs = options.verificationLogs;
   }
 
   async lookupProjectIssue(input: ServiceLookupProjectIssueInput): Promise<ProjectIssueLookupResponse> {
@@ -791,7 +797,37 @@ export class DefaultControlPlaneService implements ControlPlaneService {
 
     const persisted = await this.#runSteps.listByRun(input.runId);
     const steps = this.#prActivity === undefined ? persisted : await this.#prActivity(run, persisted);
-    return { steps: steps.map(step => ({ ...step, checkpointResult: publicSpecCheckpoint(step.checkpointResult) })) };
+    return { steps: steps.map(step => {
+      const checkpoint = verificationCheckpoint(step);
+      const slot = verificationSlot(step.step);
+      if (slot) {
+        const activity = checkpoint?.activity ?? {
+          kind: slot.integrate ? 'target_integration' as const : 'project_verification' as const,
+          key: step.id, placement: slot.placement, timestamp: step.startedAt, outcome: 'running' as const
+        };
+        const canceled = activity.outcome === 'running' && step.endedAt !== null &&
+          steps.some(next => next.occurrence.index === step.occurrence.index + 1 && next.step === 'canceled');
+        return { ...step, checkpointResult: null, systemActivity: [...step.systemActivity ?? [],
+          canceled ? { ...activity, outcome: 'canceled' as const, ...(activity.phases ? {
+            phases: activity.phases.map(phase => phase.status === 'running'
+              ? { ...phase, status: 'canceled' as const, termination: 'canceled' as const } : phase)
+          } : {}) } : activity] };
+      }
+      const ref = verificationReference(step);
+      return { ...step, checkpointResult: publicSpecCheckpoint(step.checkpointResult), ...(ref ? { verificationStepId: ref } : {}) };
+    }) };
+  }
+
+  async readVerificationLog(input: ServiceListRunStepsInput & { stepId: string; commandIndex: number; phase: 'setup' | 'check' }) {
+    const { steps } = await this.listRunSteps(input);
+    const step = steps.find(row => row.id === input.stepId);
+    const activity = step?.systemActivity?.find(entry => entry.kind === 'project_verification');
+    const key = activity && 'phases' in activity ? activity.phases?.find(phase => phase.commandIndex === input.commandIndex && phase.phase === input.phase)?.logKey : undefined;
+    if (!key) throw new ControlPlaneServiceError('not_found', 'Verification log not found.');
+    const workspace = await this.#runWorkspaceMetadata.findByRunId(input.runId);
+    const log = workspace ? await this.#verificationLogs?.readLog(workspace.workspaceRepoRoot, key) : null;
+    if (!log) throw new ControlPlaneServiceError('gone', 'Verification log is no longer retained.');
+    return log;
   }
 
   async subscribeRunEvents(input: ServiceSubscribeRunEventsInput): Promise<RunEventSubscription> {
@@ -906,7 +942,7 @@ export class DefaultControlPlaneService implements ControlPlaneService {
     }
     // Durable Activity is an audit trail, not a live lock. Check the *exact*
     // stored review base when a hold was recorded, without accepting a new base.
-    if (current.systemActivity?.some(entry => entry.code === 'docs_review_stale_base') &&
+    if (current.systemActivity?.some(entry => entry.kind === 'docs' && entry.code === 'docs_review_stale_base') &&
         !await this.#verifyDocsReviewBase?.(run, proposal.branch, proposal.reviewBaseSha)) {
       throw new ControlPlaneServiceError('conflict', 'The documentation review base has changed.', { details: { code: 'stale_docs_base' } });
     }
@@ -1697,11 +1733,28 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       throw new ControlPlaneServiceError('conflict', 'The workspace is held for authorized host inspection.');
     }
 
+    const handoff = repairHandoff(stoppedStep);
+    const slot = verificationSlot(stoppedStep.step);
+    const publication = await this.#pullRequests.findByRun(run.id);
+    if ((handoff || slot) && publication && (input.request.mode === 'start_over' || handoff?.placement === 'pr_finalization')) {
+      throw new ControlPlaneServiceError('conflict', 'Recovery cannot preserve custody of the existing pull request.');
+    }
+    if (input.request.mode === 'start_over' && getRunStepDefinition(stoppedStep.step)?.phase === 'pr' &&
+        steps.some(step => ['implementation.human_review', 'docs.human_review'].includes(step.step) && step.endedAt !== null)) {
+      throw new ControlPlaneServiceError('conflict', 'Restart would discard the candidate bound to implementation or Docs approval.');
+    }
+    let acceptedSource: string | null = null;
+    if (handoff && input.request.mode !== 'start_over') {
+      acceptedSource = await recovery.validateVerificationRecovery?.(run, handoff) ?? null;
+      if (!acceptedSource) throw new ControlPlaneServiceError('conflict', handoff.trigger === 'merge_conflict'
+        ? 'An authorized host operator must commit the exact recorded merge resolution on the clean retained run branch before Resume.'
+        : 'Resume requires the clean retained run branch at the recorded failing candidate.');
+    }
     const stoppedPhase = getRunStepDefinition(stoppedStep.step)?.phase ?? null;
 
     // Commit detection only matters for omitted mode outside the spec phase.
     let hasCommittedCheckpoints = false;
-    if (input.request.mode === undefined && stoppedPhase !== 'spec' && !publicationRecoveryStep(stoppedStep, run.failureReason ?? undefined)) {
+    if (input.request.mode === undefined && stoppedPhase !== 'spec' && !slot && !publicationRecoveryStep(stoppedStep, run.failureReason ?? undefined)) {
       try {
         hasCommittedCheckpoints = await recovery.detectCommittedCheckpoints({ run });
       } catch (error) {
@@ -1749,19 +1802,24 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       throw persistenceFailed(`Unknown re-dispatch step '${plan.reDispatchStep}'.`);
     }
     const startedAt = new Date().toISOString();
+    const failedOccurrence = steps.find(step => step.step === 'failed' && step.endedAt === null);
     let reopened;
     try {
       reopened = await this.#orchestrator.reopenFailedRun({
         runId: run.id,
         reDispatchStep: plan.reDispatchStep,
+        ...(failedOccurrence ? { expectedFailedOccurrenceId: failedOccurrence.id } : {}),
         runStep: buildEntryRunStep(reDispatchDefinition, startedAt),
-        ...(plan.mode === 'resume' && plan.reDispatchStep === 'docs.update' &&
+        ...(acceptedSource ? { destinationCheckpointResult: { originStepId: stoppedStep.id, expectedSource: acceptedSource } } :
+          plan.mode === 'resume' && slot && verificationCheckpoint(stoppedStep)?.publicationInput != null
+          ? { destinationCheckpointResult: verificationCheckpoint(stoppedStep)!.publicationInput as import('@autocatalyst/api-contract').JsonValue } :
+          plan.mode === 'resume' && plan.reDispatchStep === 'docs.update' &&
           docsProducerSchema.safeParse(stoppedStep.checkpointResult).success
           ? { destinationCheckpointResult: stoppedStep.checkpointResult } :
           plan.mode === 'resume' && plan.reDispatchStep === 'spec.author' &&
           hasSpecConvergenceState(stoppedStep.checkpointResult) && stoppedStep.checkpointResult !== null
           ? { destinationCheckpointResult: stoppedStep.checkpointResult } :
-          plan.reDispatchStep === 'pr.finalize' &&
+          plan.reDispatchStep === 'pr.integrate' &&
             (plan.mode === 'start_over' || publicationRecoveryStep(stoppedStep, run.failureReason ?? undefined))
             ? { destinationCheckpointResult: { kind: 'publication_recovery_epoch' } } : {})
       }, input.tenant);

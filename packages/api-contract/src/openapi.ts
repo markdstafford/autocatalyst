@@ -1,3 +1,4 @@
+import { verificationLogParamsSchema, verificationLogQuerySchema } from './verification-activity.js';
 import { docsNotReadyResponseSchema, runDocDiffProposalPath, runDocDiffProposalSchema } from './docs-review.js';
 import {
   runTestingGuideResultsPath, runTestResultsPath, runTestResultsResponseSchema,
@@ -196,6 +197,26 @@ export function generateOpenApiDocument(): OpenApiDocument {
   const RunListResponse = registry.register('RunListResponse', runListResponseSchema);
   registry.register('RunStateTransitionEvent', runStateTransitionEventSchema);
   const RunIdParams = registry.register('RunIdParams', runIdParamsSchema);
+  registry.registerPath({
+    method: 'get',
+    path: '/v1/runs/{id}/steps/{stepId}/verification-logs/{commandIndex}',
+    security: [{ bearerAuth: [] }],
+    request: { params: verificationLogParamsSchema, query: verificationLogQuerySchema },
+    responses: {
+      200: {
+        description: 'Retained phase log attachment.',
+        headers: {
+          'Content-Disposition': { schema: { type: 'string', example: 'attachment; filename="verification.log"' } },
+          'X-Content-Type-Options': { schema: { type: 'string', example: 'nosniff' } },
+          'Cache-Control': { schema: { type: 'string', example: 'no-store' } }
+        },
+        content: { 'text/plain': { schema: z.string() } }
+      },
+      400: jsonResponse(ErrorResponse, 'Invalid request.'), 401: jsonResponse(ErrorResponse, 'Unauthenticated.'),
+      403: jsonResponse(ErrorResponse, 'Not authorized.'), 404: jsonResponse(ErrorResponse, 'No recorded phase log.'),
+      410: jsonResponse(ErrorResponse, 'Recorded phase log is no longer retained.'), 500: jsonResponse(ErrorResponse, 'Unexpected I/O failure.')
+    }
+  });
   const RunStepListResponse = registry.register('RunStepListResponse', runStepListResponseSchema);
   const TestingGuideResults = registry.register('TestingGuideResults', testingGuideResultsSchema);
   const SaveTestingGuideResultsRequest = registry.register('SaveTestingGuideResultsRequest', saveTestingGuideResultsRequestSchema);

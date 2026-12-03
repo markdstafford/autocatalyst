@@ -245,6 +245,7 @@ export function createScriptedDetailClient(init?: { run?: Run }): ScriptedDetail
       }
       return { sessions: [...sessions] };
     },
+    readVerificationLog: notImplemented('readVerificationLog'),
     async getRunTestingGuide() {
       await gated();
       if (!guide) throw notFoundError();

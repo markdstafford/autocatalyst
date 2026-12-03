@@ -472,6 +472,15 @@ describe('orchestrator ingress methods', () => {
     expect(result.runs).toHaveLength(1);
   });
 
+  it('downloads the selected verification phase as a bearer-authorized attachment', async () => {
+    const fetchImplementation = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      new Response('check output', { headers: { 'content-type': 'text/plain' } }));
+    const client = createControlPlaneClient({ baseUrl: 'http://example.test', bearerToken: 'test-token', fetch: fetchImplementation });
+    expect(await (await client.readVerificationLog('run', 'step', 1, 'setup')).text()).toBe('check output');
+    expect(String(fetchImplementation.mock.calls[0]?.[0])).toBe('http://example.test/v1/runs/run/steps/step/verification-logs/1?phase=setup');
+    expect(new Headers(fetchImplementation.mock.calls[0]?.[1]?.headers).get('authorization')).toBe('Bearer test-token');
+  });
+
   it('listRunSteps sends GET to /v1/runs/:id/steps with bearer token', async () => {
     const mockFetch = vi.fn(async () =>
       new Response(JSON.stringify({ steps: [baseRunStep] }), { status: 200, headers: { 'content-type': 'application/json' } })

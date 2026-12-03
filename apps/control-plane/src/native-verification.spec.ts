@@ -1,0 +1,200 @@
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { expect, it } from 'vitest';
+import { projectVerificationSchema } from '@autocatalyst/api-contract';
+import { createNativeVerification } from './native-verification.js';
+import { createControlPlaneServer } from './server.js';
+
+const exec = promisify(execFile);
+const nativeTest = it.runIf(process.platform === 'darwin' || process.platform === 'linux');
+const executor = createNativeVerification(process.env['PATH'] ?? '/usr/bin:/bin');
+
+async function fixture(root: string, name: string) {
+  const run = join(root, name);
+  const repoRoot = join(run, 'repo');
+  const scratch = join(run, 'scratch');
+  await mkdir(repoRoot, { recursive: true });
+  await mkdir(scratch);
+  const git = (...args: string[]) => exec('/usr/bin/git', args, { cwd: repoRoot, env: {
+    PATH: '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
+    GIT_COMMITTER_NAME: 'Test', GIT_AUTHOR_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@localhost', GIT_AUTHOR_EMAIL: 'test@localhost'
+  } });
+  await git('init', '-q', '--template=');
+  await writeFile(join(repoRoot, 'tracked.txt'), 'original\n');
+  await git('add', '--', 'tracked.txt');
+  await git('commit', '-qm', 'fixture');
+  const candidateSha = (await git('rev-parse', 'HEAD')).stdout.trim();
+  await writeFile(join(repoRoot, 'tracked.txt'), 'dirty live checkout\n');
+  return { repoRoot, scratch, candidateSha, occurrenceId: name };
+}
+
+nativeTest('checks committed bytes and shares generated outputs only with the paired phase', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'verification-test-'));
+  try {
+    const input = await fixture(root, 'run');
+    const result = await executor.execute({
+      ...input, signal: new AbortController().signal, authorize: async () => true,
+      declaration: projectVerificationSchema.parse([
+        { name: 'first', setup: { command: 'printf marker > "$HOME/state"; printf generated > ./generated' },
+          command: 'test "$(cat tracked.txt)" = original && test "$(cat "$HOME/state")" = marker && cat generated' },
+        { name: 'second', command: 'test ! -e "$HOME/state" && test ! -e ./generated && printf clean' }
+      ])
+    });
+    expect(result.outcome).toBe('passed');
+    expect(result.phases.map(phase => phase.status)).toEqual(['passed', 'passed', 'passed']);
+    const key = result.phases[1]!.logKey!;
+    expect((await executor.readLog(input.repoRoot, key))?.toString()).toBe('generated');
+    const path = join(input.scratch, 'verification-' + key + '.log');
+    await unlink(path);
+    await symlink(join(input.repoRoot, 'tracked.txt'), path);
+    expect(await executor.readLog(input.repoRoot, key)).toBeNull();
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+nativeTest('fails a clean exit with tracked mutation and keeps later phases unopened', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'verification-test-'));
+  try {
+    const input = await fixture(root, 'run');
+    const result = await executor.execute({
+      ...input, signal: new AbortController().signal, authorize: async () => true,
+      declaration: projectVerificationSchema.parse([{ name: 'mutation', setup: {
+        command: 'printf "TOKEN=not-for-tails\n" >&2; echo edited > tracked.txt'
+      }, command: 'exit 88' }])
+    });
+    expect(result.outcome).toBe('failed');
+    expect(result.phases).toMatchObject([
+      { status: 'failed', phase: 'setup', exitCode: 0, termination: 'tracked_mutation', tail: '[redacted]\n' },
+      { status: 'not_run', phase: 'check' }
+    ]);
+    expect(result.phases[1]?.logKey).toBeUndefined();
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+nativeTest('runs twenty entries with default timeouts and no aggregate admission limit', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'verification-test-'));
+  try {
+    const input = await fixture(root, 'run');
+    const result = await executor.execute({
+      ...input, signal: new AbortController().signal, authorize: async () => true,
+      declaration: projectVerificationSchema.parse(Array.from({ length: 20 }, (_, i) => ({
+        name: 'check ' + i, setup: { command: 'touch ready' }, command: 'test -f ready'
+      })))
+    });
+    expect(result.outcome).toBe('passed');
+    expect(result.phases).toHaveLength(40);
+    expect(result.phases.every(phase => phase.status === 'passed')).toBe(true);
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 30_000);
+
+nativeTest('times out a phase with an attached grandchild and never certifies a pass', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'verification-test-'));
+  try {
+    const input = await fixture(root, 'run');
+    const result = await executor.execute({
+      ...input, signal: new AbortController().signal, authorize: async () => true,
+      declaration: projectVerificationSchema.parse([{ name: 'timeout', timeoutSeconds: 1,
+        command: 'sleep 60 & wait' }])
+    });
+    expect(result).toMatchObject({ outcome: 'failed', phases: [{ status: 'failed', termination: 'timeout' }] });
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 15_000);
+
+it.runIf(process.env['AUTOCATALYST_VERIFY_LOOPBACK_FIXTURE'] === '1')('overlaps two projects with port-zero listeners on a running native control plane', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'verification-test-'));
+  const app = await createControlPlaneServer({
+    databasePath: join(root, 'verification.sqlite'), bearerToken: 'fixture-token',
+    masterSecret: Buffer.alloc(32, 1).toString('base64'),
+    resolvePrincipal: () => ({ kind: 'human', id: 'operator', tenantId: 'test' })
+  });
+  try {
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    const script = [
+      'const http = require("node:http"), fs = require("node:fs/promises");',
+      'const [root, name, other] = process.argv.slice(1);',
+      'const marker = "same-name";',
+      'const server = http.createServer((_, res) => res.end(name));',
+      'server.listen({ host: "127.0.0.1", port: 0 }, async () => {',
+      '  for (const key of ["HOME", "TMPDIR", "XDG_CACHE_HOME"]) await fs.writeFile(process.env[key] + "/" + marker, name, { flag: "wx" });',
+      '  const port = server.address().port;',
+      '  await fs.writeFile(root + "/" + name + ".ready", String(port));',
+      '  let peer;',
+      '  while (!peer) { try { peer = await fs.readFile(root + "/" + other + ".ready", "utf8"); } catch { await new Promise(r => setTimeout(r, 20)); } }',
+      '  if (Number(peer) === port) throw new Error("endpoint contention");',
+      '  const response = await fetch("http://127.0.0.1:" + port).then(r => r.text());',
+      '  if (response !== name) throw new Error("wrong listener");',
+      '  await fs.writeFile(root + "/" + name + ".checked", response);',
+      '  while (!await fs.stat(root + "/" + other + ".checked").catch(() => null)) await new Promise(r => setTimeout(r, 20));',
+      '  for (const key of ["HOME", "TMPDIR", "XDG_CACHE_HOME"]) if (await fs.readFile(process.env[key] + "/" + marker, "utf8") !== name) throw new Error("private state changed");',
+      '  console.log(name, port); server.close();',
+      '});'
+    ].join('\n');
+    const run = async (name: string, other: string) => {
+      const command = [process.execPath, '-e', script, root, name, other].map(value =>
+        "'" + value.replaceAll("'", "'\\''") + "'").join(' ');
+      const registered = await app.inject({ method: 'POST', url: '/v1/projects', headers: { authorization: 'Bearer fixture-token' },
+        payload: { displayName: name, hostRepository: { provider: 'github', owner: 'fixtures', name },
+          repoUrl: 'https://example.test/' + name, allowUnsandboxedHostVerification: true,
+          verification: [{ name: 'Service check', command, timeoutSeconds: 15 }] } });
+      expect(registered.statusCode).toBe(201);
+      const project = registered.json();
+      return executor.execute({ ...await fixture(root, name), signal: new AbortController().signal,
+        authorize: async () => project.allowUnsandboxedHostVerification, declaration: projectVerificationSchema.parse(project.verification) });
+    };
+    const [first, second] = await Promise.all([run('first', 'second'), run('second', 'first')]);
+    expect([first.outcome, second.outcome]).toEqual(['passed', 'passed']);
+    expect(first.phases[0]?.tail).toMatch(/^first [0-9]+/u);
+    expect(second.phases[0]?.tail).toMatch(/^second [0-9]+/u);
+  } finally { await app.close(); await rm(root, { recursive: true, force: true }); }
+}, 30_000);
+
+nativeTest('cancels a started setup without launching its check', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'verification-test-'));
+  const controller = new AbortController();
+  try {
+    const input = await fixture(root, 'run');
+    const result = await executor.execute({
+      ...input, signal: controller.signal, authorize: async () => true,
+      reportProgress: async phases => {
+        if (phases[0]?.status === 'running') setTimeout(() => controller.abort(), 100);
+      },
+      declaration: projectVerificationSchema.parse([{ name: 'Cancel setup',
+        setup: { command: 'sleep 60 & wait' }, command: 'exit 88' }])
+    });
+    expect(result).toMatchObject({ outcome: 'canceled', phases: [
+      { phase: 'setup', status: 'canceled', termination: 'canceled' },
+      { phase: 'check', status: 'not_run' }
+    ] });
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 15_000);
+
+nativeTest('blocks missing opt-in and mismatched platform without starting commands', async () => {
+  const input = {
+    repoRoot: '/not-needed', candidateSha: 'a'.repeat(40), occurrenceId: 'denied', signal: new AbortController().signal,
+    declaration: projectVerificationSchema.parse([{ name: 'Must not launch', command: 'exit 88',
+      platform: process.platform === 'linux' ? 'darwin' : 'linux' }])
+  };
+  await expect(executor.execute({ ...input, authorize: async () => false })).resolves.toMatchObject({
+    outcome: 'blocked', reason: 'verification_executor_unavailable', phases: [{ status: 'not_run' }]
+  });
+  await expect(executor.execute({ ...input, authorize: async () => true })).resolves.toMatchObject({
+    outcome: 'blocked', reason: 'verification_platform_mismatch', phases: [{ status: 'not_run' }]
+  });
+});
+
+nativeTest('rechecks host permission before starting a later phase', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'verification-test-'));
+  try {
+    const input = await fixture(root, 'run');
+    let reads = 0;
+    const result = await executor.execute({
+      ...input, signal: new AbortController().signal, authorize: async () => ++reads <= 3,
+      declaration: projectVerificationSchema.parse([{ name: 'revoked', setup: { command: 'true' }, command: 'exit 88' }])
+    });
+    expect(result).toMatchObject({ outcome: 'blocked', reason: 'verification_executor_unavailable',
+      phases: [{ phase: 'setup', status: 'passed' }, { phase: 'check', status: 'not_run' }] });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

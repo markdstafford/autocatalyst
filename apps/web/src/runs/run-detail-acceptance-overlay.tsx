@@ -9,6 +9,7 @@ import { Dialog } from '../ui/dialog.js';
 import { Tooltip } from '../ui/tooltip.js';
 import { runDisplayTitle } from './run-fields.js';
 import { ImplementationGateDecision } from './spec-gate-decision.js';
+import { VerificationEvidence, gateVerification } from './verification-evidence.js';
 import type { RunDetailState } from './use-run-detail.js';
 
 export function RunDetailAcceptanceOverlay({ open, onClose, run, detail, currentPrincipalId, navigation, expandRef, viewRef }: {
@@ -24,6 +25,7 @@ export function RunDetailAcceptanceOverlay({ open, onClose, run, detail, current
   const [popoverContainer, setPopoverContainer] = useState<HTMLDivElement | null>(null);
   const state = detail.acceptance?.state;
   const title = runDisplayTitle(run);
+  const verification = gateVerification(detail.activity.steps.value);
   return (
     <Dialog open={open} onOpenChange={next => { if (!next) onClose(); }} fullScreen titleVisuallyHidden
       title={`Acceptance — ${title}`} finalFocus={() => expandRef.current ?? undefined} data-testid="acceptance-overlay">
@@ -47,6 +49,9 @@ export function RunDetailAcceptanceOverlay({ open, onClose, run, detail, current
       </div>
       <div className="min-h-0 flex-1 overflow-auto px-4 py-3">
         <div className="mx-auto h-full" style={{ maxWidth: 'var(--width-reading-column)' }}>
+          {open && run.currentStep === 'implementation.human_review' ? verification
+            ? <VerificationEvidence step={verification} readLog={detail.readVerificationLog} />
+            : <p className="text-sm text-subtext">Verification required</p> : null}
           {open ? <AcceptanceGuide detail={detail.acceptance} viewRef={viewRef}
             hasPullRequest={detail.pullRequest.status === 'success' && detail.pullRequest.value !== null} inDialog /> : null}
         </div>

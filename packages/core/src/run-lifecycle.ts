@@ -64,6 +64,8 @@ export interface ApplyRunDirectiveInput {
   readonly destinationCheckpointResult?: JsonValue;
   readonly reason?: string;
   readonly refreshPublication?: true;
+  readonly verifyPublicationRefresh?: true;
+  readonly reopenVerifiedDocs?: true;
   readonly publicationProvenance?: { readonly pullRequestId: string; readonly headSha: string; readonly expectedHeadSha?: string };
   readonly clock?: () => string;
 }
@@ -145,9 +147,12 @@ export async function applyRunDirective(input: ApplyRunDirectiveInput): Promise<
   const workflow = await requireRunWorkflow({ kind: 'existing_run', run: existing },
     input.workflowResolver ?? createPinnedRunWorkflowResolver(input.runs, false));
   const transition: TransitionResult =
-    input.refreshPublication && existing.currentStep === 'pr.open' && input.directive === 'revise' &&
+    input.reopenVerifiedDocs && existing.currentStep === 'pr.verify' && input.directive === 'advance' &&
+      workflow.steps.includes('docs.human_review')
+      ? { ok: true, workflowId: workflow.id, from: 'pr.verify', directive: 'advance', to: 'docs.human_review' }
+      : input.refreshPublication && (existing.currentStep === 'pr.open' || existing.currentStep === 'pr.finalize') && input.directive === 'revise' &&
       workflow.steps.includes('pr.finalize') && workflow.steps.includes('pr.open')
-      ? { ok: true, workflowId: workflow.id, from: 'pr.open', directive: 'revise', to: 'pr.finalize' }
+      ? { ok: true, workflowId: workflow.id, from: existing.currentStep, directive: 'revise', to: input.verifyPublicationRefresh ? 'pr.integrate' : 'pr.finalize' }
       : nextWorkflowStep(workflow, existing.currentStep, input.directive);
   if (!transition.ok) {
     throw new RunLifecycleError('invalid_transition', transition.message, { transitionCode: transition.code });

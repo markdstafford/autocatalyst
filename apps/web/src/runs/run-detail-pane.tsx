@@ -29,6 +29,7 @@ import { RunDocsPane } from './run-docs-pane.js';
 import { canDecideGate } from './gate-decision.js';
 import { docsActivityCopy, latestDocsOutcome } from './docs-review-state.js';
 import { RunDetailHeader } from './run-detail-header.js';
+import { VerificationEvidence, gateVerification } from './verification-evidence.js';
 import { RunActivity } from './run-activity.js';
 import { RunProgress } from './run-progress.js';
 import { RunDetailSummary } from './run-detail-summary.js';
@@ -320,6 +321,11 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
             )}
           </TabPanel>
           <TabPanel value="acceptance" className={panelClass}>
+            {run.currentStep === 'implementation.human_review' ? (() => {
+              const verification = gateVerification(detail.activity.steps.value);
+              return verification ? <VerificationEvidence step={verification} readLog={detail.readVerificationLog} /> :
+                <p className="text-sm text-subtext">Verification required</p>;
+            })() : null}
             {!acceptanceExpanded ? <AcceptanceGuide detail={acceptance} viewRef={paneGuide}
               hasPullRequest={detail.pullRequest.status === 'success' && detail.pullRequest.value !== null} /> : null}
           </TabPanel>
@@ -327,7 +333,7 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
             <RunDocsPane run={run} detail={detail} onActivity={() => setKeptTabId('activity')} />
           </TabPanel>
           <TabPanel value="activity" className={panelClass} keepMounted>
-            <RunActivity run={run} activity={detail.activity} sessions={detail.sessions} active={visibleTab === 'activity'} />
+            <RunActivity run={run} activity={detail.activity} sessions={detail.sessions} readLog={detail.readVerificationLog} active={visibleTab === 'activity'} />
           </TabPanel>
         </Tabs>
       </div>

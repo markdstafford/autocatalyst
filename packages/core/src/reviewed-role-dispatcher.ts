@@ -37,6 +37,7 @@ export interface ReviewContext extends Pick<ImplementationBuildReviewContext, 'r
   readonly routingDistinct?: boolean;
   readonly altitudeContext?: AltitudeReviewContext;
   readonly humanGuidance?: string;
+  readonly recoveryDiagnostics?: string;
 }
 
 export interface RepairTurnEvidence {

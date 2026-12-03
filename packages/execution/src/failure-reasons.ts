@@ -57,6 +57,23 @@ export const knownFailureReasonCodes = [
   'pr_publication_push_unverified',
   'pull_request_closed_without_merge',
   'run_branch_missing',
+  'merge_conflict',
+  'verification_failed',
+  'verification_executor_unavailable',
+  'verification_workspace_held',
+  'verification_workspace_unavailable',
+  'verification_binding_unavailable',
+  'verification_declaration_corrupt',
+  'verification_platform_mismatch',
+  'verification_publication_custody_unavailable',
+  'verification_target_unavailable',
+  'verification_candidate_changed',
+  'verification_integration_stale',
+  'verification_evidence_unavailable',
+  'verification_scratch_unavailable',
+  'verification_process_state_unknown',
+  'verification_log_unavailable',
+  'verification_checkout_or_log_unavailable',
 ] as const;
 
 export type KnownFailureReasonCode = typeof knownFailureReasonCodes[number];
