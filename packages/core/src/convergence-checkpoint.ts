@@ -54,7 +54,11 @@ export const implementationRevisionMarker = { kind: 'implementation_review_revis
 
 /** Walk only linked build occurrences. Crossing a human revision changes IDs from
  * ordinary resume settlement authority to candidates requiring new review evidence. */
-export function collectBuildReviewerHistory(build: RunStep, history: readonly RunStep[]) {
+export function collectBuildReviewerHistory(
+  build: RunStep,
+  history: readonly RunStep[],
+  finalHumanGuideGateRevisions?: ReadonlyMap<string, number>
+) {
   const resumed = new Set<string>();
   const revisionFindings = new Map<string, ConvergenceCheckpoint['rounds'][number]['findings'][number]>();
   let settlementCheckpoint: ConvergenceCheckpoint | undefined;
@@ -73,13 +77,16 @@ export function collectBuildReviewerHistory(build: RunStep, history: readonly Ru
     let source = byIndex.get(child.occurrence.index - 2);
     if (!link || !source || source.endedAt !== link.startedAt) break;
     if (link.step === 'implementation.human_review') {
-      // The closing gate checkpoint is stamped atomically with a human revise.
-      // A set-step is not a revision even if it produces the same sequence of names.
-      const marker = link.checkpointResult as { kind?: unknown } | null;
-      if (marker?.kind !== implementationRevisionMarker.kind || link.endedAt !== child.startedAt ||
-          source.step !== 'implementation.testing_guide') break;
-      const guide = source.checkpointResult as { kind?: unknown } | null;
+      if (link.endedAt !== child.startedAt || source.step !== 'implementation.testing_guide') break;
+      const guide = source.checkpointResult as { kind?: unknown; revision?: unknown } | null;
       if (guide?.kind !== 'testing_guide') break;
+      const marker = link.checkpointResult as { kind?: unknown } | null;
+      // Older replies finalized a guide pass atomically with the gate decision,
+      // before the revision marker existed. An operator jump can have the same
+      // step names and timestamps, but does not finalize a pass for that gate.
+      const legacyRevision = marker === null && typeof guide.revision === 'number' &&
+        finalHumanGuideGateRevisions?.get(link.id) === guide.revision;
+      if (marker?.kind !== implementationRevisionMarker.kind && !legacyRevision) break;
       let producer = byIndex.get(source.occurrence.index - 1);
       // Recovering a failed testing guide keeps the build it was generated for.
       while (producer?.step === 'failed') {

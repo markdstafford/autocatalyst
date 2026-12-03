@@ -2071,6 +2071,22 @@ export class DrizzleTestResultRepository implements TestResultRepository {
     return row === undefined ? null : rowToTestResult(row.result);
   }
 
+  async listFinalHumanGuideGateRevisions(input: { readonly runId: string; readonly tenant: string }): Promise<ReadonlyMap<string, number>> {
+    const rows = this.#database.drizzle.select({
+      gateStepId: testResults.gateStepId, guideRevision: testResults.guideRevision, testerJson: testResults.testerJson
+    }).from(testResults).innerJoin(runs, eq(runs.id, testResults.runId))
+      .where(and(eq(runs.id, input.runId), eq(runs.tenant, input.tenant), eq(testResults.state, 'final'),
+        isNotNull(testResults.gateStepId), isNotNull(testResults.guideRevision))).all();
+    const revisions = new Map<string, number>();
+    for (const row of rows) {
+      const tester = parseJsonValue(principalSchema, row.testerJson);
+      if (row.gateStepId !== null && row.guideRevision !== null && tester.kind === 'human' && tester.tenantId === input.tenant) {
+        revisions.set(row.gateStepId, row.guideRevision);
+      }
+    }
+    return revisions;
+  }
+
   async findWorkingByRun(runId: string): Promise<(TestResult & { gateStepId: string }) | null> {
     const row = this.#database.drizzle.select().from(testResults)
       .where(and(eq(testResults.runId, runId), eq(testResults.state, 'working'))).get();

@@ -144,6 +144,9 @@ describe('DrizzleDomainRepositories round-trip', () => {
       expect((await repos.testResults.listByRun(run.id)).map(result => result.id))
         .toEqual([legacy.id, final.id, secondFinal.id, draft.id]);
       expect((await repos.testResults.findLatestFinalByRun(run.id))?.id).toBe(secondFinal.id);
+      expect(await repos.testResults.listFinalHumanGuideGateRevisions(scope))
+        .toEqual(new Map([[firstGate.runStep.id, 1], [second.runStep.id, 1]]));
+      expect(await repos.testResults.listFinalHumanGuideGateRevisions({ ...scope, tenant: 'other' })).toEqual(new Map());
       await expect(reopen(second.runStep.id)).rejects.toMatchObject({ code: 'source_occurrence_mismatch' });
       expect(await repos.testResults.findWorkingByRun(run.id)).toMatchObject({ id: draft.id });
 

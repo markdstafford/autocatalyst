@@ -3852,7 +3852,7 @@ describe('run replies integration', () => {
       const { projectId } = await seedFeatureProject({ databasePath, repoUrl: `file://${upstream}` });
       const { runId } = await seedRunAtImplementationBuild(databasePath, projectId);
       const database = createSqliteDatabase({ path: databasePath });
-      const { feedback, runSteps, runs, projects, runWorkspaceMetadata } = createDrizzleDomainRepositories(database);
+      const { feedback, runSteps, runs, projects, runWorkspaceMetadata, testingGuides } = createDrizzleDomainRepositories(database);
       const owner = hardcodedDevelopmentPrincipal;
       const tenant = owner.tenantId;
       const timestamp = new Date().toISOString();
@@ -3965,6 +3965,35 @@ describe('run replies integration', () => {
       try {
         await service!.tick({ principal: owner, tenant, runId });
         await waitFor('implementation.human_review');
+        if (scenario === 'recover') {
+          // Reproduce an older revision: the gate decision was committed with a final
+          // testing pass, but the gate itself had no revision marker. The immediately
+          // preceding accepted build at the next gate has no findings of its own.
+          const gate = (await runSteps.listByRun(runId)).find(step =>
+            step.step === 'implementation.human_review' && step.endedAt === null)!;
+          const guide = (await testingGuides.findLatestByRun({ runId, tenant }))!;
+          const legacyRevision = await runs.recordRunStepTransition({
+            runId, expectedStep: gate.step, currentStep: 'implementation.build', terminal: false, sourceRunStepId: gate.id,
+            runStep: { phase: 'implementation', step: 'implementation.build', role: 'none', startedAt: new Date().toISOString(), endedAt: null, durationMs: null },
+            testingGuideDecision: {
+              action: 'revise', failures: [],
+              pass: { runId, tenant, gateStepId: gate.id, guideRevision: guide.revision, tester: owner,
+                items: guide.items.map(({ id }) => ({ id })) }
+            }
+          });
+          await runs.recordRunStepTransition({
+            runId, expectedStep: 'implementation.build', currentStep: 'implementation.testing_guide', terminal: false,
+            sourceRunStepId: legacyRevision.runStep.id,
+            runStep: { phase: 'implementation', step: 'implementation.testing_guide', role: 'none', startedAt: new Date().toISOString(), endedAt: null, durationMs: null },
+            checkpointResult: {
+              kind: 'convergence_review', step: 'implementation.build', maxRounds: 3, routing: { distinct: true },
+              outcome: 'converged', openFeedbackIds: [], lastPositions: {}, rounds: []
+            }
+          });
+          expect((await runSteps.findById(gate.id))?.checkpointResult).toBeNull();
+          await service!.tick({ principal: owner, tenant, runId });
+          await waitFor('implementation.human_review');
+        }
         expect((await post('replies', { kind: 'request_changes' })).statusCode).toBe(200);
         if (scenario === 'recover') {
           await waitFor('failed');

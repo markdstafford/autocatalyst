@@ -1317,7 +1317,12 @@ export class DefaultOrchestrator implements Orchestrator {
       const resolvedWorkspace = this.#resolveWorkspaceContext !== undefined
         ? await this.#resolveWorkspaceContext({ runId: input.runId }).catch(() => undefined)
         : undefined;
-      const reviewerHistory = collectBuildReviewerHistory(runStep, runSteps.filter(step => !repairOutcomes.has(step.id)));
+      const finalHumanGuideGateRevisions = runSteps.some(step =>
+        step.step === 'implementation.human_review' && step.endedAt !== null && step.checkpointResult === null)
+        ? await this.#testResults?.listFinalHumanGuideGateRevisions?.({ runId: run.id, tenant: run.tenant })
+        : undefined;
+      const reviewerHistory = collectBuildReviewerHistory(runStep, runSteps.filter(step => !repairOutcomes.has(step.id)),
+        finalHumanGuideGateRevisions);
       const result = await convergenceEngine.run({
         runId: input.runId,
         run,

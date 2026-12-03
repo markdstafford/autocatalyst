@@ -361,9 +361,10 @@ passes the run total; run-summary-totals.ts formats exact currency and displays 
 
 - `priorCheckpoint` is prompt history, not settlement authority. For #223, `orchestrator.ts` stamps a
   marker on the closed implementation gate when a human requests revision. The history collector
-  treats IDs beyond that edge as candidates, not ordinary resume IDs. It follows earlier marked
-  revisions and checks the converged producer and testing-guide receipt. Operator jumps and start-over
-  do not grant access to older findings.
+  treats IDs beyond that edge as candidates, not ordinary resume IDs. It checks the converged
+  producer and testing-guide checkpoint. For an unmarked legacy gate, `DrizzleTestResultRepository`
+  supplies the final human pass bound to that gate and guide revision; the adjacent exit to build
+  distinguishes revise from approval. A set-step leaves no final pass, and start-over breaks the chain.
 - `packages/core/src/convergence-checkpoint.ts` walks build → answered pause → build and build →
   failed → recovered build links by occurrence index. A round snapshot can replace the resume
   marker; answered pauses still link through persisted guidance and adjacent transition times.
