@@ -163,6 +163,43 @@ function collectOpenFeedbackIds(
   return lastRound.findings.filter((f) => f.blocking).map((f) => f.feedbackId);
 }
 
+type RevisionSettlement = NonNullable<ConvergenceCheckpoint['revisionSettlement']>;
+
+function isBlockingReviewerFeedback(
+  item: Feedback | null,
+  { runId, tenant }: ConvergenceEngineInput
+): item is Feedback & { status: 'open' | 'addressed' } {
+  return item !== null && (item.status === 'open' || item.status === 'addressed') &&
+    item.runId === runId && item.tenant === tenant && item.target === 'implementation' &&
+    item.thread[0]?.author.kind === 'model' && item.thread[0].author.tenantId === tenant;
+}
+
+function verifiedRevisionFindings(
+  review: NonNullable<ReviewContext['revisionReview']>,
+  result: ReviewerResult
+): RevisionSettlement['findings'] {
+  const verifications = result.verifiedRevisionFindings ?? [];
+  const candidates = new Map(review.findings.map(finding => [finding.feedbackId, finding]));
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const { feedbackId } of verifications) {
+    if (seen.has(feedbackId)) duplicates.add(feedbackId);
+    seen.add(feedbackId);
+  }
+  const normalize = (value: string) => value.trim().toLowerCase().replace(/\s+/g, ' ');
+  return verifications.filter(verification => {
+    const original = candidates.get(verification.feedbackId);
+    if (!original || duplicates.has(verification.feedbackId) ||
+        (verification.verification === 'fixed' && original.disposition?.disposition !== 'fixed')) return false;
+    return !(result.findings ?? []).some(finding =>
+      finding.externalId === original.feedbackId ||
+      (original.externalId !== undefined && finding.externalId === original.externalId) ||
+      normalize(finding.title) === normalize(original.title) ||
+      normalize(finding.body) === normalize(original.body)
+    );
+  });
+}
+
 interface AltitudeLoopState {
   startedRound: boolean;
   readonly allRounds: ConvergenceRoundRecord[];
@@ -177,7 +214,7 @@ interface AltitudeLoopState {
 }
 
 type AltitudeLoopOutcome =
-  | { readonly kind: 'accepted'; readonly resolvedWorkspace: WorkspaceContext | undefined }
+  | { readonly kind: 'accepted'; readonly resolvedWorkspace: WorkspaceContext | undefined; readonly revisionSettlement?: RevisionSettlement }
   | { readonly kind: 'escalated'; readonly reason: 'max_rounds' | 'oscillation' }
   | { readonly kind: 'failed'; readonly workResult: ConvergenceWorkResult }
   | { readonly kind: 'cancelled' };
@@ -193,22 +230,20 @@ export function createLayeredConvergenceEngine(
   const resolveEngineReviewerFeedback = async (
     feedbackIds: Iterable<string>,
     input: ConvergenceEngineInput,
-    feedback: FeedbackRepository
+    feedback: FeedbackRepository,
+    settlement?: RevisionSettlement
   ): Promise<void> => {
-    const { runId, tenant } = input;
+    const { tenant } = input;
     const repair = input.ciRepair !== undefined;
     const systemPrincipal: Principal = { id: 'system', kind: 'system', tenantId: tenant };
     const blocks = (item: Feedback | null): item is Feedback & { status: 'open' | 'addressed' } =>
-      item !== null && (
-        repair ? item.status === 'open' :
-          (item.status === 'open' || item.status === 'addressed') &&
-          item.runId === runId && item.tenant === tenant && item.target === 'implementation' &&
-          item.thread[0]?.author.kind === 'model' && item.thread[0].author.tenantId === tenant
-      );
+      repair ? item?.status === 'open' : isBlockingReviewerFeedback(item, input);
+    const verified = new Map(settlement?.findings.map(finding => [finding.feedbackId, finding]));
     for (const feedbackId of feedbackIds) {
       try {
         const existing = await feedback.findById(feedbackId);
         if (!blocks(existing)) continue;
+        const evidence = verified.get(feedbackId);
         await feedback.updateStatusAndAppendThread({
           feedbackId,
           expectedStatus: existing.status,
@@ -216,7 +251,9 @@ export function createLayeredConvergenceEngine(
           threadEntry: {
             id: options.idGenerator?.() ?? `thread_reviewer_resolved_${feedbackId}`,
             author: systemPrincipal,
-            body: 'Resolved by implementation convergence.',
+            body: settlement && evidence
+              ? `Resolved by implementation revision ${settlement.candidateSha} (${evidence.verification === 'fixed' ? 'fix verified' : 'no longer applicable'}): ${evidence.reason}`
+              : 'Resolved by implementation convergence.',
             createdAt: clock()
           },
           updatedAt: clock()
@@ -231,6 +268,53 @@ export function createLayeredConvergenceEngine(
     }
   };
 
+  async function finishBuild(
+    input: ConvergenceEngineInput,
+    checkpoint: ConvergenceCheckpoint,
+    createdIds: Iterable<string>,
+    workspace: WorkspaceContext | undefined
+  ): Promise<ConvergenceEngineResult> {
+    if (input.signal?.aborted) return cancelledConvergence;
+    if (input.ciRepair !== undefined) {
+      await resolveEngineReviewerFeedback(createdIds, input, guardConvergenceFeedback(options.feedback, input.commitResult));
+    } else {
+      const settlement = checkpoint.revisionSettlement;
+      const ids = new Set([...createdIds, ...(input.resumedReviewerFeedbackIds ?? [])]
+        .filter(id => !input.revisionReviewerFindings?.has(id)));
+      for (const finding of settlement?.findings ?? []) ids.add(finding.feedbackId);
+      if (ids.size > 0) {
+        try {
+          const settled = await commitConvergenceEffect(input.commitResult, async () => {
+            if (input.signal?.aborted) return false;
+            if (settlement) {
+              if (!workspace || await options.git.readCleanHead?.(workspace.workspaceRepoRoot) !== settlement.candidateSha) {
+                throw new Error('The verified implementation candidate changed before settlement.');
+              }
+              // The durable receipt precedes any writes. Recovery can replay only on
+              // the same candidate, and the status CAS makes each thread entry one-time.
+              await options.runSteps.updateCheckpoint({
+                runStepId: input.runStep.id, runId: input.runId, tenant: input.tenant,
+                checkpointResult: checkpoint as unknown as JsonValue
+              });
+            }
+            await resolveEngineReviewerFeedback(ids, input, options.feedback, settlement);
+            return true;
+          });
+          if (!settled) return cancelledConvergence;
+        } catch (error) {
+          options.logger?.warn('layered convergence reviewer feedback settlement failed', {
+            runId: input.runId,
+            step: input.stepDefinition.id,
+            errorName: error instanceof Error ? error.name : typeof error
+          });
+          return { workResult: { directive: 'fail', reason: 'reviewer_feedback_settlement_failed' }, checkpointResult: checkpoint };
+        }
+      }
+    }
+    if (input.signal?.aborted) return cancelledConvergence;
+    return { workResult: { directive: 'advance', result: checkpoint as unknown as Readonly<Record<string, unknown>> }, checkpointResult: checkpoint };
+  }
+
   async function runAltitude(params: {
     readonly altitude: ImplementationAltitude;
     readonly maxRounds: number;
@@ -241,8 +325,9 @@ export function createLayeredConvergenceEngine(
     /** Open, human-authored implementation feedback to deliver and resolve at this altitude.
      *  Only the build altitude carries entries; other altitudes receive an empty list. */
     readonly humanFeedback: readonly Feedback[];
+    readonly revisionFindings: readonly ReviewerFindingContext[];
   }): Promise<AltitudeLoopOutcome> {
-    const { altitude, maxRounds, depth, input, routes, state, humanFeedback } = params;
+    const { altitude, maxRounds, depth, input, routes, state, humanFeedback, revisionFindings } = params;
     const feedback = guardConvergenceFeedback(options.feedback, input.commitResult);
 
     // May start as undefined for runs whose workspace is provisioned during the first
@@ -329,6 +414,7 @@ export function createLayeredConvergenceEngine(
       const implReviewContext: ReviewContext = {
         previousRounds: [...(input.priorCheckpoint?.rounds ?? []), ...state.allRounds],
         routingDistinct: routes.routingInfo.distinct,
+        ...(revisionFindings.length > 0 ? { revisionFindings } : {}),
         ...(state.allRounds.length === 0 && input.humanGuidance !== undefined
           ? { humanGuidance: input.humanGuidance }
           : {}),
@@ -485,6 +571,22 @@ export function createLayeredConvergenceEngine(
       }
 
       // 4) Reviewer dispatch (read-only)
+      const candidateSha = revisionFindings.length && resolvedWorkspace
+        ? await options.git.readCleanHead?.(resolvedWorkspace.workspaceRepoRoot)
+        : undefined;
+      const revisionReview = candidateSha && (commitResult.commitSha === null || commitResult.commitSha === candidateSha)
+        ? {
+            candidateSha,
+            findings: revisionFindings.map(finding => {
+              const matches = implDispositions.filter(disposition => disposition.feedbackId === finding.feedbackId);
+              const disposition = matches.length === 1 ? matches[0] : undefined;
+              return {
+                ...finding,
+                ...(disposition && (disposition.disposition === 'fixed' ? disposition.summary.trim() : disposition.reason.trim())
+                  ? { disposition } : {})
+              };
+            })
+          } : undefined;
       if (input.stillOwns && !await input.stillOwns()) throw new Error('repair_claim_retired');
       if (input.signal?.aborted) return cancelled;
       const reviewDispatch: ReviewedRoleDispatchResult = await options.dispatcher.runRole({
@@ -500,6 +602,7 @@ export function createLayeredConvergenceEngine(
         reviewContext: {
           previousRounds: [...(input.priorCheckpoint?.rounds ?? []), ...state.allRounds],
           routingDistinct: routes.routingInfo.distinct,
+          ...(revisionReview ? { revisionReview } : {}),
           altitudeContext: {
             altitude,
             altitudeRound: roundNumber,
@@ -780,7 +883,10 @@ export function createLayeredConvergenceEngine(
       if (input.signal?.aborted) return cancelled;
       if (noBlocking) {
         await addressFixedHumanFeedback();
-        return { kind: 'accepted', resolvedWorkspace };
+        const findings = revisionReview ? verifiedRevisionFindings(revisionReview, reviewerResult) : [];
+        return { kind: 'accepted', resolvedWorkspace,
+          ...(revisionReview && findings.length > 0 ? { revisionSettlement: { candidateSha: revisionReview.candidateSha, findings } } : {})
+        };
       }
       if (escalation !== undefined) return { kind: 'escalated', reason: escalation };
     }
@@ -823,12 +929,15 @@ export function createLayeredConvergenceEngine(
     };
 
     let currentAltitude: ImplementationAltitude = ladder[0]!;
+    let finalWorkspace = input.workspace;
+    let revisionSettlement: RevisionSettlement | undefined;
 
     // Load open, human-authored implementation feedback once. A human revise reply at the
     // implementation.human_review gate persists such a record (target: implementation, status:
     // open); it must be delivered to the implementer and resolved by the build altitude rather
     // than silently ignored. Reviewer/system feedback (non-human authors) is excluded.
     let openHumanImplFeedback: readonly Feedback[] = [];
+    const revisionFindings: ReviewerFindingContext[] = [];
     try {
       const allFeedback = await options.feedback.listByRun(input.runId);
       openHumanImplFeedback = input.ciRepair !== undefined ? [] : allFeedback.filter(
@@ -837,11 +946,35 @@ export function createLayeredConvergenceEngine(
           fb.status === 'open' &&
           fb.thread[0]?.author.kind === 'human'
       );
+      if (!input.ciRepair) {
+        for (const item of allFeedback) {
+          const historical = input.revisionReviewerFindings?.get(item.id);
+          if (historical && isBlockingReviewerFeedback(item, input)) {
+            const { feedbackId, severity, externalId } = historical;
+            revisionFindings.push({
+              feedbackId, severity, title: item.title, body: item.body,
+              ...(externalId !== undefined ? { externalId } : {}),
+              ...(item.anchor !== undefined ? { anchor: item.anchor } : {})
+            });
+          }
+        }
+      }
     } catch (err) {
+      if (!input.ciRepair && input.revisionReviewerFindings?.size) throw err;
       options.logger?.warn('layered convergence open-feedback load failed', {
         runId: input.runId,
         errorName: err instanceof Error ? err.name : typeof err
       });
+    }
+
+    const retry = input.retryRevisionSettlement;
+    if (!input.ciRepair && retry?.outcome === 'converged' && retry.revisionSettlement && input.workspace &&
+        openHumanImplFeedback.length === 0 &&
+        retry.revisionSettlement.findings.every(finding => input.revisionReviewerFindings?.has(finding.feedbackId)) &&
+        await options.git.readCleanHead?.(input.workspace.workspaceRepoRoot) === retry.revisionSettlement.candidateSha) {
+      const createdIds = retry.rounds.flatMap(round => round.findings
+        .filter(finding => finding.source === 'reviewer').map(finding => finding.feedbackId));
+      return finishBuild(input, retry, createdIds, input.workspace);
     }
 
     for (const altitude of ladder) {
@@ -854,7 +987,8 @@ export function createLayeredConvergenceEngine(
         input,
         routes,
         state,
-        humanFeedback: altitude === 'build' ? openHumanImplFeedback : []
+        humanFeedback: altitude === 'build' ? openHumanImplFeedback : [],
+        revisionFindings: altitude === 'build' ? revisionFindings : []
       });
 
       if (altResult.kind === 'cancelled' || input.signal?.aborted) return cancelledConvergence;
@@ -905,6 +1039,8 @@ export function createLayeredConvergenceEngine(
         return { workResult, checkpointResult: checkpoint };
       }
 
+      finalWorkspace = altResult.resolvedWorkspace;
+      revisionSettlement = altResult.revisionSettlement;
       // Accepted at this altitude. If not the final altitude, capture a checkpoint ref.
       if (altitude !== finalAltitude) {
         // Find the last non-null implementerCommitSha from rounds at the current altitude.
@@ -979,37 +1115,8 @@ export function createLayeredConvergenceEngine(
       currentAltitude,
       acceptedCheckpoints: state.acceptedCheckpoints
     });
-    if (input.ciRepair !== undefined) {
-      await resolveEngineReviewerFeedback(state.createdReviewerFeedbackIds, input,
-        guardConvergenceFeedback(options.feedback, input.commitResult));
-    } else {
-      const ids = new Set([...state.createdReviewerFeedbackIds, ...(input.resumedReviewerFeedbackIds ?? [])]);
-      if (ids.size > 0) {
-        try {
-          const settled = await commitConvergenceEffect(input.commitResult, async () => {
-            if (input.signal?.aborted) return false;
-            await resolveEngineReviewerFeedback(ids, input, options.feedback);
-            return true;
-          });
-          if (!settled) return cancelledConvergence;
-        } catch (error) {
-          options.logger?.warn('layered convergence reviewer feedback settlement failed', {
-            runId: input.runId,
-            step: input.stepDefinition.id,
-            errorName: error instanceof Error ? error.name : typeof error
-          });
-          return { workResult: { directive: 'fail', reason: 'reviewer_feedback_settlement_failed' }, checkpointResult: checkpoint };
-        }
-      }
-    }
-    if (input.signal?.aborted) return cancelledConvergence;
-    return {
-      workResult: {
-        directive: 'advance',
-        result: checkpoint as unknown as Readonly<Record<string, unknown>>
-      },
-      checkpointResult: checkpoint
-    };
+    return finishBuild(input, revisionSettlement ? { ...checkpoint, revisionSettlement } : checkpoint,
+      state.createdReviewerFeedbackIds, finalWorkspace);
   }
 
   return {

@@ -171,6 +171,14 @@ export function createRunWorkspaceGitPort(options: RunWorkspaceGitPortOptions): 
       return stdout.trim();
     },
 
+    async readCleanHead(workspaceRepoRoot) {
+      await assertContainment(options.workspacesRoot, workspaceRepoRoot);
+      const { stdout: status } = await execFileAsync('git', ['status', '--porcelain', '--untracked-files=normal'], { cwd: workspaceRepoRoot });
+      if (status.trim() !== '') return null;
+      const { stdout } = await execFileAsync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { cwd: workspaceRepoRoot });
+      return stdout.trim();
+    },
+
     async getDiffText(input) {
       validateDiffRef(input.baseRef);
       validateDiffRef(input.headRef);

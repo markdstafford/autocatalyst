@@ -2,9 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Run, RunStep } from '@autocatalyst/api-contract';
 import type { RunStepRepository, UpdateRunStepCheckpointInput } from './domain-repositories.js';
 import {
+  collectBuildReviewerHistory,
   collectResumedReviewerFeedbackIds,
   getConvergenceEscalationPause,
-  recordConvergenceEscalationGuidance
+  recordConvergenceEscalationGuidance,
+  implementationRevisionMarker
 } from './convergence-checkpoint.js';
 
 const timestamp = '2026-01-01T00:00:00.000Z';
@@ -144,6 +146,47 @@ describe('convergence checkpoint helpers', () => {
       expect(collectResumedReviewerFeedbackIds({
         ...resumed, occurrence: { index: 3, attempt: 2 }, checkpointResult: build.checkpointResult
       }, [build, pause])).toEqual([]);
+    });
+
+    it('carries revision candidates across marked gates and guidance, without granting resume authority', () => {
+      const { build, pause, resumed } = makeChain();
+      const converged = {
+        ...(build.checkpointResult as object), outcome: 'converged',
+        rounds: [], openFeedbackIds: []
+      };
+      const guide = makeRunStep({
+        id: 'guide', step: 'implementation.testing_guide', occurrence: { index: 3, attempt: 1 },
+        endedAt: timestamp, checkpointResult: { kind: 'testing_guide', revision: 1 }
+      });
+      const gate = makeRunStep({
+        id: 'gate', step: 'implementation.human_review', occurrence: { index: 4, attempt: 1 },
+        endedAt: timestamp, checkpointResult: implementationRevisionMarker
+      });
+      const revision = makeRunStep({
+        id: 'revision', step: 'implementation.build', occurrence: { index: 5, attempt: 3 },
+        endedAt: timestamp, checkpointResult: converged
+      });
+      const laterGuide = { ...guide, id: 'guide2', occurrence: { index: 6, attempt: 2 },
+        checkpointResult: { kind: 'testing_guide', revision: 2 } };
+      const laterGate = { ...gate, id: 'gate2', occurrence: { index: 7, attempt: 2 } };
+      const laterRevision = { ...revision, id: 'revision2', occurrence: { index: 8, attempt: 4 }, endedAt: null };
+      const history = [build, pause, { ...resumed, endedAt: timestamp, checkpointResult: converged }, guide, gate, revision, laterGuide, laterGate];
+      expect([...collectBuildReviewerHistory(laterRevision, history).revisionFindings.keys()])
+        .toEqual(['earlier', 'latest']);
+      expect(collectResumedReviewerFeedbackIds(laterRevision, history)).toEqual([]);
+      const legacyHistory = history.map(step => step.id === gate.id ? { ...step, checkpointResult: null } : step);
+      const receipt = new Map([[gate.id, 1]]);
+      const legacy = collectBuildReviewerHistory(laterRevision, legacyHistory, receipt);
+      expect([...legacy.revisionFindings.keys()]).toEqual(['earlier', 'latest']);
+      expect(legacy.resumed.size).toBe(0);
+      // A set-step can look identical in step history but leaves no final pass.
+      expect(collectBuildReviewerHistory(laterRevision, legacyHistory).revisionFindings.size).toBe(0);
+      expect(collectBuildReviewerHistory(laterRevision, legacyHistory, new Map([[laterGate.id, 1]])).revisionFindings.size).toBe(0);
+      expect(collectBuildReviewerHistory(laterRevision, legacyHistory, new Map([[gate.id, 2]])).revisionFindings.size).toBe(0);
+      expect(collectBuildReviewerHistory(laterRevision, legacyHistory.map(step => step.id === gate.id
+        ? { ...step, endedAt: '2026-01-01T00:01:00.000Z' } : step), receipt).revisionFindings.size).toBe(0);
+      // A filtered-out CI repair outcome must break the history chain.
+      expect(collectBuildReviewerHistory(laterRevision, history.filter(step => step.id !== revision.id)).revisionFindings.size).toBe(0);
     });
   });
 

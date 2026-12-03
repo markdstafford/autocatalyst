@@ -50,23 +50,64 @@ function asCheckpoint(value: JsonValue | null): ConvergenceEscalationPauseCheckp
   return value as unknown as ConvergenceEscalationPauseCheckpoint;
 }
 
-/** Read reviewer IDs from earlier occurrences of this build's guidance and recovery chain. */
-export function collectResumedReviewerFeedbackIds(build: RunStep, history: readonly RunStep[]): readonly string[] {
-  if (build.step !== 'implementation.build') return [];
+export const implementationRevisionMarker = { kind: 'implementation_review_revision' } as const;
+
+/** Walk only linked build occurrences. Crossing a human revision changes IDs from
+ * ordinary resume settlement authority to candidates requiring new review evidence. */
+export function collectBuildReviewerHistory(
+  build: RunStep,
+  history: readonly RunStep[],
+  finalHumanGuideGateRevisions?: ReadonlyMap<string, number>
+) {
+  const resumed = new Set<string>();
+  const revisionFindings = new Map<string, ConvergenceCheckpoint['rounds'][number]['findings'][number]>();
+  let settlementCheckpoint: ConvergenceCheckpoint | undefined;
+  if (build.step !== 'implementation.build') return { resumed, revisionFindings, settlementCheckpoint };
   const byIndex = new Map(history.filter(step => step.runId === build.runId).map(step => [step.occurrence.index, step]));
-  const ids = new Set<string>();
+  const readBuild = (step: RunStep) => {
+    const cp = convergenceCheckpointSchema.safeParse(step.checkpointResult);
+    return cp.success && cp.data.step === 'implementation.build' ? cp.data : undefined;
+  };
+  const ownCheckpoint = readBuild(build);
+  if (ownCheckpoint?.revisionSettlement) settlementCheckpoint = ownCheckpoint;
   let child = build;
+  let crossedRevision = false;
   while (true) {
     const link = byIndex.get(child.occurrence.index - 1);
-    const source = byIndex.get(child.occurrence.index - 2);
-    if (!link || source?.step !== 'implementation.build' || source.endedAt !== link.startedAt) break;
-    const checkpoint = convergenceCheckpointSchema.safeParse(source.checkpointResult);
-    if (link.step === 'implementation.awaiting_input') {
+    let source = byIndex.get(child.occurrence.index - 2);
+    if (!link || !source || source.endedAt !== link.startedAt) break;
+    if (link.step === 'implementation.human_review') {
+      if (link.endedAt !== child.startedAt || source.step !== 'implementation.testing_guide') break;
+      const guide = source.checkpointResult as { kind?: unknown; revision?: unknown } | null;
+      if (guide?.kind !== 'testing_guide') break;
+      const marker = link.checkpointResult as { kind?: unknown } | null;
+      // Older replies finalized a guide pass atomically with the gate decision,
+      // before the revision marker existed. An operator jump can have the same
+      // step names and timestamps, but does not finalize a pass for that gate.
+      const legacyRevision = marker === null && typeof guide.revision === 'number' &&
+        finalHumanGuideGateRevisions?.get(link.id) === guide.revision;
+      if (marker?.kind !== implementationRevisionMarker.kind && !legacyRevision) break;
+      let producer = byIndex.get(source.occurrence.index - 1);
+      // Recovering a failed testing guide keeps the build it was generated for.
+      while (producer?.step === 'failed') {
+        const failedGuide = byIndex.get(producer.occurrence.index - 1);
+        if (failedGuide?.step !== 'implementation.testing_guide' || failedGuide.endedAt !== producer.startedAt) break;
+        source = failedGuide;
+        producer = byIndex.get(source.occurrence.index - 1);
+      }
+      if (producer?.step !== 'implementation.build' || producer.endedAt !== source.startedAt ||
+          readBuild(producer)?.outcome !== 'converged') break;
+      source = producer;
+      crossedRevision = true;
+    } else if (source.step !== 'implementation.build') {
+      break;
+    } else if (link.step === 'implementation.awaiting_input') {
       const answer = asCheckpoint(link.checkpointResult);
       const pauseMarker = link.checkpointResult as { abandonedBySetStep?: unknown } | null;
+      const checkpoint = readBuild(source);
       if (link.endedAt !== child.startedAt || typeof answer?.pause.humanGuidance !== 'string' ||
-          pauseMarker?.abandonedBySetStep === true || !checkpoint.success || checkpoint.data.step !== source.step ||
-          (checkpoint.data.outcome !== 'max_rounds' && checkpoint.data.outcome !== 'oscillation')) break;
+          pauseMarker?.abandonedBySetStep === true ||
+          (checkpoint?.outcome !== 'max_rounds' && checkpoint?.outcome !== 'oscillation')) break;
 
       // Round snapshots replace the initial resume marker. The answered pause and
       // exact adjacent transitions remain as durable evidence of the link.
@@ -82,16 +123,25 @@ export function collectResumedReviewerFeedbackIds(build: RunStep, history: reado
     }
     // Only recovery leaves a terminal failure; direct re-dispatch to build is
     // resume, not start-over (which enters implementation.plan).
-    if (checkpoint.success && checkpoint.data.step === source.step) {
-      for (const round of checkpoint.data.rounds) {
-        for (const finding of round.findings) {
-          if (finding.source === 'reviewer') ids.add(finding.feedbackId);
-        }
+    const checkpoint = readBuild(source);
+    if (child.id === build.id && link.step === 'failed' && !settlementCheckpoint && checkpoint?.revisionSettlement) {
+      settlementCheckpoint = checkpoint;
+    }
+    for (const round of checkpoint?.rounds ?? []) {
+      for (const finding of round.findings) {
+        if (finding.source !== 'reviewer') continue;
+        if (crossedRevision) revisionFindings.set(finding.feedbackId, finding);
+        else resumed.add(finding.feedbackId);
       }
     }
     child = source;
   }
-  return [...ids];
+  return { resumed, revisionFindings, settlementCheckpoint };
+}
+
+/** Read reviewer IDs from earlier occurrences of this build's guidance and recovery chain. */
+export function collectResumedReviewerFeedbackIds(build: RunStep, history: readonly RunStep[]): readonly string[] {
+  return [...collectBuildReviewerHistory(build, history).resumed];
 }
 
 export async function getConvergenceEscalationPause(

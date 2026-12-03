@@ -189,6 +189,19 @@ function specFindingItem(target: ProviderSchemaProjectionTarget) {
 }
 
 function buildReviewerResultProjection(target: ProviderSchemaProjectionTarget, spec = false): ProviderStructuredOutputSchema {
+  const verifiedRevisionFindings = {
+    type: 'array',
+    items: {
+      type: 'object',
+      properties: {
+        feedbackId: { type: 'string' },
+        verification: { type: 'string', enum: ['fixed', 'not_applicable'] },
+        reason: { type: 'string' }
+      },
+      required: ['feedbackId', 'verification', 'reason'],
+      additionalProperties: false
+    }
+  };
   if (target === 'openai_agents_output_type') {
     // OpenAI strict mode requires type: 'object' at the root — bare anyOf is rejected by the SDK.
     // Discriminated union enforcement (satisfied requires no findings, findings requires non-empty)
@@ -202,9 +215,10 @@ function buildReviewerResultProjection(target: ProviderSchemaProjectionTarget, s
             { type: 'array', items: spec ? specFindingItem(target) : strictFindingItem },
             { type: 'null' }
           ]
-        }
+        },
+        ...(!spec ? { verifiedRevisionFindings: { anyOf: [verifiedRevisionFindings, { type: 'null' }] } } : {})
       },
-      required: ['status', 'findings'],
+      required: ['status', 'findings', ...(!spec ? ['verifiedRevisionFindings'] : [])],
       additionalProperties: false
     };
   }
@@ -215,7 +229,8 @@ function buildReviewerResultProjection(target: ProviderSchemaProjectionTarget, s
     type: 'object',
     properties: {
       status: { type: 'string', enum: ['satisfied', 'findings'] },
-      findings: { type: 'array', items: spec ? specFindingItem(target) : claudeFindingItem }
+      findings: { type: 'array', items: spec ? specFindingItem(target) : claudeFindingItem },
+      ...(!spec ? { verifiedRevisionFindings } : {})
     },
     required: ['status'],
     additionalProperties: false

@@ -26,9 +26,15 @@ const findingsReviewerResultSchema = z.object({
   findings: z.array(reviewerFindingSchema).min(1)
 }).strict();
 
+const verifiedRevisionFindingSchema = z.object({
+  feedbackId: z.string().min(1),
+  verification: z.enum(['fixed', 'not_applicable']),
+  reason: z.string().trim().min(1)
+}).strict();
+
 export const reviewerResultSchema = z.discriminatedUnion('status', [
-  satisfiedReviewerResultSchema,
-  findingsReviewerResultSchema
+  satisfiedReviewerResultSchema.extend({ verifiedRevisionFindings: z.array(verifiedRevisionFindingSchema).optional() }),
+  findingsReviewerResultSchema.extend({ verifiedRevisionFindings: z.array(verifiedRevisionFindingSchema).optional() })
 ]);
 
 const specFindingBaseSchema = reviewerFindingSchema.omit({ anchor: true });
@@ -166,6 +172,10 @@ export const convergenceCheckpointSchema = z.object({
   depth: implementationConvergenceDepthSchema.optional(),
   currentAltitude: implementationAltitudeSchema.optional(),
   acceptedCheckpoints: z.array(altitudeCheckpointRefSchema).optional(),
+  revisionSettlement: z.object({
+    candidateSha: z.string().min(1),
+    findings: z.array(verifiedRevisionFindingSchema).min(1)
+  }).strict().optional(),
   cumulativeSummary: z.unknown().optional()
 }).strict();
 

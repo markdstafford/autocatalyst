@@ -347,6 +347,7 @@ passes the run total; run-summary-totals.ts formats exact currency and displays 
 ## Reviewed spec authoring (#147)
 
 - Normal dispatch in `packages/core/src/orchestrator.ts` selects `createLayeredConvergenceEngine().runSpec` for file-canonical `spec.author` with both roles. `spec-convergence.ts` owns role/round scheduling, bounded corrections, candidate custody and digest, stable finding intake, dispositions, and resumable completion. Bug and file-issue continue one-shot; the build strategy retains build contracts and checkpoint refs.
+- For bug `spec.author`, the execution context can fall back to the bare step prompt. The tracked issue is canonical; return the triage as an object in `scratch/step-result.json` (generic contract), not as a committed spec. On advance, the orchestrator records the returned object on the step checkpoint and creates an issue-canonical `bug_triage` artifact on a best-effort basis.
 - `spec-authoring-context.ts` builds the paired contexts. `apps/control-plane/src/server.ts` pins each resolved profile and picks the capture contract by trusted step/role; `spec-authoring-context-loader.ts` supplies ownership, request and issue context, without a second feedback source. `packages/execution/src/{result-contracts,provider-schema-projection,structured-result-capture}.ts` separate bare author, reviewed author, spec reviewer and build reviewer capture; the provider transport can turn a question into a native runner pause before completed-payload validation.
 - Candidate files reside in the sibling scratch root and are read with no-follow plus digest verification. `spec-authoring-service.ts` compares to Git HEAD and commits the one selected path (if changed); `spec-frontmatter.ts` preserves creation metadata and avoids date-only changes. The step checkpoint carries a public audit and host-only `privateSpecReview`; run steps/events redact that field, and reviewed terminal payloads are not streamed to clients. Explicit resume, or default recovery after selection, can recover from a successful commit and incomplete artifact/feedback writes.
 - `spec-anchor-validator.ts` counts overlapping exact matches and returns unique ranges in Unicode code points; `spec-convergence.ts` requires uniqueness in both the intake candidate and selected Markdown, and persists binding or a fallback reason. `DrizzleFeedbackRepository` owns retryable model finding creation and scoped idempotent anchor set/clear. A fixed model item resolves; a valid author decline is `wont_fix`; a re-raised fix stays open. Human fixes await the originator's confirmation. The gate still uses the existing per-target open/addressed predicate.
@@ -356,8 +357,14 @@ passes the run total; run-summary-totals.ts formats exact currency and displays 
 - The reviewed spec strategy records binding decisions, bounded handoff, and the separate human gate in `packages/core/src/spec-convergence.ts`. **Pending human-doc approval:** propose the reviewed-spec loop and bounded handoff in `context-human/concepts/review.md`, and model quote binding, target-level fallback, and disposition versus human confirmation in `context-human/concepts/feedback.md`. Route both through the human-owned doc proposal/approval path (`docs.update` / `docs.human_review`, ADR-029); neither concept was edited at implementation build.
 - Verification: `pnpm nx test control-plane -- spec-convergence.integration.spec.ts fake-mode.integration.spec.ts` uses production dispatch with deterministic adapters and real Git. `pnpm nx test execution -- spec-review-contracts.spec.ts` covers role-scoped contracts.
 
-## Reviewer feedback after build guidance
+## Reviewer feedback after build guidance or implementation revision
 
+- `priorCheckpoint` is prompt history, not settlement authority. For #223, `orchestrator.ts` stamps a
+  marker on the closed implementation gate when a human requests revision. The history collector
+  treats IDs beyond that edge as candidates, not ordinary resume IDs. It checks the converged
+  producer and testing-guide checkpoint. For an unmarked legacy gate, `DrizzleTestResultRepository`
+  supplies the final human pass bound to that gate and guide revision; the adjacent exit to build
+  distinguishes revise from approval. A set-step leaves no final pass, and start-over breaks the chain.
 - `packages/core/src/convergence-checkpoint.ts` walks build → answered pause → build and build →
   failed → recovered build links by occurrence index. A round snapshot can replace the resume
   marker; answered pauses still link through persisted guidance and adjacent transition times.
@@ -374,6 +381,13 @@ passes the run total; run-summary-totals.ts formats exact currency and displays 
   settlement write followed by recovery and approval, and verifies ordinary recovery leaves a
   terminal CI repair's finding untouched. Approval and PATCH retain existing originator rules;
   findings outside the chain stay untouched and already-blocked gates are not backfilled.
+- `implementation-build-context.ts` delivers the historical IDs to the implementer and the
+  same-round dispositions and clean HEAD SHA to the reviewer. `reviewer_result.v1` optionally
+  records `verifiedRevisionFindings` (with provider projections in `packages/execution`).
+  The layered engine rejects contradictory re-raises and persists `revisionSettlement` before
+  any status writes. On retry it can replay only on the same clean commit; otherwise a fresh review
+  must verify the remaining IDs. `apps/control-plane/src/integration.spec.ts` covers approval,
+  blockers and recovery after a partial write with real Git and SQLite.
 
 ## Source tree
 

@@ -414,6 +414,8 @@ export interface SessionRepository {
 
 export interface TestResultRepository {
   findLatestFinalByRun(runId: string): Promise<TestResult | null>;
+  /** Durable human gate decisions, keyed by gate occurrence, for pre-marker history. */
+  listFinalHumanGuideGateRevisions?(input: { readonly runId: string; readonly tenant: string }): Promise<ReadonlyMap<string, number>>;
   findWorkingByRun(runId: string): Promise<(TestResult & { readonly gateStepId: string }) | null>;
   saveWorking(input: WriteTestingGuidePassInput): Promise<TestResult>;
   finalize(input: FinalizeTestingGuidePassInput): Promise<TestResult>;

@@ -119,6 +119,21 @@ describe('implementation-build context builders', () => {
     expect(inputs.approvedSpec?.relativePath).toBe('context-human/specs/feature-real-prompts.md');
   });
 
+  it('renders ID-specific evidence on the committed revision in the reviewer turn', () => {
+    const evidence = {
+      candidateSha: 'new-head',
+      findings: [{
+        feedbackId: 'old-id', severity: 'blocker', title: 'Input validation', body: 'Empty input reaches the writer.',
+        disposition: { feedbackId: 'old-id', disposition: 'fixed', summary: 'The parse test now checks empty input.' }
+      }]
+    } as const;
+    const input = { ...baseInput, reviewContext: { revisionReview: evidence } };
+    expect(buildImplementationBuildPrompt(input)).toContain('committed revision new-head');
+    expect(buildImplementationBuildPrompt(input)).toContain('The parse test now checks empty input.');
+    expect(buildImplementationBuildPrompt(input)).toContain('verifiedRevisionFindings');
+    expect(buildImplementationBuildTaskInputs(input).revisionReview).toEqual(evidence);
+  });
+
   it('builds implementer task inputs with the disposition contract and per-round result file', () => {
     const inputs = buildImplementationBuildTaskInputs({ ...baseInput, role: 'implementer' });
 

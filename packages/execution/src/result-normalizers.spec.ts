@@ -229,10 +229,10 @@ describe('reviewerNullFindingsNormalizer', () => {
     reviewerNullFindingsNormalizer.normalize({ candidate, step: 'implementation.build', schemaId, attempt: 0 });
 
   it('strips findings: null from reviewer results', () => {
-    expect(normalize({ status: 'satisfied', findings: null })).toEqual({
+    expect(normalize({ status: 'satisfied', findings: null, verifiedRevisionFindings: null })).toEqual({
       status: 'changed',
       candidate: { status: 'satisfied' },
-      message: 'Stripped null findings from reviewer result.'
+      message: 'Stripped null optional fields from reviewer result.'
     });
   });
 

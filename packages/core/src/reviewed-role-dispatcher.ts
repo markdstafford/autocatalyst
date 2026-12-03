@@ -1,4 +1,5 @@
 import type { SpecReviewSessionInput } from './spec-convergence.js';
+import type { ImplementationBuildReviewContext } from './implementation-build-context.js';
 import type { JsonValue } from '@autocatalyst/api-contract';
 import type {
   AltitudeCheckpointRef,
@@ -24,7 +25,7 @@ export interface AltitudeReviewContext {
   readonly findingCategories?: readonly string[];
 }
 
-export interface ReviewContext {
+export interface ReviewContext extends Pick<ImplementationBuildReviewContext, 'revisionFindings' | 'revisionReview'> {
   readonly previousFindings?: readonly ReviewerFindingContext[];
   readonly requiredDispositions?: readonly {
     feedbackId: string;
