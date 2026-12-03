@@ -125,6 +125,7 @@ function buildLayeredCheckpoint(args: {
   readonly depth: ResolvedStepConvergencePolicy['depth'];
   readonly currentAltitude: ImplementationAltitude;
   readonly acceptedCheckpoints: readonly AltitudeCheckpointRef[];
+  readonly reworkSourceSha: string | undefined;
 }): ConvergenceCheckpoint {
   const routing: ConvergenceCheckpoint['routing'] = {
     distinct: args.routes.routingInfo.distinct,
@@ -151,7 +152,8 @@ function buildLayeredCheckpoint(args: {
     lastPositions,
     depth: args.depth,
     currentAltitude: args.currentAltitude,
-    acceptedCheckpoints: args.acceptedCheckpoints.map((c) => c)
+    acceptedCheckpoints: args.acceptedCheckpoints.map((c) => c),
+    ...(args.reworkSourceSha ? { reworkSourceSha: args.reworkSourceSha } : {})
   };
 }
 
@@ -202,6 +204,7 @@ function verifiedRevisionFindings(
 
 interface AltitudeLoopState {
   startedRound: boolean;
+  reworkSourceSha: string | undefined;
   readonly allRounds: ConvergenceRoundRecord[];
   readonly acceptedCheckpoints: AltitudeCheckpointRef[];
   lastImplementerLastPosition: string | undefined;
@@ -415,6 +418,7 @@ export function createLayeredConvergenceEngine(
         previousRounds: [...(input.priorCheckpoint?.rounds ?? []), ...state.allRounds],
         routingDistinct: routes.routingInfo.distinct,
         ...(revisionFindings.length > 0 ? { revisionFindings } : {}),
+        ...(input.recoveryDiagnostics ? { recoveryDiagnostics: input.recoveryDiagnostics } : {}),
         ...(state.allRounds.length === 0 && input.humanGuidance !== undefined
           ? { humanGuidance: input.humanGuidance }
           : {}),
@@ -532,12 +536,34 @@ export function createLayeredConvergenceEngine(
 
       // 2) Commit implementer changes
       const commitMessage = `convergence(${input.stepDefinition.id}): ${altitude} round ${roundNumber} implementer`;
+      const rework = input.verificationRework;
+      const parent = state.reworkSourceSha;
       const commitResult = await commitConvergenceEffect(input.commitResult, () => options.git.commitFiles({
         runId: input.runId,
         workspaceRepoRoot: resolvedWorkspace?.workspaceRepoRoot ?? '',
         message: commitMessage,
-        allowEmpty: true
+        allowEmpty: true,
+        ...(rework && parent ? { verificationRework: {
+          branch: rework.branch, parent,
+          record: async (candidateSha, applied) => {
+            await options.runSteps.updateCheckpoint({
+              tenant: input.tenant, runId: input.runId, runStepId: input.runStep.id,
+              checkpointResult: {
+                ...buildLayeredCheckpoint({
+                  step: input.stepDefinition.id, maxRounds, routes, rounds: state.allRounds, outcome: 'max_rounds',
+                  openFeedbackIds: collectOpenFeedbackIds(state.allRounds), depth, currentAltitude: altitude,
+                  lastImplementerLastPosition: state.lastImplementerLastPosition,
+                  lastReviewerLastPosition: state.lastReviewerLastPosition,
+                  acceptedCheckpoints: state.acceptedCheckpoints,
+                  reworkSourceSha: applied ? candidateSha : parent
+                }),
+                ...(!applied ? { preparedReworkSha: candidateSha } : {})
+              } as unknown as JsonValue
+            });
+          }
+        } } : {})
       })) ?? { commitSha: null, changedFileCount: 0, changedFilePaths: [] };
+      if (rework && commitResult.commitSha) state.reworkSourceSha = commitResult.commitSha;
 
       // Update cumulative altitude tracking so no-op rounds can re-run deterministic checks.
       if (commitResult.commitSha !== null) {
@@ -603,6 +629,7 @@ export function createLayeredConvergenceEngine(
           previousRounds: [...(input.priorCheckpoint?.rounds ?? []), ...state.allRounds],
           routingDistinct: routes.routingInfo.distinct,
           ...(revisionReview ? { revisionReview } : {}),
+          ...(input.recoveryDiagnostics ? { recoveryDiagnostics: input.recoveryDiagnostics } : {}),
           altitudeContext: {
             altitude,
             altitudeRound: roundNumber,
@@ -860,7 +887,8 @@ export function createLayeredConvergenceEngine(
         lastReviewerLastPosition: state.lastReviewerLastPosition,
         depth,
         currentAltitude: altitude,
-        acceptedCheckpoints: state.acceptedCheckpoints
+        acceptedCheckpoints: state.acceptedCheckpoints,
+        reworkSourceSha: state.reworkSourceSha
       });
       if (input.signal?.aborted) return cancelled;
       try {
@@ -920,6 +948,7 @@ export function createLayeredConvergenceEngine(
 
     const state: AltitudeLoopState = {
       startedRound: false,
+      reworkSourceSha: input.verificationRework?.sourceSha,
       allRounds: [],
       acceptedCheckpoints: [],
       lastImplementerLastPosition: undefined,
@@ -1004,7 +1033,8 @@ export function createLayeredConvergenceEngine(
           lastReviewerLastPosition: state.lastReviewerLastPosition,
           depth: policy.depth,
           currentAltitude,
-          acceptedCheckpoints: state.acceptedCheckpoints
+          acceptedCheckpoints: state.acceptedCheckpoints,
+          reworkSourceSha: state.reworkSourceSha
         });
         return { workResult: altResult.workResult, checkpointResult: checkpoint };
       }
@@ -1022,7 +1052,8 @@ export function createLayeredConvergenceEngine(
           lastReviewerLastPosition: state.lastReviewerLastPosition,
           depth: policy.depth,
           currentAltitude,
-          acceptedCheckpoints: state.acceptedCheckpoints
+          acceptedCheckpoints: state.acceptedCheckpoints,
+          reworkSourceSha: state.reworkSourceSha
         });
         const transitions = input.workflow.transitions as Record<
           string,
@@ -1084,7 +1115,8 @@ export function createLayeredConvergenceEngine(
               lastReviewerLastPosition: state.lastReviewerLastPosition,
               depth: policy.depth,
               currentAltitude: altitude,
-              acceptedCheckpoints: state.acceptedCheckpoints
+              acceptedCheckpoints: state.acceptedCheckpoints,
+              reworkSourceSha: state.reworkSourceSha
             });
             const transitions = input.workflow.transitions as Record<
               string,
@@ -1113,7 +1145,8 @@ export function createLayeredConvergenceEngine(
       lastReviewerLastPosition: state.lastReviewerLastPosition,
       depth: policy.depth,
       currentAltitude,
-      acceptedCheckpoints: state.acceptedCheckpoints
+      acceptedCheckpoints: state.acceptedCheckpoints,
+      reworkSourceSha: state.reworkSourceSha
     });
     return finishBuild(input, revisionSettlement ? { ...checkpoint, revisionSettlement } : checkpoint,
       state.createdReviewerFeedbackIds, finalWorkspace);

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { feedbackAnchorSchema } from './domain-value-objects.js';
+import { verificationShaSchema } from './verification-activity.js';
 
 export const reviewerFindingSeveritySchema = z.enum(['blocker', 'warning', 'info']);
 
@@ -176,6 +177,10 @@ export const convergenceCheckpointSchema = z.object({
     candidateSha: z.string().min(1),
     findings: z.array(verifiedRevisionFindingSchema).min(1)
   }).strict().optional(),
+  // Host custody for a verification rework build, including rounds with no new commit.
+  reworkSourceSha: verificationShaSchema.optional(),
+  // Pending ref update: recover only the known parent or the exact prepared commit.
+  preparedReworkSha: verificationShaSchema.optional(),
   cumulativeSummary: z.unknown().optional()
 }).strict();
 

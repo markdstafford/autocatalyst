@@ -69,11 +69,11 @@ describe('agent conversation slots', () => {
         };
         await save(f.attempt(), 'spec_author');
         await save(f.attempt('reviewer'), 'spec_review');
-        await f.move(); await f.move(); await f.move(); // spec gate, plan, build
+        await f.move(); await f.move(); await f.move(); await f.move(); // spec gate, plan, integrate, build
         await save(f.attempt(), 'implementation');
         await save(f.attempt('reviewer'), 'implementation_review');
-        await f.move(); await f.move(); // testing guide, implementation gate
-        await f.move('revise'); // new build occurrence, same scope
+        await f.move(); await f.move(); await f.move(); await f.move(); // integrate, verify, guide, implementation gate
+        await f.move('revise'); await f.move(); // pre-build integration and new build, same scope
         for (const [role, handle] of [['implementer', 'implementation'], ['reviewer', 'implementation_review']] as const) {
           const dispatch = f.attempt(role);
           const bound = { ...f.binding, prIdentity: 'test/repo#12' };

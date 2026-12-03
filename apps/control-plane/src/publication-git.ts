@@ -1,13 +1,61 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { access, lstat, mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises';
+import { access, lstat, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+import { integrationLeaseName, processGroupExists, VerificationLease, verificationLeaseHeld } from './verification-lease.js';
 import { fullGitSha, type PublicationGitPort, type PublicationReviewSnapshot, type PublicationWorkspace } from '@autocatalyst/core';
 
 const exec = promisify(execFile);
 const timeoutMs = 25_000;
 export const publicationReviewDirectoryPrefix = 'publication-review-';
+async function leasedGit(lease: VerificationLease, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const child = lease.launch('/usr/bin/git', args, { cwd, env });
+  const output: Buffer[] = [];
+  let bytes = 0;
+  let stopped = false;
+  let escalation: NodeJS.Timeout | undefined;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    processGroupExists(child.pid, 'SIGTERM');
+    escalation = setTimeout(() => {
+      processGroupExists(child.pid, 'SIGKILL');
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    }, 5000);
+  };
+  const timer = setTimeout(stop, timeoutMs);
+  signal?.addEventListener('abort', stop, { once: true });
+  if (signal?.aborted) stop();
+  child.stdout?.on('data', (chunk: Buffer) => {
+    bytes += chunk.length;
+    if (bytes > 8 * 1024 * 1024) stop();
+    else output.push(chunk);
+  });
+  child.stderr?.resume();
+  try {
+    const code = await new Promise<number | null>((accept, reject) => {
+      child.once('error', reject);
+      child.once('close', accept);
+    });
+    if (lease.groupIsLive()) {
+      stop();
+      const deadline = performance.now() + 5500;
+      while (lease.groupIsLive() && performance.now() < deadline) await delay(50);
+    }
+    if (!lease.groupIsLive()) lease.clearGroup();
+    if (stopped || code !== 0 || lease.groupIsLive()) throw new Error('publication_git_interrupted');
+    return Buffer.concat(output).toString('utf8');
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(escalation);
+    signal?.removeEventListener('abort', stop);
+  }
+}
+
 const operationMarkers = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer', 'BISECT_START', 'index.lock'];
 
 function ref(branch: string): string {
@@ -52,7 +100,6 @@ export async function materializePublicationReviewSnapshot(input: {
   const diff = await git('diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', target, candidate, '--');
   const reviewRoot = await mkdtemp(join(scratch, publicationReviewDirectoryPrefix));
   const sourceRoot = join(reviewRoot, 'source');
-  await mkdir(sourceRoot, { mode: 0o700 });
   let total = 0;
   const specialEntries: string[] = [];
   const copy = async (entry: string) => {
@@ -77,19 +124,39 @@ export async function materializePublicationReviewSnapshot(input: {
     await mkdir(dirname(file), { recursive: true, mode: 0o700 });
     await writeFile(file, contents, { mode: 0o400, flag: 'wx' });
   };
-  for (let i = 0; i < list.length; i += 8) await Promise.all(list.slice(i, i + 8).map(copy));
-  await writeFile(join(reviewRoot, 'diff.txt'), diff, { mode: 0o400, flag: 'wx' });
-  await writeFile(join(reviewRoot, 'special-entries.txt'), specialEntries.sort().join('\n'), { mode: 0o400, flag: 'wx' });
-  return { sourceRoot, reviewRoot };
+  try {
+    await mkdir(sourceRoot, { mode: 0o700 });
+    for (let i = 0; i < list.length; i += 8) {
+      // Drain every writer in the batch before cleanup or the caller's scratch teardown.
+      const copies = await Promise.allSettled(list.slice(i, i + 8).map(copy));
+      const failure = copies.find(result => result.status === 'rejected');
+      if (failure) throw failure.reason;
+    }
+    await writeFile(join(reviewRoot, 'diff.txt'), diff, { mode: 0o400, flag: 'wx' });
+    await writeFile(join(reviewRoot, 'special-entries.txt'), specialEntries.sort().join('\n'), { mode: 0o400, flag: 'wx' });
+    return { sourceRoot, reviewRoot };
+  } catch (error) {
+    await rm(reviewRoot, { recursive: true, force: true });
+    throw error;
+  }
 }
 
-export function createPublicationGit(workspacesRoot: string): PublicationGitPort {
-  async function git(input: PublicationWorkspace, args: readonly string[], remote = false, authorize?: () => Promise<boolean>): Promise<string> {
+export function createPublicationGit(workspacesRoot: string, reposRoot?: string): PublicationGitPort {
+  async function git(input: PublicationWorkspace, args: readonly string[], remote = false, authorize?: () => Promise<boolean>, checkedBinding = false, lease?: VerificationLease, signal?: AbortSignal): Promise<string> {
     const [root, cwd] = await Promise.all([realpath(input.workspaceRootOverride ?? workspacesRoot), realpath(input.workspaceRepoRoot)]);
     const contained = relative(root, cwd);
     if (contained === '' || contained === '..' || contained.startsWith(`..${sep}`)) throw new Error('publication_workspace_outside_root');
-    const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
-    const config = ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', '-c', 'gc.auto=0', '-c', 'rerere.enabled=false'];
+    const env: NodeJS.ProcessEnv = {
+      PATH: '/usr/bin:/bin', GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_SYSTEM: '/dev/null', GIT_ATTR_NOSYSTEM: '1',
+      GIT_AUTHOR_NAME: 'Autocatalyst', GIT_AUTHOR_EMAIL: 'autocatalyst@localhost',
+      GIT_COMMITTER_NAME: 'Autocatalyst', GIT_COMMITTER_EMAIL: 'autocatalyst@localhost'
+    };
+    const config = ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
+      '-c', 'commit.gpgSign=false', '-c', 'gc.auto=0', '-c', 'rerere.enabled=false',
+      '-c', 'merge.autoStash=false', '-c', 'credential.helper=', '-c', 'core.sshCommand=/usr/bin/ssh -F /dev/null',
+      '-c', 'maintenance.auto=false', '-c', 'core.filemode=true', '-c', 'core.ignoreStat=false',
+      '-c', 'submodule.recurse=false', '-c', 'core.attributesFile=/dev/null', '-c', 'merge.verifySignatures=false'];
     if (remote) {
       if (!/^(?:https:\/\/[^\s]+|ssh:\/\/[^\s]+|git@[\w.-]+:[\w./-]+|file:\/\/\/[^\r\n]+|\/[^\r\n]+)$/u.test(input.remote)) {
         throw new Error('publication_remote_invalid');
@@ -105,7 +172,7 @@ export function createPublicationGit(workspacesRoot: string): PublicationGitPort
       }
       const normalized = input.remote.toLowerCase();
       const bound = `https://github.com/${input.repository}`.toLowerCase();
-      if (normalized === bound || normalized === `${bound}.git`) {
+      if (input.token && (normalized === bound || normalized === `${bound}.git`)) {
         Object.assign(env, {
           GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader',
           GIT_CONFIG_VALUE_0: `Authorization: Basic ${Buffer.from(`x-access-token:${input.token}`).toString('base64')}`
@@ -113,16 +180,34 @@ export function createPublicationGit(workspacesRoot: string): PublicationGitPort
       }
       config.push('-c', 'protocol.ext.allow=never', '-c', 'http.followRedirects=false');
     }
+    const local = async (command: readonly string[]) =>
+      (await exec('/usr/bin/git', [...config, ...command], { cwd, env, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 })).stdout;
+    if (!checkedBinding && reposRoot !== undefined) {
+      if (!/^[a-z\d_.-]+\/[a-z\d_.-]+$/iu.test(input.repository) ||
+          input.repository.split('/').some(part => part === '.' || part === '..')) throw new Error('publication_repository_invalid');
+      const trusted = resolve(await realpath(reposRoot), input.repository, '.git');
+      const actual = (await local(['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim();
+      if (await realpath(actual) !== trusted || !(await lstat(trusted)).isDirectory()) throw new Error('publication_repository_changed');
+    }
+    const localConfig = checkedBinding ? [] : (await local(['config', '--local', '--no-includes', '--name-only', '--list'])).split('\n');
+    if (localConfig.some(key => /^(?:include(?:if)?\.|filter\.|merge\..*\.driver$|url\.|diff\..*\.(?:command|textconv)$|remote\..*\.(?:uploadpack|receivepack)$|(?:http\..*\.|http\.)proxy$|gpg\.(?:program|openpgp\.program|ssh\.program|x509\.program)$|core\.(?:askpass|worktree|attributesfile|gitproxy|alternaterefscommand)$|extensions\.worktreeconfig$)/iu.test(key))) {
+      throw new Error('publication_workspace_unsafe_config');
+    }
     if (authorize !== undefined && !await authorize()) throw new Error('repair_claim_retired');
-    return (await exec('git', [...config, ...args], { cwd, env, timeout: timeoutMs, maxBuffer: 1024 * 1024 })).stdout;
+    return lease ? leasedGit(lease, [...config, ...args], cwd, env, signal) : local(args);
   }
 
-  async function candidate(input: PublicationWorkspace): Promise<string> {
+  async function candidate(input: PublicationWorkspace, allowEdits = false): Promise<string> {
     if ((await git(input, ['symbolic-ref', '-q', 'HEAD'])).trim() !== ref(input.branch)) throw new Error('publication_branch_changed');
-    if ((await git(input, ['rev-parse', '--show-prefix'])).trim() !== '') throw new Error('publication_workspace_not_root');
-    if ((await git(input, ['status', '--porcelain=v1', '-z', '--untracked-files=all'])).length !== 0) throw new Error('publication_workspace_dirty');
-    for (const marker of operationMarkers) {
-      const path = (await git(input, ['rev-parse', '--git-path', marker])).trim();
+    const checkedGit = (...args: string[]) => git(input, args, false, undefined, true);
+    if ((await checkedGit('rev-parse', '--show-prefix')).trim() !== '') throw new Error('publication_workspace_not_root');
+    if ((!allowEdits && (await checkedGit('status', '--porcelain=v1', '-z', '--untracked-files=all')).length !== 0) ||
+        (await checkedGit('ls-files', '-v', '-z')).split('\0').some(path => /^[a-zS] /u.test(path))) {
+      throw new Error('publication_workspace_dirty');
+    }
+    const markers = (await checkedGit('rev-parse', ...operationMarkers.flatMap(marker => ['--git-path', marker]))).trimEnd().split('\n');
+    if (markers.length !== operationMarkers.length) throw new Error('publication_workspace_busy');
+    for (const path of markers) {
       try {
         await access(resolve(input.workspaceRepoRoot, path));
         throw new Error('publication_workspace_busy');
@@ -130,7 +215,7 @@ export function createPublicationGit(workspacesRoot: string): PublicationGitPort
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
     }
-    return sha(await git(input, ['rev-parse', '--verify', 'HEAD^{commit}']));
+    return sha(await checkedGit('rev-parse', '--verify', 'HEAD^{commit}'));
   }
 
   async function remoteHead(input: PublicationWorkspace, branch: string): Promise<string | null> {
@@ -142,12 +227,33 @@ export function createPublicationGit(workspacesRoot: string): PublicationGitPort
     return sha(head ?? '');
   }
 
+  const integrationLeasePath = async (input: PublicationWorkspace) => resolve(input.workspaceRepoRoot,
+    (await git(input, ['rev-parse', '--git-path', integrationLeaseName])).trim());
   const readCandidate: PublicationGitPort['readCandidate'] = async input => candidate(input).catch(() => null);
   return {
     readCandidate,
+    readIdleHead: input => candidate(input, true).catch(() => null),
+    async workspaceHeld(input) {
+      try {
+        return verificationLeaseHeld(await integrationLeasePath(input));
+      } catch { return false; }
+    },
+    async validateResolution(input, source, target) {
+      try {
+        const head = await candidate(input);
+        const parents = (await git(input, ['rev-list', '--parents', '-n', '1', head])).trim();
+        return parents === [head, fullGitSha.parse(source), fullGitSha.parse(target)].join(' ') ? head : null;
+      } catch { return null; }
+    },
     async readTree(input, commit) {
       try { return sha(await git(input, ['rev-parse', '--verify', `${fullGitSha.parse(commit)}^{tree}`])); }
       catch { return null; }
+    },
+    async isAncestor(input, ancestor, candidate) {
+      try {
+        await git(input, ['merge-base', '--is-ancestor', fullGitSha.parse(ancestor), fullGitSha.parse(candidate)]);
+        return true;
+      } catch { return false; }
     },
     async readTarget(input) {
       return remoteHead(input, input.base).catch(() => null);
@@ -155,61 +261,79 @@ export function createPublicationGit(workspacesRoot: string): PublicationGitPort
     async readSource(input) {
       return remoteHead(input, input.branch).catch(() => null);
     },
-    async integrate(input, expectedSource) {
-      const sourceSha = await readCandidate(input);
-      if (sourceSha === null || (expectedSource !== undefined && sourceSha !== expectedSource)) return { kind: 'workspace_unavailable' };
-      const pin = `refs/autocatalyst/integration/${randomUUID()}`;
-      let targetSha: string;
+    async integrate(input, expectedSource, options) {
+      let lease: VerificationLease | undefined;
+      try { lease = VerificationLease.acquire(await integrationLeasePath(input)); }
+      catch { return { kind: 'workspace_unavailable' }; }
+      if (!lease) return { kind: 'workspace_unavailable', hold: true };
+      let inspectionRequired = false;
       try {
-        await git(input, ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--refmap=', '--', input.remote, `${ref(input.base)}:${pin}`], true);
-        targetSha = sha(await git(input, ['rev-parse', '--verify', `${pin}^{commit}`]));
-      } catch {
-        return { kind: 'target_unverified', sourceSha };
-      } finally {
-        await git(input, ['update-ref', '-d', pin]).catch(() => undefined);
-      }
-      if (await readCandidate(input) !== sourceSha) return { kind: 'workspace_unavailable' };
-      try {
-        // Merge strategies do not consistently honor --no-overwrite-ignore. Check for
-        // incoming paths colliding with ignored untracked files or directories first.
-        const mergeBase = sha(await git(input, ['merge-base', sourceSha, targetSha]));
-        if (mergeBase === targetSha) return { kind: 'integrated', sourceSha, targetSha, headSha: sourceSha };
-        const ignored = new Set((await git(input, [
-          'ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'
-        ])).split('\0').filter(Boolean).map(path => path.replace(/\/$/u, '')));
-        if (ignored.size > 0) {
-          const incoming = (await git(input, [
-            'diff', '--name-only', '--no-renames', '--diff-filter=ACMRT', '-z', mergeBase, targetSha, '--'
-          ])).split('\0').filter(Boolean);
-          const writes = new Set(incoming);
-          const overlaps = (path: string, paths: ReadonlySet<string>) => {
-            for (let prefix = path; prefix !== ''; prefix = prefix.slice(0, Math.max(0, prefix.lastIndexOf('/')))) {
-              if (paths.has(prefix)) return true;
-            }
-            return false;
-          };
-          if (incoming.some(path => overlaps(path, ignored)) || [...ignored].some(path => overlaps(path, writes))) {
-            return { kind: 'workspace_unavailable' };
-          }
-        }
-        await git(input, ['merge', '--ff', '--no-edit', '--no-autostash', '--no-overwrite-ignore', '--no-verify', '--', targetSha]);
-        const headSha = await candidate(input);
-        return { kind: 'integrated', sourceSha, targetSha, headSha };
-      } catch {
-        const unmerged = await git(input, ['diff', '--name-only', '--diff-filter=U', '-z']).catch(() => '');
-        if (unmerged === '') return { kind: 'workspace_unavailable' };
-        const paths = [...new Set(unmerged.split('\0').filter(safePath))].sort().slice(0, 100);
-        let cleanup: 'restored' | 'inspection_required' = 'inspection_required';
+        const sourceSha = await readCandidate(input);
+        if (sourceSha === null || (expectedSource !== undefined && sourceSha !== expectedSource)) return { kind: 'workspace_unavailable' };
+        const pin = `refs/autocatalyst/integration/${randomUUID()}`;
+        let targetSha: string;
         try {
-          const mergeHead = sha(await git(input, ['rev-parse', '--verify', 'MERGE_HEAD']));
-          const head = sha(await git(input, ['rev-parse', '--verify', 'HEAD']));
-          if (mergeHead === targetSha && head === sourceSha) {
-            await git(input, ['merge', '--abort']);
-            if (await readCandidate(input) === sourceSha) cleanup = 'restored';
+          await git(input, ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--refmap=', '--', input.remote, `${ref(input.base)}:${pin}`], true, undefined, false, lease, options?.signal);
+          targetSha = sha(await git(input, ['rev-parse', '--verify', `${pin}^{commit}`]));
+        } catch {
+          if (lease.groupIsLive()) {
+            inspectionRequired = true;
+            return { kind: 'workspace_unavailable', sourceSha, hold: true };
           }
-        } catch { /* Keep the workspace for host inspection. */ }
-        return { kind: 'conflict', sourceSha, targetSha, paths, cleanup };
-      }
+          return { kind: 'target_unverified', sourceSha };
+        } finally {
+          if (!lease.groupIsLive()) await git(input, ['update-ref', '-d', pin]).catch(() => undefined);
+        }
+        if (options?.pin && !await options.pin(sourceSha, targetSha)) return { kind: 'workspace_unavailable', sourceSha, targetSha };
+        if (await readCandidate(input) !== sourceSha) return { kind: 'workspace_unavailable', sourceSha, targetSha };
+        try {
+          // Merge strategies do not consistently honor --no-overwrite-ignore. Check for
+          // incoming paths colliding with ignored untracked files or directories first.
+          const mergeBase = sha(await git(input, ['merge-base', sourceSha, targetSha]));
+          if (mergeBase === targetSha) return { kind: 'integrated', sourceSha, targetSha, headSha: sourceSha };
+          const ignored = new Set((await git(input, [
+            'ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'
+          ])).split('\0').filter(Boolean).map(path => path.replace(/\/$/u, '')));
+          if (ignored.size > 0) {
+            const incoming = (await git(input, [
+              'diff', '--name-only', '--no-renames', '--diff-filter=ACMRT', '-z', mergeBase, targetSha, '--'
+            ])).split('\0').filter(Boolean);
+            const writes = new Set(incoming);
+            const overlaps = (path: string, paths: ReadonlySet<string>) => {
+              for (let prefix = path; prefix !== ''; prefix = prefix.slice(0, Math.max(0, prefix.lastIndexOf('/')))) {
+                if (paths.has(prefix)) return true;
+              }
+              return false;
+            };
+            if (incoming.some(path => overlaps(path, ignored)) || [...ignored].some(path => overlaps(path, writes))) {
+              return { kind: 'workspace_unavailable' };
+            }
+          }
+          if (await readCandidate(input) !== sourceSha) return { kind: 'workspace_unavailable', sourceSha, targetSha };
+          await git(input, ['merge', '--ff', '--no-edit', '--no-autostash', '--no-overwrite-ignore', '--no-verify', '--', targetSha], false, undefined, false, lease, options?.signal);
+          const headSha = await candidate(input);
+          return { kind: 'integrated', sourceSha, targetSha, headSha };
+        } catch {
+          const unmerged = await git(input, ['diff', '--name-only', '--diff-filter=U', '-z']).catch(() => '');
+          if (lease.groupIsLive() || unmerged === '') {
+            inspectionRequired = lease.groupIsLive() || await readCandidate(input) !== sourceSha;
+            return { kind: 'workspace_unavailable', sourceSha, targetSha, hold: inspectionRequired };
+          }
+          const paths = [...new Set(unmerged.split('\0').filter(path => path.length > 0 && !path.includes('\\') &&
+            path.split('/').every(part => part !== '' && part !== '.' && part !== '..')))].sort();
+          let cleanup: 'restored' | 'inspection_required' = 'inspection_required';
+          try {
+            const mergeHead = sha(await git(input, ['rev-parse', '--verify', 'MERGE_HEAD']));
+            const head = sha(await git(input, ['rev-parse', '--verify', 'HEAD']));
+            if (mergeHead === targetSha && head === sourceSha) {
+              await git(input, ['merge', '--abort'], false, undefined, false, lease);
+              if (await readCandidate(input) === sourceSha) cleanup = 'restored';
+            }
+          } catch { /* Keep the workspace for host inspection. */ }
+          inspectionRequired = cleanup === 'inspection_required';
+          return { kind: 'conflict', sourceSha, targetSha, paths, cleanup };
+        }
+      } finally { lease.release(inspectionRequired); }
     },
     async verifyFreeze(input, reviewedSha, freeze) {
       const publishSha = await readCandidate(input);

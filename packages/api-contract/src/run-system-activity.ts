@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { verificationActivitySchema } from './verification-activity.js';
 
 const sha = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u);
 const label = z.string().min(1).max(250).regex(/^[^\p{C}]+$/u);
@@ -45,6 +46,7 @@ export type DocsActivity = z.infer<typeof docsActivitySchema>;
 
 export const runSystemActivitySchema = z.union([
   docsActivitySchema,
+  verificationActivitySchema,
   z.object({ ...metadata, kind: z.literal('integration'), code: integrationActivityCode, ...integration }).strict(),
   z.object({ ...metadata, kind: z.literal('ci_decision'), code: z.enum(['repair_queued', 'repair_disabled', 'repair_budget_exhausted', 'repair_unverified_provenance']), ...ci }).strict(),
   z.object({ ...metadata, kind: z.literal('ci_guidance'), code: z.literal('repair_needs_guidance'), ...ci }).strict(),

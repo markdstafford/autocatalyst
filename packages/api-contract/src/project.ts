@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { credentialReferenceSchema, nonModelPrincipalSchema, requireTenantMatchesOwner } from './domain-value-objects.js';
+import { projectVerificationSchema } from './project-verification.js';
 import { secretHandlePattern } from './secret.js';
 
 // ---------------------------------------------------------------------------
@@ -105,6 +106,8 @@ export const projectSchema = z.object({
   issueTrackerSetting: projectSettingReferenceSchema.nullable(),
   codeHostSetting: projectSettingReferenceSchema.nullable(),
   credentialRefs: z.array(credentialReferenceSchema),
+  verification: projectVerificationSchema.optional(),
+  allowUnsandboxedHostVerification: z.boolean().default(false),
   agentSandbox: projectAgentSandboxSchema.optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime()
@@ -125,6 +128,8 @@ export const createProjectInputSchema = z.object({
   issueTrackerSetting: projectSettingReferenceSchema.nullable(),
   codeHostSetting: projectSettingReferenceSchema.nullable(),
   credentialRefs: z.array(credentialReferenceSchema),
+  verification: projectVerificationSchema.optional(),
+  allowUnsandboxedHostVerification: z.boolean().optional(),
   agentSandbox: projectAgentSandboxSchema.optional()
 }).strict().superRefine(requireTenantMatchesOwner);
 
@@ -144,6 +149,8 @@ export const createProjectRequestSchema = z.object({
   issueTrackerSetting: projectSettingReferenceRequestSchema.nullable().optional(),
   codeHostSetting: projectSettingReferenceRequestSchema.nullable().optional(),
   credentialRefs: z.array(secretBackedCredentialReferenceSchema).optional(),
+  verification: projectVerificationSchema.optional(),
+  allowUnsandboxedHostVerification: z.boolean().optional(),
   agentSandbox: projectAgentSandboxSchema.optional()
 }).strict();
 
@@ -158,6 +165,8 @@ export const updateProjectRequestSchema = z.object({
   issueTrackerSetting: projectSettingReferenceRequestSchema.nullable().optional(),
   codeHostSetting: projectSettingReferenceRequestSchema.nullable().optional(),
   credentialRefs: z.array(secretBackedCredentialReferenceSchema).optional(),
+  verification: projectVerificationSchema.nullable().optional(),
+  allowUnsandboxedHostVerification: z.boolean().optional(),
   agentSandbox: projectAgentSandboxSchema.optional()
 }).strict().refine(
   (value) =>
@@ -165,8 +174,8 @@ export const updateProjectRequestSchema = z.object({
     value.issueTrackerSetting !== undefined ||
     value.codeHostSetting !== undefined ||
     value.credentialRefs !== undefined ||
-    value.agentSandbox !== undefined,
-  { message: 'Update must include at least one of displayName, issueTrackerSetting, codeHostSetting, credentialRefs, agentSandbox.' }
+    value.agentSandbox !== undefined || value.verification !== undefined || value.allowUnsandboxedHostVerification !== undefined,
+  { message: 'Update must include at least one of displayName, issueTrackerSetting, codeHostSetting, credentialRefs, agentSandbox, verification, allowUnsandboxedHostVerification.' }
 );
 
 // ---------------------------------------------------------------------------
@@ -185,11 +194,11 @@ export const projectListResponseSchema = z.object({
 
 export type Project = z.infer<typeof projectSchema>;
 export type ProjectAgentSandbox = z.infer<typeof projectAgentSandboxSchema>;
-export type CreateProjectInput = z.infer<typeof createProjectInputSchema>;
+export type CreateProjectInput = z.input<typeof createProjectInputSchema>;
 export type ProjectIdParams = z.infer<typeof projectIdParamsSchema>;
 export type HostRepository = z.infer<typeof hostRepositorySchema>;
 export type ProjectSettingReference = z.infer<typeof projectSettingReferenceSchema>;
-export type CreateProjectRequest = z.infer<typeof createProjectRequestSchema>;
-export type UpdateProjectRequest = z.infer<typeof updateProjectRequestSchema>;
+export type CreateProjectRequest = z.input<typeof createProjectRequestSchema>;
+export type UpdateProjectRequest = z.input<typeof updateProjectRequestSchema>;
 export type ProjectResponse = z.infer<typeof projectResponseSchema>;
 export type ProjectListResponse = z.infer<typeof projectListResponseSchema>;

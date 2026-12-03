@@ -43,6 +43,7 @@ export const runStepSchema = z.object({
   durationMs: z.number().int().min(0).nullable(),
   occurrence: occurrenceSchema,
   checkpointResult: checkpointResultSchema,
+  verificationStepId: z.string().min(1).optional(),
   systemActivity: z.array(runSystemActivitySchema).optional(),
   prCiCoverage: prCiCoverageSchema.optional()
 }).strict();

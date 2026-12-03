@@ -1,3 +1,4 @@
+import { verificationCheckpoint, verificationReference, verificationSatisfied } from './run-verification.js';
 import { convergenceCheckpointSchema, type ConvergenceCheckpoint, type JsonValue, type Run, type RunStep } from '@autocatalyst/api-contract';
 import type { RunStepRepository } from './domain-repositories.js';
 
@@ -73,18 +74,25 @@ export function collectBuildReviewerHistory(
   let child = build;
   let crossedRevision = false;
   while (true) {
-    const link = byIndex.get(child.occurrence.index - 1);
-    let source = byIndex.get(child.occurrence.index - 2);
+    let entry = child;
+    const preBuild = byIndex.get(child.occurrence.index - 1);
+    const integration = verificationCheckpoint(preBuild);
+    if (preBuild?.step === 'implementation.integrate_before_build' && integration &&
+        (integration.activity.outcome === 'integrated' || integration.activity.reason === 'verification_no_workspace_backend') &&
+        !integration.recovery && preBuild.endedAt === child.startedAt) entry = preBuild;
+    const link = byIndex.get(entry.occurrence.index - 1);
+    let source = byIndex.get(entry.occurrence.index - 2);
     if (!link || !source || source.endedAt !== link.startedAt) break;
     if (link.step === 'implementation.human_review') {
-      if (link.endedAt !== child.startedAt || source.step !== 'implementation.testing_guide') break;
+      if (link.endedAt !== entry.startedAt || source.step !== 'implementation.testing_guide') break;
       const guide = source.checkpointResult as { kind?: unknown; revision?: unknown } | null;
       if (guide?.kind !== 'testing_guide') break;
       const marker = link.checkpointResult as { kind?: unknown } | null;
       // Older replies finalized a guide pass atomically with the gate decision,
       // before the revision marker existed. An operator jump can have the same
       // step names and timestamps, but does not finalize a pass for that gate.
-      const legacyRevision = marker === null && typeof guide.revision === 'number' &&
+      const unmarked = marker === null || (verificationReference(link) && Object.keys(marker ?? {}).length === 1);
+      const legacyRevision = unmarked && typeof guide.revision === 'number' &&
         finalHumanGuideGateRevisions?.get(link.id) === guide.revision;
       if (marker?.kind !== implementationRevisionMarker.kind && !legacyRevision) break;
       let producer = byIndex.get(source.occurrence.index - 1);
@@ -94,6 +102,22 @@ export function collectBuildReviewerHistory(
         if (failedGuide?.step !== 'implementation.testing_guide' || failedGuide.endedAt !== producer.startedAt) break;
         source = failedGuide;
         producer = byIndex.get(source.occurrence.index - 1);
+      }
+      if (producer?.step === 'implementation.verify' && producer.endedAt === source.startedAt &&
+          verificationSatisfied(verificationCheckpoint(producer)?.activity)) {
+        const integrated = byIndex.get(producer.occurrence.index - 1);
+        const target = verificationCheckpoint(integrated)?.activity;
+        if (integrated?.step !== 'implementation.integrate' || integrated.endedAt !== producer.startedAt ||
+            (target?.outcome !== 'integrated' && target?.reason !== 'verification_no_workspace_backend')) break;
+        source = integrated;
+        producer = byIndex.get(source.occurrence.index - 1);
+        // A legacy/recovered guide may have been superseded to put integration
+        // and verification in front of it. Follow only the host marker.
+        if (producer?.step === 'implementation.testing_guide' && producer.endedAt === source.startedAt &&
+            (producer.checkpointResult as { kind?: string } | null)?.kind === 'testing_guide_verification_required') {
+          source = producer;
+          producer = byIndex.get(source.occurrence.index - 1);
+        }
       }
       if (producer?.step !== 'implementation.build' || producer.endedAt !== source.startedAt ||
           readBuild(producer)?.outcome !== 'converged') break;

@@ -1,0 +1,145 @@
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
+import {
+  conflictPathSchema, convergenceCheckpointSchema, phaseEvidenceSchema, projectVerificationSchema, verificationActivitySchema,
+  verificationPlacementSchema, verificationShaSchema,
+  type ProjectVerification, type RunStep, type VerificationActivity, type VerificationPhaseEvidence
+} from '@autocatalyst/api-contract';
+
+export const verificationSlots = {
+  'implementation.integrate_before_build': { placement: 'before_build', integrate: true },
+  'implementation.integrate': { placement: 'after_build', integrate: true },
+  'implementation.verify': { placement: 'after_build', integrate: false },
+  'pr.integrate': { placement: 'pr_finalization', integrate: true },
+  'pr.verify': { placement: 'pr_finalization', integrate: false }
+} as const;
+
+export function verificationSlot(step: string) {
+  return Object.hasOwn(verificationSlots, step) ? verificationSlots[step as keyof typeof verificationSlots] : undefined;
+}
+
+export interface VerificationExecutionPort {
+  readonly platform: string;
+  execute(input: {
+    readonly repoRoot: string;
+    readonly candidateSha: string;
+    readonly occurrenceId: string;
+    readonly declaration: ProjectVerification;
+    readonly signal: AbortSignal;
+    readonly authorize: () => Promise<boolean>;
+    readonly reportProgress?: (phases: readonly VerificationPhaseEvidence[]) => Promise<void>;
+  }): Promise<VerificationExecutionResult>;
+  readLog(repoRoot: string, logKey: string): Promise<Buffer | null>;
+  workspaceHeld?(repoRoot: string): Promise<boolean>;
+}
+export type VerificationExecutionResult =
+  | { readonly outcome: 'passed' | 'failed' | 'canceled'; readonly phases: VerificationPhaseEvidence[]; readonly hold?: boolean }
+  | { readonly outcome: 'blocked'; readonly reason: string; readonly phases: VerificationPhaseEvidence[]; readonly hold?: boolean };
+
+export function unstartedPhases(declaration: ProjectVerification): VerificationPhaseEvidence[] {
+  return declaration.flatMap((entry, commandIndex) => {
+    const base = { commandIndex, name: entry.name, status: 'not_run' } as const;
+    return entry.setup ? [{ ...base, phase: 'setup' }, { ...base, phase: 'check' }] : [{ ...base, phase: 'check' }];
+  });
+}
+
+export const declarationPinSchema = z.object({
+  declaration: projectVerificationSchema.nullable(),
+  digest: z.string().regex(/^[a-f0-9]{64}$/u)
+}).strict();
+export function pinDeclaration(declaration: ProjectVerification | null) {
+  return { declaration, digest: createHash('sha256').update(JSON.stringify(declaration)).digest('hex') };
+}
+
+export const verificationRecoverySchema = z.object({
+  originStepId: z.string().min(1),
+  expectedSource: verificationShaSchema,
+  adoptedResolutionSha: verificationShaSchema.optional()
+}).strict();
+const handoffBase = {
+  runId: z.string().min(1), occurrenceId: z.string().min(1), placement: verificationPlacementSchema,
+  repository: z.string().min(1), base: z.string().min(1), branch: z.string().min(1),
+  sourceSha: verificationShaSchema, targetSha: verificationShaSchema,
+  returnSlot: z.enum(['implementation.integrate_before_build', 'implementation.integrate', 'pr.integrate'])
+};
+export const repairHandoffSchema = z.discriminatedUnion('trigger', [
+  z.object({ ...handoffBase, trigger: z.literal('merge_conflict'), paths: z.array(conflictPathSchema),
+    cleanup: z.enum(['restored', 'inspection_required']) }).strict(),
+  z.object({ ...handoffBase, trigger: z.literal('verification_failed'), candidateSha: verificationShaSchema,
+    failedPhase: phaseEvidenceSchema }).strict()
+]);
+export type VerificationRepairHandoff = z.infer<typeof repairHandoffSchema>;
+
+export const verificationCheckpointSchema = z.object({
+  kind: z.literal('verification_slot'),
+  activity: verificationActivitySchema,
+  pin: declarationPinSchema.optional(),
+  repairHandoff: repairHandoffSchema.optional(),
+  recovery: verificationRecoverySchema.optional(),
+  publicationInput: z.unknown().optional(),
+  workspaceHold: z.boolean().optional()
+}).strict();
+export type VerificationCheckpoint = z.infer<typeof verificationCheckpointSchema>;
+
+export function verificationCheckpoint(step: RunStep | undefined | null): VerificationCheckpoint | undefined {
+  const parsed = verificationCheckpointSchema.safeParse(step?.checkpointResult);
+  if (!parsed.success || parsed.data.activity.key !== step?.id ||
+      parsed.data.activity.placement !== verificationSlot(step.step)?.placement) return undefined;
+  return parsed.data;
+}
+
+export function repairHandoff(step: RunStep): VerificationRepairHandoff | undefined {
+  const checkpoint = verificationCheckpoint(step);
+  const handoff = checkpoint?.repairHandoff;
+  if (!handoff || step.endedAt === null || handoff.runId !== step.runId || handoff.occurrenceId !== step.id ||
+      handoff.placement !== checkpoint.activity.placement || handoff.repository !== checkpoint.activity.repository ||
+      handoff.branch !== checkpoint.activity.branch || handoff.base !== checkpoint.activity.base ||
+      handoff.sourceSha !== checkpoint.activity.sourceSha || handoff.targetSha !== checkpoint.activity.targetSha) return undefined;
+  if (handoff.trigger === 'merge_conflict') return checkpoint.activity.outcome === 'conflict' ? handoff : undefined;
+  return checkpoint.activity.outcome === 'failed' && handoff.candidateSha === checkpoint.activity.candidateSha &&
+    handoff.failedPhase.status === 'failed' && handoff.failedPhase.logKey !== undefined ? handoff : undefined;
+}
+
+/** Follow only the current rework lane; a fresh plan or subsequent integration consumes it. */
+export function verificationRecovery(steps: readonly RunStep[], through: RunStep) {
+  const eligible = new Set(['implementation.integrate_before_build', 'implementation.build', 'implementation.awaiting_input', 'pr.integrate', 'failed']);
+  let buildSources: readonly string[] | undefined;
+  for (const step of [...steps].sort((a, b) => b.occurrence.index - a.occurrence.index)) {
+    if (step.occurrence.index > through.occurrence.index) continue;
+    if (!eligible.has(step.step)) break;
+    const stored = verificationCheckpoint(step);
+    const read = verificationRecoverySchema.safeParse(stored?.recovery ?? step.checkpointResult);
+    if (!buildSources && step.step === 'implementation.build') {
+      const checkpoint = convergenceCheckpointSchema.safeParse(step.checkpointResult);
+      const snapshotHead = checkpoint.success ? checkpoint.data.reworkSourceSha ??
+        [...checkpoint.data.rounds].reverse().map(round => round.implementerCommitSha)
+          .find(sha => verificationShaSchema.safeParse(sha).success) : undefined;
+      // A prepared receipt precedes the atomic ref update. On a crash either
+      // exact object can be at HEAD; do not adopt arbitrary descendants.
+      if (snapshotHead) buildSources = checkpoint.success && checkpoint.data.preparedReworkSha
+        ? [checkpoint.data.preparedReworkSha, snapshotHead] : [snapshotHead];
+      else if (read.success) buildSources = [read.data.expectedSource];
+    }
+    if (read.success && steps.some(origin => origin.id === read.data.originStepId && repairHandoff(origin))) {
+      const base = through.step === 'implementation.build' && stored?.activity.outcome === 'integrated'
+        ? stored.activity.candidateSha ?? read.data.expectedSource : read.data.expectedSource;
+      return { recovery: { ...read.data, expectedSource: base }, buildSources: buildSources ?? [base] };
+    }
+    if (step.step === 'implementation.integrate_before_build' || step.step === 'pr.integrate') break;
+  }
+  return undefined;
+}
+
+export function priorOccurrence(steps: readonly RunStep[], step: RunStep): RunStep | undefined {
+  return steps.reduce<RunStep | undefined>((prior, row) => row.occurrence.index < step.occurrence.index &&
+    (prior === undefined || row.occurrence.index > prior.occurrence.index) ? row : prior, undefined);
+}
+
+export function verificationSatisfied(activity: VerificationActivity | undefined): boolean {
+  return activity?.kind === 'project_verification' && ['passed', 'skipped', 'reused'].includes(activity.outcome);
+}
+
+export function verificationReference(step: RunStep | undefined | null): string | undefined {
+  const ref = (step?.checkpointResult as { verificationStepId?: unknown } | null)?.verificationStepId;
+  return typeof ref === 'string' ? ref : undefined;
+}

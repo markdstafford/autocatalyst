@@ -103,6 +103,9 @@ import {
   runSpecResponseSchema,
   runStepListResponseSchema,
   runStepsPath,
+  verificationLogPath,
+  verificationLogParamsSchema,
+  verificationLogQuerySchema,
   secretCollectionPath,
   secretStoreLockedErrorCode,
   conflictErrorCode,
@@ -1531,6 +1534,38 @@ export async function registerControlPlaneRoutes(
         );
       } catch (error) {
         if (error instanceof ControlPlaneServiceError) {
+          await handleControlPlaneServiceError(request, reply, error);
+          return;
+        }
+        throw error;
+      }
+    });
+
+    protectedApp.get(verificationLogPath, async (request, reply) => {
+      const params = verificationLogParamsSchema.safeParse(request.params);
+      const query = verificationLogQuerySchema.safeParse(request.query);
+      if (!params.success || !query.success) {
+        return sendValidationError(reply, params.error ?? query.error);
+      }
+      const principal = requirePrincipalFromRequest(request);
+      try {
+        if (!dependencies.controlPlane.readVerificationLog) {
+          await reply.status(404).send(errorResponse('not_found', 'Verification log not found.'));
+          return;
+        }
+        const { id, stepId, commandIndex } = params.data;
+        const bytes = await dependencies.controlPlane.readVerificationLog({
+          principal, tenant: principal.tenantId, runId: id, stepId,
+          commandIndex: Number(commandIndex), phase: query.data.phase
+        });
+        await reply.type('text/plain; charset=utf-8').header('content-disposition', 'attachment; filename="verification.log"')
+          .header('x-content-type-options', 'nosniff').header('cache-control', 'no-store').send(bytes);
+      } catch (error) {
+        if (error instanceof ControlPlaneServiceError) {
+          if (error.code === 'gone') {
+            await reply.status(410).send(errorResponse('gone', error.message));
+            return;
+          }
           await handleControlPlaneServiceError(request, reply, error);
           return;
         }

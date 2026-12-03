@@ -1,6 +1,7 @@
 import { docsProducerSchema } from './docs-review.js';
 import type { Run, RunStep } from '@autocatalyst/api-contract';
 
+import { repairHandoff, verificationCheckpoint, verificationSlot, type VerificationRepairHandoff } from './run-verification.js';
 import { publicationRecoveryStep } from './pr-publication.js';
 import { getRunStepDefinition, type RunPhase } from './run-step-catalog.js';
 
@@ -31,7 +32,7 @@ export function phaseFirstStep(phase: RunPhase): string | null {
     case 'docs':
       return 'docs.update';
     case 'pr':
-      return 'pr.finalize';
+      return 'pr.integrate';
     default:
       return null;
   }
@@ -55,6 +56,10 @@ export function findStoppedStep(runSteps: readonly RunStep[]): RunStep | null {
 
 export interface ResolveRecoveryPlanInput {
   readonly stoppedStep: RunStep;
+  readonly continuingVerificationRecovery?: boolean;
+  readonly existingPublication?: boolean;
+  readonly hasPublicationLineage?: boolean;
+  readonly reconcilePublicationPush?: boolean;
   readonly failureReason?: string;
   /** Explicit operator mode, or undefined to apply the recovery policy table. */
   readonly explicitMode?: RecoveryMode;
@@ -114,8 +119,27 @@ export function resolveRecoveryPlan(input: ResolveRecoveryPlanInput): RecoveryPl
     );
   }
 
-  if (input.explicitMode !== 'start_over' && publicationRecoveryStep(input.stoppedStep, input.failureReason)) {
-    return RESUME_PLAN('pr.finalize');
+  const handoff = repairHandoff(input.stoppedStep);
+  if (input.explicitMode !== 'start_over' && input.continuingVerificationRecovery &&
+      input.stoppedStep.step === 'implementation.build') return RESUME_PLAN('implementation.build');
+  if (input.explicitMode !== 'start_over' && (handoff || input.continuingVerificationRecovery)) {
+    const retainedPr = input.existingPublication &&
+      ((handoff?.placement === 'pr_finalization' && handoff.trigger === 'merge_conflict') ||
+       (input.continuingVerificationRecovery && input.stoppedStep.step === 'pr.integrate'));
+    return RESUME_PLAN(retainedPr ? 'pr.integrate' : 'implementation.integrate_before_build');
+  }
+  if (input.explicitMode !== 'start_over' && verificationSlot(input.stoppedStep.step)) {
+    const stopped = verificationCheckpoint(input.stoppedStep)?.activity;
+    const reentry = input.stoppedStep.step === 'pr.verify' || stopped?.reason === 'verification_integration_stale' || stopped?.reason === 'verification_candidate_changed';
+    return RESUME_PLAN(reentry && input.stoppedStep.step === 'implementation.verify' ? 'implementation.integrate' :
+      reentry && input.stoppedStep.step === 'pr.verify' ? 'pr.integrate' : input.stoppedStep.step);
+  }
+  if (input.explicitMode !== 'start_over' && input.reconcilePublicationPush && input.stoppedStep.step === 'pr.open') {
+    return RESUME_PLAN('pr.open');
+  }
+  if (input.explicitMode !== 'start_over' && (publicationRecoveryStep(input.stoppedStep, input.failureReason) ||
+      (input.hasPublicationLineage && ['pr.finalize', 'pr.open'].includes(input.stoppedStep.step)))) {
+    return RESUME_PLAN('pr.integrate');
   }
   if (input.explicitMode === 'resume') {
     return RESUME_PLAN(input.stoppedStep.step);
@@ -140,6 +164,7 @@ export interface RecoverMaterializeWorkspaceInput {
   readonly run: Run;
   readonly baseKind: RecoveryMaterializationBaseKind;
   readonly existingWorkspaceBehavior: RecoveryExistingWorkspaceBehavior;
+  readonly expectedDefaultSha?: string;
 }
 
 export interface RecoverMaterializeWorkspaceResult {
@@ -148,8 +173,8 @@ export interface RecoverMaterializeWorkspaceResult {
 }
 
 export class RunRecoveryWorkspaceError extends Error {
-  readonly code: 'run_branch_missing' | 'materialization_failed';
-  constructor(code: 'run_branch_missing' | 'materialization_failed', message: string) {
+  readonly code: 'run_branch_missing' | 'materialization_failed' | 'publication_custody';
+  constructor(code: 'run_branch_missing' | 'materialization_failed' | 'publication_custody', message: string) {
     super(message);
     this.name = 'RunRecoveryWorkspaceError';
     this.code = code;
@@ -162,6 +187,10 @@ export class RunRecoveryWorkspaceError extends Error {
  * execution workspace provisioner and the run workspace git port.
  */
 export interface RunRecoveryDependencies {
+  validateVerificationRecovery?(run: Run, handoff: VerificationRepairHandoff): Promise<string | null>;
+  validateVerificationSource?(run: Run, expectedSource?: string): Promise<string | null>;
+  validateVerificationRework?(run: Run, expectedSources: readonly string[]): Promise<string | null>;
+  validateExistingPublication?(run: Run, pullRequestId: string, source?: string): Promise<boolean>;
   /**
    * Whether the run branch carries committed checkpoints beyond the provisioned base ref.
    * Implementations compare the run branch head to `run_workspace_metadata.provisionedBaseRef`;

@@ -1,5 +1,6 @@
 import type { RunStep, RunSystemActivity } from '@autocatalyst/api-contract';
 
+type PrActivity = Exclude<RunSystemActivity, { kind: 'docs' } | { kind: 'target_integration' | 'project_verification' }>;
 const short = (sha: string) => sha.slice(0, 12);
 const integrationReasons = {
   binding_unavailable: 'The project repository or credential could not be resolved.',
@@ -10,7 +11,7 @@ const integrationReasons = {
   candidate_changed: 'The local candidate no longer matched final review.',
   push_unverified: 'The source ref could not be verified at the published commit.'
 } satisfies Record<NonNullable<Extract<RunSystemActivity, { kind: 'integration' }>['safeReason']>, string>;
-const stopped: Partial<Record<RunSystemActivity['code'], string>> = {
+const stopped: Partial<Record<PrActivity['code'], string>> = {
   repair_remote_changed: 'The remote pull request changed; no overwrite was attempted.',
   repair_remote_unverified: 'The current pull request could not be verified.',
   repair_workspace_not_ready: 'The run branch was missing, dirty, busy, or not at the expected commit.',
@@ -31,7 +32,7 @@ const stopped: Partial<Record<RunSystemActivity['code'], string>> = {
   repair_canceled: 'The repair was canceled.'
 };
 
-function label(entry: RunSystemActivity) {
+function label(entry: PrActivity) {
   switch (entry.code) {
     case 'pr_integration_conflict': return `PR not opened: integration conflict with ${entry.base}.`;
     case 'pr_target_verification_failed': return 'PR not opened: target could not be verified.';
@@ -53,7 +54,8 @@ function label(entry: RunSystemActivity) {
 }
 
 export function PrSystemActivity({ step }: { step: RunStep }) {
-  const entries = step.systemActivity?.filter(entry => entry.kind !== 'docs');
+  const entries = step.systemActivity?.filter((entry): entry is PrActivity =>
+    entry.kind !== 'docs' && entry.kind !== 'target_integration' && entry.kind !== 'project_verification');
   const note = step.prCiCoverage === 'ticker_disabled' || step.prCiCoverage === 'tenant_not_covered';
   if (step.prCiCoverage === undefined && (entries?.length ?? 0) === 0) return null;
   return <div className="space-y-2 break-words border-l border-border py-1 pl-3 ml-3">

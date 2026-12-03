@@ -189,7 +189,7 @@ it('enforces operator policy, cancels before session release, archives without l
     });
     const next = await fixtureOrchestrator.createRun({ topicId: initial.run.topicId, owner, tenant, workKind: 'bug' });
     const active = { runId: next.run.id, tenant };
-    for (const _step of ['intake', 'spec.author', 'implementation.plan']) {
+    for (const _step of ['intake', 'spec.author', 'implementation.plan', 'implementation.integrate_before_build']) {
       await fixtureOrchestrator.applyDirective({ ...active, directive: 'advance' });
     }
     const second = {
@@ -218,18 +218,20 @@ it('enforces operator policy, cancels before session release, archives without l
     expect(forward.statusCode).toBe(400);
     expect(forward.json().error.details.reason).toMatch(/not strictly earlier/);
     buildRelease.resolve();
-    await vi.waitFor(async () => expect((await request('GET', repeatBase)).json().currentStep).toBe('implementation.testing_guide'));
+    await vi.waitFor(async () => expect((await request('GET', repeatBase)).json().currentStep).toBe('implementation.integrate'));
     await service.tick({ principal: owner, tenant, runId: second.run.id });
     expect((await request('GET', repeatBase)).json().currentStep).toBe('implementation.human_review');
     const steps = (await request('GET', repeatBase + '/steps')).json().steps;
     expect(steps).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id: second.runStep.id, endedAt: expect.any(String), occurrence: { index: 3, attempt: 1 } }),
-      expect.objectContaining({ step: 'implementation.build', endedAt: expect.any(String), occurrence: { index: 5, attempt: 2 } })
+      expect.objectContaining({ id: second.runStep.id, endedAt: expect.any(String), occurrence: { index: 4, attempt: 1 } }),
+      expect.objectContaining({ step: 'implementation.build', endedAt: expect.any(String), occurrence: { index: 6, attempt: 2 } })
     ]));
     expect((await request('GET', repeatBase + '/sessions')).json().sessions).toHaveLength(1);
     expect(await replay(repeatBase)).toEqual([
       expect.objectContaining({ transition: { directive: 'set_step', fromStep: 'implementation.human_review', toStep: 'implementation.build' } }),
-      expect.objectContaining({ transition: { directive: 'advance', fromStep: 'implementation.build', toStep: 'implementation.testing_guide' } }),
+      expect.objectContaining({ transition: { directive: 'advance', fromStep: 'implementation.build', toStep: 'implementation.integrate' } }),
+      expect.objectContaining({ transition: { directive: 'advance', fromStep: 'implementation.integrate', toStep: 'implementation.verify' } }),
+      expect.objectContaining({ transition: { directive: 'advance', fromStep: 'implementation.verify', toStep: 'implementation.testing_guide' } }),
       expect.objectContaining({ transition: { directive: 'advance', fromStep: 'implementation.testing_guide', toStep: 'implementation.human_review' } })
     ]);
   } finally {

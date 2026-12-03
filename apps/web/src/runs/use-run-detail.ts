@@ -25,6 +25,7 @@
  *     connection page; a 404 stops and reports the run gone. An ended stream stops
  *     reconnecting only once the latest known run is terminal.
  */
+import type { ReadVerificationLog } from './verification-evidence.js';
 import type { ControlPlaneClient } from '@autocatalyst/sdk';
 import { ControlPlaneClientError } from '@autocatalyst/sdk';
 import type { FeedbackResponse, Run, RunStep, RunWorkflowResponse } from '@autocatalyst/api-contract';
@@ -92,6 +93,7 @@ export interface RunDetailState {
   readonly checkPullRequest?: () => void;
   readonly sessions: SessionsFact;
   readonly activity: ActivityFacts;
+  readonly readVerificationLog?: ReadVerificationLog;
   readonly spec: SpecDiscriminator;
   /** True once the run is reported gone (a 404 on the stream or a reread). */
   readonly runGone: boolean;
@@ -781,7 +783,11 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
     }
     try {
       const readVersion = getRunReadVersion?.();
-      const response = await client.replyToRun(currentRunId, { kind });
+      const gate = run?.currentStep === 'implementation.human_review'
+        ? cache.get(currentRunId)?.steps?.find(step => step.step === 'implementation.human_review' && step.endedAt === null)
+        : undefined;
+      const response = await client.replyToRun(currentRunId, kind === 'approve' && gate?.verificationStepId
+        ? { kind, implementationReviewStepId: gate.id } : { kind });
       if (run?.currentStep === 'implementation.human_review' && selection === selectionRef.current &&
         readVersion === getRunReadVersion?.() && response?.run?.id === currentRunId) selection?.applyReply(response.run);
       // Refresh immediately; the stream transition also triggers a refresh as the run moves.
@@ -868,6 +874,8 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
       : {}),
     sessions,
     activity: runId === undefined || activity.buffer !== cache.get(runId)?.buffer ? emptyActivity : activity,
+    ...(runId && authorized ? { readVerificationLog: (stepId: string, commandIndex: number, phase: 'setup' | 'check') =>
+      client.readVerificationLog(runId, stepId, commandIndex, phase) } : {}),
     spec,
     runGone,
     createSpecComment,

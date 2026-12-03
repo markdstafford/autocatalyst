@@ -212,6 +212,8 @@ export interface ConvergenceEngineInput {
   readonly workflow: RunWorkflowDefinition;
   readonly workspace?: WorkspaceContext;
   readonly humanGuidance?: string;
+  readonly recoveryDiagnostics?: string;
+  readonly verificationRework?: { readonly branch: string; readonly sourceSha: string };
   readonly ciRepair?: import('./reviewed-role-dispatcher.js').RepairTurnEvidence;
   readonly priorCheckpoint?: ConvergenceCheckpoint;
   /** Host-derived settlement evidence from answered build escalation pauses, not prompt history. */
@@ -358,11 +360,13 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
               body: c.body
             })),
             routingDistinct: routes.routingInfo.distinct,
-            ...(humanGuidance !== undefined ? { humanGuidance } : {})
+            ...(humanGuidance !== undefined ? { humanGuidance } : {}),
+            ...(input.recoveryDiagnostics ? { recoveryDiagnostics: input.recoveryDiagnostics } : {})
           }
         : {
             previousRounds: [...(input.priorCheckpoint?.rounds ?? []), ...rounds],
-            routingDistinct: routes.routingInfo.distinct
+            routingDistinct: routes.routingInfo.distinct,
+            ...(input.recoveryDiagnostics ? { recoveryDiagnostics: input.recoveryDiagnostics } : {})
           };
 
       if (input.stillOwns && !await input.stillOwns()) throw new Error('repair_claim_retired');
@@ -494,7 +498,8 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
         round: roundNumber,
         reviewContext: {
           previousRounds: [...(input.priorCheckpoint?.rounds ?? []), ...rounds],
-          routingDistinct: routes.routingInfo.distinct
+          routingDistinct: routes.routingInfo.distinct,
+          ...(input.recoveryDiagnostics ? { recoveryDiagnostics: input.recoveryDiagnostics } : {})
         },
         toolPolicyMode: 'read_only',
         routeProfileId: routes.reviewerRoute.profileId,

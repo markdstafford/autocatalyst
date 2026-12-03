@@ -18,6 +18,7 @@ const basis = z.object({
 }).strict();
 export const docsProducerSchema = z.object({ kind: z.literal('docs_producer'), basis }).strict();
 export const docsGateSchema = z.object({ kind: z.literal('docs_gate'), basis, proposalId: z.string().min(1),
+  verificationStepId: z.string().min(1).optional(),
   declinedHumanIds: z.array(z.string()) }).strict();
 export const docsPublicationSchema = z.object({
   kind: z.literal('docs_publication'), gateStepId: z.string().min(1), proposalId: z.string().min(1),

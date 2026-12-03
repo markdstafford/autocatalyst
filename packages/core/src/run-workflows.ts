@@ -29,9 +29,14 @@ function advanceTransitions(steps: readonly RunStepId[]): WorkflowTransitionTabl
   ) as WorkflowTransitionTable;
 }
 
-const featureSteps = ['intake', 'spec.author', 'spec.human_review', 'implementation.plan', 'implementation.build', 'implementation.testing_guide', 'implementation.human_review', 'pr.finalize', 'pr.open', 'pr.human_review', 'done'] as const satisfies readonly RunStepId[];
-const bugSteps = ['intake', 'spec.author', 'implementation.plan', 'implementation.build', 'implementation.testing_guide', 'implementation.human_review', 'pr.finalize', 'pr.open', 'pr.human_review', 'done'] as const satisfies readonly RunStepId[];
-const choreSteps = ['intake', 'implementation.plan', 'implementation.build', 'implementation.testing_guide', 'implementation.human_review', 'pr.finalize', 'pr.open', 'pr.human_review', 'done'] as const satisfies readonly RunStepId[];
+const implementationPath = [
+  'implementation.plan', 'implementation.integrate_before_build', 'implementation.build',
+  'implementation.integrate', 'implementation.verify', 'implementation.testing_guide', 'implementation.human_review'
+] as const satisfies readonly RunStepId[];
+const publicationPath = ['pr.integrate', 'pr.verify', 'pr.finalize', 'pr.open', 'pr.human_review', 'done'] as const satisfies readonly RunStepId[];
+const featureSteps = ['intake', 'spec.author', 'spec.human_review', ...implementationPath, ...publicationPath] as const;
+const bugSteps = ['intake', 'spec.author', ...implementationPath, ...publicationPath] as const;
+const choreSteps = ['intake', ...implementationPath, ...publicationPath] as const;
 const fileIssueSteps = ['intake', 'spec.author', 'issues.file', 'done'] as const satisfies readonly RunStepId[];
 const questionSteps = ['intake', 'question.answer', 'done'] as const satisfies readonly RunStepId[];
 
@@ -40,16 +45,23 @@ const bugAdvanceTransitions = advanceTransitions(bugSteps);
 const choreAdvanceTransitions = advanceTransitions(choreSteps);
 const fileIssueAdvanceTransitions = advanceTransitions(fileIssueSteps);
 
+const verificationReentry: WorkflowTransitionTable = {
+  'implementation.build': { advance: 'implementation.integrate', needs_input: 'implementation.awaiting_input', revise: 'implementation.integrate_before_build' },
+  'implementation.verify': { advance: 'implementation.testing_guide', revise: 'implementation.integrate' },
+  'implementation.testing_guide': { advance: 'implementation.human_review', revise: 'implementation.integrate' },
+  'pr.verify': { advance: 'pr.finalize', revise: 'pr.integrate' }
+};
+
 const featureLikeTransitions: WorkflowTransitionTable = {
   ...featureAdvanceTransitions,
+  ...verificationReentry,
   'spec.author': { ...featureAdvanceTransitions['spec.author'], needs_input: 'spec.awaiting_input' },
   'spec.awaiting_input': { advance: 'spec.author' },
   'spec.human_review': { ...featureAdvanceTransitions['spec.human_review'], revise: 'spec.author' },
-  'implementation.build': { ...featureAdvanceTransitions['implementation.build'], needs_input: 'implementation.awaiting_input' },
   'implementation.awaiting_input': { advance: 'implementation.build' },
-  'implementation.human_review': { ...featureAdvanceTransitions['implementation.human_review'], revise: 'implementation.build' },
+  'implementation.human_review': { ...featureAdvanceTransitions['implementation.human_review'], revise: 'implementation.integrate_before_build' },
   'pr.finalize': { ...featureAdvanceTransitions['pr.finalize'], revise: 'implementation.human_review' },
-  'pr.human_review': { ...featureAdvanceTransitions['pr.human_review'], revise: 'pr.finalize' }
+  'pr.human_review': { ...featureAdvanceTransitions['pr.human_review'], revise: 'pr.integrate' }
 };
 
 const implementationAndPrPhases = [
@@ -72,24 +84,24 @@ export const runWorkflows: Readonly<Record<RunWorkflowId, RunWorkflowDefinition>
     phases: [{ id: 'spec', label: 'Triage' }, ...implementationAndPrPhases], steps: bugSteps,
     transitions: {
       ...bugAdvanceTransitions,
+      ...verificationReentry,
       'spec.author': { ...bugAdvanceTransitions['spec.author'], needs_input: 'spec.awaiting_input' },
       'spec.awaiting_input': { advance: 'spec.author' },
-      'implementation.build': { ...bugAdvanceTransitions['implementation.build'], needs_input: 'implementation.awaiting_input' },
       'implementation.awaiting_input': { advance: 'implementation.build' },
-      'implementation.human_review': { ...bugAdvanceTransitions['implementation.human_review'], revise: 'implementation.build' },
+      'implementation.human_review': { ...bugAdvanceTransitions['implementation.human_review'], revise: 'implementation.integrate_before_build' },
       'pr.finalize': { ...bugAdvanceTransitions['pr.finalize'], revise: 'implementation.human_review' },
-      'pr.human_review': { ...bugAdvanceTransitions['pr.human_review'], revise: 'pr.finalize' }
+      'pr.human_review': { ...bugAdvanceTransitions['pr.human_review'], revise: 'pr.integrate' }
     }
   },
   chore: {
     id: 'chore', workKind: 'chore', phases: implementationAndPrPhases, steps: choreSteps,
     transitions: {
       ...choreAdvanceTransitions,
-      'implementation.build': { ...choreAdvanceTransitions['implementation.build'], needs_input: 'implementation.awaiting_input' },
+      ...verificationReentry,
       'implementation.awaiting_input': { advance: 'implementation.build' },
-      'implementation.human_review': { ...choreAdvanceTransitions['implementation.human_review'], revise: 'implementation.build' },
+      'implementation.human_review': { ...choreAdvanceTransitions['implementation.human_review'], revise: 'implementation.integrate_before_build' },
       'pr.finalize': { ...choreAdvanceTransitions['pr.finalize'], revise: 'implementation.human_review' },
-      'pr.human_review': { ...choreAdvanceTransitions['pr.human_review'], revise: 'pr.finalize' }
+      'pr.human_review': { ...choreAdvanceTransitions['pr.human_review'], revise: 'pr.integrate' }
     }
   },
   file_issue: {
@@ -112,13 +124,13 @@ function withDocs(legacy: RunWorkflowDefinition): RunWorkflowDefinition {
     ...legacy,
     variant: 'docs_v1',
     phases: legacy.phases.flatMap(phase => phase.id === 'pr' ? [{ id: 'docs' as const, label: 'Docs' }, phase] : [phase]),
-    steps: legacy.steps.flatMap(step => step === 'pr.finalize' ? ['docs.update', 'docs.human_review', step] as const : [step]),
+    steps: legacy.steps.flatMap(step => step === 'pr.integrate' ? ['docs.update', 'docs.human_review', step] as const : [step]),
     transitions: {
       ...legacy.transitions,
       'implementation.human_review': { ...legacy.transitions['implementation.human_review'], advance: 'docs.update' },
       'docs.update': { advance: 'docs.human_review' },
-      'docs.human_review': { advance: 'pr.finalize', revise: 'docs.update' },
-      'pr.human_review': { ...legacy.transitions['pr.human_review'], revise: 'implementation.build' }
+      'docs.human_review': { advance: 'pr.integrate', revise: 'docs.update' },
+      'pr.human_review': { ...legacy.transitions['pr.human_review'], revise: 'implementation.integrate_before_build' }
     }
   };
 }

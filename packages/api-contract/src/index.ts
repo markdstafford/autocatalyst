@@ -110,6 +110,8 @@ export type {
 
 export * from './domain-value-objects.js';
 export * from './project.js';
+export * from './project-verification.js';
+export * from './verification-activity.js';
 export * from './project-agent-sandbox-verification.js';
 export * from './project-issue.js';
 export {

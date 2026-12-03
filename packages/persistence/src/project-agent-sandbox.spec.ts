@@ -35,7 +35,7 @@ it('adds the nullable sandbox column to existing projects without rewriting thei
 
     await migrateSqliteDatabase(db);
     await migrateSqliteDatabase(db);
-    expect(db.client.prepare('SELECT rowid, * FROM projects').get()).toEqual({ ...before, agent_sandbox_json: null });
+    expect(db.client.prepare('SELECT rowid, * FROM projects').get()).toEqual({ ...before, agent_sandbox_json: null, verification_json: null, allow_unsandboxed_host_verification: 0 });
     expect(db.client.pragma('table_info(projects)')).toContainEqual(expect.objectContaining({
       name: 'agent_sandbox_json', type: 'TEXT', notnull: 0, dflt_value: null
     }));

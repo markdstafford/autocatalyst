@@ -160,6 +160,7 @@ export * from './orchestrator.js';
 export * from './control-plane-service.js';
 
 export * from './run-recovery.js';
+export * from './run-verification.js';
 
 export {
   createExecutionContextResolver,

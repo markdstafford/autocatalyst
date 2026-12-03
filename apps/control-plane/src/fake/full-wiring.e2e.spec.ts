@@ -169,7 +169,8 @@ async function waitForRevisedSpec(client: ControlPlaneClient, runId: string, tim
 async function expectGuideHistory(client: ControlPlaneClient, runId: string, passes: number): Promise<void> {
   const steps = (await client.listRunSteps(runId)).steps.map(step => step.step).filter(step => step.startsWith('implementation.') && step !== 'implementation.plan');
   expect(steps).toEqual(Array.from({ length: passes }, () => [
-    'implementation.build', 'implementation.testing_guide', 'implementation.human_review'
+    'implementation.integrate_before_build', 'implementation.build', 'implementation.integrate', 'implementation.verify',
+    'implementation.testing_guide', 'implementation.human_review'
   ]).flat());
   const sessions = (await client.listRunSessions(runId)).sessions.filter(session => session.step === 'implementation.testing_guide');
   expect(sessions).toHaveLength(passes);

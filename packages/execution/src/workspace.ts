@@ -52,6 +52,8 @@ export interface ProvisionWorkspaceRequest {
    * when the run root is missing, idempotent otherwise).
    */
   readonly materializationBase?: WorkspaceMaterializationBase;
+  /** For a custody-bound replacement, the fetched default must resolve to this exact commit. */
+  readonly expectedDefaultSha?: string;
   /**
    * Whether a present workspace is kept or replaced. Defaults to `keep`, which
    * preserves the idempotent present-workspace behavior. `replace` forces a rebuild

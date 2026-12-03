@@ -770,8 +770,9 @@ describe('provider startup composition integration', () => {
 
         // The run auto-advanced across its system/ai steps and paused at the human gate — all
         // observed live over SSE, with no tick and no injected dispatch.
-        expect(transitionToSteps.slice(-4)).toEqual([
-          'implementation.plan', 'implementation.build', 'implementation.testing_guide', 'implementation.human_review'
+        expect(transitionToSteps.slice(-7)).toEqual([
+          'implementation.plan', 'implementation.integrate_before_build', 'implementation.build',
+          'implementation.integrate', 'implementation.verify', 'implementation.testing_guide', 'implementation.human_review'
         ]);
 
         // The run rests at the gate reporting waiting_on: human.
@@ -3156,6 +3157,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
           const routing = await configure({ kind: 'model_routing_table', settings: { active: true, entries } });
           expect(routing.statusCode, routing.body).toBe(201);
           await service!.tick({ principal: hardcodedDevelopmentPrincipal, tenant: hardcodedDevelopmentPrincipal.tenantId, runId });
+          if (!spec) await service!.tick({ principal: hardcodedDevelopmentPrincipal, tenant: hardcodedDevelopmentPrincipal.tenantId, runId });
           const run = (await app.inject({ method: 'GET', url: `/v1/runs/${runId}`, headers })).json();
           expect(run.currentStep, JSON.stringify({ run, logs })).toBe(spec ? 'spec.human_review' : 'implementation.human_review');
           const turns: { role: string; pid: number | string }[] = (await readFile(providerTrace, 'utf8'))
@@ -3199,6 +3201,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
             const approve = await app.inject({ method: 'POST', url: `/v1/runs/${runId}/replies`, headers,
               payload: { kind: 'approve', body: 'Approved.' } });
             expect(approve.statusCode, approve.body).toBe(200);
+            await service!.tick({ principal: hardcodedDevelopmentPrincipal, tenant: hardcodedDevelopmentPrincipal.tenantId, runId });
             await service!.tick({ principal: hardcodedDevelopmentPrincipal, tenant: hardcodedDevelopmentPrincipal.tenantId, runId });
             const opened = (await app.inject({ method: 'GET', url: `/v1/runs/${runId}`, headers })).json();
             expect(opened.currentStep, JSON.stringify({ opened, logs })).toBe('pr.human_review');
@@ -3961,7 +3964,7 @@ describe('run replies integration', () => {
       const headers = { authorization: `Bearer ${BEARER_TOKEN}` };
       const url = `/v1/runs/${runId}`;
       const post = (path: string, payload: object) => app.inject({ method: 'POST', url: `${url}/${path}`, payload, headers });
-      const waitFor = (step: string) => vi.waitFor(async () => expect((await runs.findById(runId))?.currentStep).toBe(step));
+      const waitFor = (step: string) => vi.waitFor(async () => expect((await runs.findById(runId))?.currentStep).toBe(step), { timeout: 8_000 });
       try {
         await service!.tick({ principal: owner, tenant, runId });
         await waitFor('implementation.human_review');
@@ -3990,7 +3993,7 @@ describe('run replies integration', () => {
               outcome: 'converged', openFeedbackIds: [], lastPositions: {}, rounds: []
             }
           });
-          expect((await runSteps.findById(gate.id))?.checkpointResult).toBeNull();
+          expect((await runSteps.findById(gate.id))?.checkpointResult).toEqual({ verificationStepId: expect.any(String) });
           await service!.tick({ principal: owner, tenant, runId });
           await waitFor('implementation.human_review');
         }
@@ -4048,7 +4051,7 @@ describe('run replies integration', () => {
         database.close();
       }
     });
-  });
+  }, 25_000);
 
   it('does not let the approver close an unrelated model finding at implementation review', async () => {
     await withTempDatabasePath(async (databasePath) => {
@@ -4750,8 +4753,6 @@ describe('PR lifecycle through the booted control-plane server', () => {
           await execFileAsync('git', ['add', '.'], { cwd: repoRoot });
           await execFileAsync('git', ['commit', '-m', 'seed spec'], { cwd: repoRoot });
           await execFileAsync('git', ['push', 'origin', 'main'], { cwd: repoRoot });
-          await execFileAsync('git', ['checkout', '-b', BRANCH], { cwd: repoRoot });
-
           // 2. Fake `gh` covering the code-host PR verbs — no real network. Matched on the first
           //    two args so PR body text can never collide with a verb pattern.
           const prViewJson = JSON.stringify({
@@ -4852,7 +4853,7 @@ describe('PR lifecycle through the booted control-plane server', () => {
               completedAt: now
             } as unknown as Parameters<typeof seedRepos.runSteps.updateCheckpoint>[0]['checkpointResult']
           });
-          await seedRepos.runSteps.create({
+          const unverifiedGate = await seedRepos.runSteps.create({
             runId: run.id,
             phase: 'implementation',
             step: 'implementation.human_review',
@@ -4867,6 +4868,8 @@ describe('PR lifecycle through the booted control-plane server', () => {
           await mkdir(join(reposRoot, 'testorg'), { recursive: true });
           await execFileAsync('git', ['clone', '--branch', 'main', bareRemote, host]);
           await execFileAsync('git', ['branch', `enhancement/pr-server-boot-${run.id.slice(4).replace(/[^a-zA-Z0-9]/gu, '').slice(0, 8)}`, 'main'], { cwd: host });
+          await rm(repoRoot, { recursive: true });
+          await execFileAsync('git', ['worktree', 'add', '-b', BRANCH, repoRoot, 'main'], { cwd: host });
           seedDb.close();
 
           // 4. Boot the REAL server. We deliberately do NOT inject pullRequestOpenDependencies or
@@ -4879,7 +4882,9 @@ describe('PR lifecycle through the booted control-plane server', () => {
                     directive: 'advance' as const,
                     result: { directive: 'advance', titleSubject: 'add PR lifecycle', validationSummary: [], findings: [] }
                   }
-                : { directive: 'advance' as const }
+                : r.currentStep === 'implementation.testing_guide'
+                  ? { directive: 'advance', result: { instructions: 'Test the published change.', items: [{ text: 'Inspect the branch.' }] } }
+                  : { directive: 'advance' as const }
           };
 
           const app = await createControlPlaneServer({
@@ -4891,8 +4896,19 @@ describe('PR lifecycle through the booted control-plane server', () => {
             unitOfWork
           });
           try {
-            // Approve the implementation gate; auto-dispatch then runs pr.finalize → spec freeze →
-            // pr.open and halts at pr.human_review.
+            // Do not accept a reply referring to the old, unverified gate.
+            const headers = { authorization: `Bearer ${BEARER_TOKEN}` };
+            await vi.waitFor(async () => {
+              const history = (await app.inject({ method: 'GET', url: `/v1/runs/${run.id}/steps`, headers })).json().steps;
+              expect(history.find((step: { id: string }) => step.id === unverifiedGate.id).endedAt).not.toBeNull();
+              expect(history).toEqual(expect.arrayContaining([
+                expect.objectContaining({ step: 'implementation.integrate' }),
+                expect.objectContaining({ step: 'implementation.verify', systemActivity: [expect.objectContaining({ outcome: 'skipped' })] }),
+                expect.objectContaining({ step: 'implementation.human_review', endedAt: null, verificationStepId: expect.any(String) })
+              ]));
+            }, { timeout: 20_000 });
+            expect((await app.inject({ method: 'POST', url: `/v1/runs/${run.id}/replies`, headers,
+              payload: { kind: 'approve', implementationReviewStepId: unverifiedGate.id } })).statusCode).toBe(409);
             const approve = await app.inject({
               method: 'POST',
               url: `/v1/runs/${run.id}/replies`,

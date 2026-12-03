@@ -40,6 +40,31 @@ describe('createRunWorkspaceGitPort', () => {
     expect(result.changedFileCount).toBe(1);
   });
 
+  it('can interrupt a rework commit after recording its exact object without moving the branch', async () => {
+    const port = createRunWorkspaceGitPort({ workspacesRoot: tmpdir() });
+    const input = { runId: 'run-1', workspaceRepoRoot: repoDir, message: 'test commit' };
+    const git = async (...args: string[]) => (await execFileAsync('git', args, { cwd: repoDir })).stdout.trim();
+    await writeFile(join(repoDir, 'test.txt'), 'original');
+    await port.commitFiles(input);
+    const parent = await git('rev-parse', 'HEAD');
+    const branch = await git('branch', '--show-current');
+    await writeFile(join(repoDir, 'test.txt'), 'rework');
+    let expected: string | undefined;
+    await expect(port.commitFiles({ ...input, verificationRework: {
+      parent, branch,
+      async record(candidate, applied) {
+        expect(applied).toBe(false);
+        expected = candidate;
+        throw new Error('Commit interrupted before the ref update');
+      }
+    } })).rejects.toThrow('Commit interrupted before the ref update');
+    expect(expected).toBeDefined();
+    expect(await git('rev-parse', 'HEAD')).toBe(parent);
+    expect(await git('rev-parse', expected + '^')).toBe(parent);
+    expect(await git('show', expected + ':test.txt')).toBe('rework');
+    expect(await git('status', '--porcelain')).toContain('M  test.txt');
+  });
+
   it('returns null sha and 0 count when no changes', async () => {
     const port = createRunWorkspaceGitPort({ workspacesRoot: tmpdir() });
     const result = await port.commitFiles({

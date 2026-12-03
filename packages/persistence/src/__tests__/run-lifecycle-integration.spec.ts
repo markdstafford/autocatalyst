@@ -40,11 +40,13 @@ describe('feature run lifecycle integration', () => {
             runStep: { phase: 'pr', step, role: 'none', startedAt: '2026-01-01T00:00:00.000Z', endedAt: null, durationMs: null }
           });
         }));
-        // Model the database just before 0018. Undo both additive columns before
-        // replaying 0018 (workflow variant) and 0019 (project sandbox).
+        // Model the database just before 0018. Remove later additive columns
+        // before replaying the workspace variant and Project migrations.
         const sqlite = asInternalSqliteDatabase(db).client;
         sqlite.exec('ALTER TABLE runs DROP COLUMN workflow_variant');
         sqlite.exec('ALTER TABLE projects DROP COLUMN agent_sandbox_json');
+        sqlite.exec('ALTER TABLE projects DROP COLUMN verification_json');
+        sqlite.exec('ALTER TABLE projects DROP COLUMN allow_unsandboxed_host_verification');
         const workflowVariantMigrationTime = 1796007600000; // _journal.json: 0018_run_workflow_variant
         sqlite.prepare('DELETE FROM __drizzle_migrations WHERE created_at >= ?').run(workflowVariantMigrationTime);
         await migrateSqliteDatabase(db);
@@ -82,9 +84,9 @@ describe('feature run lifecycle integration', () => {
           expect(workflow?.id).toBe(workKind);
           expect(workflow?.steps.includes('docs.update')).toBe(eligible);
           if (eligible) {
-            expect(workflow?.transitions['implementation.human_review']).toMatchObject({ advance: 'docs.update', revise: 'implementation.build' });
-            expect(workflow?.transitions['docs.human_review']).toEqual({ advance: 'pr.finalize', revise: 'docs.update' });
-            expect(workflow?.transitions['pr.human_review']?.revise).toBe('implementation.build');
+            expect(workflow?.transitions['implementation.human_review']).toMatchObject({ advance: 'docs.update', revise: 'implementation.integrate_before_build' });
+            expect(workflow?.transitions['docs.human_review']).toEqual({ advance: 'pr.integrate', revise: 'docs.update' });
+            expect(workflow?.transitions['pr.human_review']?.revise).toBe('implementation.integrate_before_build');
           }
         } finally { db.close(); }
       });
@@ -115,12 +117,20 @@ describe('feature run lifecycle integration', () => {
         ['advance', 'spec.author'],
         ['advance', 'spec.human_review'],
         ['advance', 'implementation.plan'],
+        ['advance', 'implementation.integrate_before_build'],
         ['advance', 'implementation.build'],
+        ['advance', 'implementation.integrate'],
+        ['advance', 'implementation.verify'],
         ['advance', 'implementation.testing_guide'],
         ['advance', 'implementation.human_review'],
-        ['revise', 'implementation.build'],
+        ['revise', 'implementation.integrate_before_build'],
+        ['advance', 'implementation.build'],
+        ['advance', 'implementation.integrate'],
+        ['advance', 'implementation.verify'],
         ['advance', 'implementation.testing_guide'],
         ['advance', 'implementation.human_review'],
+        ['advance', 'pr.integrate'],
+        ['advance', 'pr.verify'],
         ['advance', 'pr.finalize'],
         ['advance', 'pr.open'],
         ['advance', 'pr.human_review'],
@@ -141,27 +151,12 @@ describe('feature run lifecycle integration', () => {
 
       const stepRows = await repos.runSteps.listByRun(state.run.id);
 
-      const expectedSteps = [
-        'intake',
-        'spec.author',
-        'spec.human_review',
-        'implementation.plan',
-        'implementation.build',
-        'implementation.testing_guide',
-        'implementation.human_review',
-        'implementation.build',
-        'implementation.testing_guide',
-        'implementation.human_review',
-        'pr.finalize',
-        'pr.open',
-        'pr.human_review',
-        'done'
-      ];
+      const expectedSteps = ['intake', ...directives.map(([, target]) => target)];
 
       expect(stepRows.map((s) => s.step)).toEqual(expectedSteps);
-      expect(stepRows.map((s) => s.occurrence.index)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+      expect(stepRows.map((s) => s.occurrence.index)).toEqual(expectedSteps.map((_, index) => index));
 
-      const secondBuildVisit = stepRows.find((s) => s.step === 'implementation.build' && s.occurrence.index === 7);
+      const secondBuildVisit = stepRows.find((s) => s.step === 'implementation.build' && s.occurrence.index === expectedSteps.lastIndexOf('implementation.build'));
       expect(secondBuildVisit?.occurrence.attempt).toBe(2);
 
       // Every occurrence that the run left behind must be closed with endedAt + durationMs,
@@ -238,8 +233,8 @@ describe('feature run lifecycle integration', () => {
       });
 
       let state = featureStart;
-      // 10 advances: intake→done without any revise
-      const advanceCount = 10;
+      // 15 advances: intake→done without any revise
+      const advanceCount = 15;
       for (let i = 0; i < advanceCount; i++) {
         state = await applyRunDirective({ runs: repos.runs, runId: state.run.id, directive: 'advance' });
       }
