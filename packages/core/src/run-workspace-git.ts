@@ -6,6 +6,12 @@ export interface RunWorkspaceCommitFilesInput {
   readonly message: string;
   readonly allowEmpty?: boolean;
   readonly onlyPath?: string;
+  /** Pin the proposed commit durably before compare-and-swapping the owned run branch. */
+  readonly verificationRework?: {
+    readonly branch: string;
+    readonly parent: string;
+    readonly record: (candidate: string, applied: boolean) => Promise<void>;
+  };
 }
 
 export interface RunWorkspaceCommitResult {

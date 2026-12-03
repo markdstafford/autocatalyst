@@ -213,6 +213,7 @@ export interface ConvergenceEngineInput {
   readonly workspace?: WorkspaceContext;
   readonly humanGuidance?: string;
   readonly recoveryDiagnostics?: string;
+  readonly verificationRework?: { readonly branch: string; readonly sourceSha: string };
   readonly ciRepair?: import('./reviewed-role-dispatcher.js').RepairTurnEvidence;
   readonly priorCheckpoint?: ConvergenceCheckpoint;
   /** Host-derived settlement evidence from answered build escalation pauses, not prompt history. */

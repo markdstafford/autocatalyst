@@ -1739,7 +1739,8 @@ export class DefaultControlPlaneService implements ControlPlaneService {
     const stoppedPhase = getRunStepDefinition(stoppedStep.step)?.phase ?? null;
     const publication = stoppedPhase === 'pr' ? await this.#pullRequests.findByRun(run.id) : null;
     const stoppedVerification = verificationCheckpoint(stoppedStep);
-    const continuing = input.request.mode !== 'start_over' ? verificationRecovery(steps, stoppedStep) : undefined;
+    const rework = input.request.mode !== 'start_over' ? verificationRecovery(steps, stoppedStep) : undefined;
+    const continuing = rework?.recovery;
     if (stoppedVerification?.workspaceHold) {
       if (input.principal.kind !== 'human') {
         throw new ControlPlaneServiceError('forbidden', 'Only a human operator may Resume after workspace inspection.');
@@ -1801,7 +1802,10 @@ export class DefaultControlPlaneService implements ControlPlaneService {
         !await recovery.validateExistingPublication?.(run, publication.id, acceptedSource ?? continuing?.expectedSource ?? expectedPublication)) {
       throw new ControlPlaneServiceError('conflict', 'Resume requires the existing pull request to remain open at its last verified published head.');
     }
-    if (!handoff && continuing && !await recovery.validateVerificationSource?.(run, continuing.expectedSource)) {
+    const buildSource = !handoff && rework && stoppedStep.step === 'implementation.build'
+      ? await recovery.validateVerificationRework?.(run, rework.buildSources) ?? null : undefined;
+    if (!handoff && continuing && (buildSource === null ||
+        (buildSource === undefined && !await recovery.validateVerificationSource?.(run, continuing.expectedSource)))) {
       throw new ControlPlaneServiceError('conflict', 'The retained branch no longer matches the pinned recovery source.');
     }
 
@@ -1865,7 +1869,8 @@ export class DefaultControlPlaneService implements ControlPlaneService {
     const startedAt = new Date().toISOString();
     const failedOccurrence = steps.find(step => step.step === 'failed' && step.endedAt === null);
     const carriedRecovery = acceptedSource ? { originStepId: stoppedStep.id, expectedSource: acceptedSource,
-      ...(handoff?.trigger === 'merge_conflict' ? { adoptedResolutionSha: acceptedSource } : {}) } : continuing;
+      ...(handoff?.trigger === 'merge_conflict' ? { adoptedResolutionSha: acceptedSource } : {}) } :
+      continuing && buildSource ? { ...continuing, expectedSource: buildSource } : continuing;
     let reopened;
     try {
       reopened = await this.#orchestrator.reopenFailedRun({
@@ -1873,7 +1878,9 @@ export class DefaultControlPlaneService implements ControlPlaneService {
         reDispatchStep: plan.reDispatchStep,
         ...(failedOccurrence ? { expectedFailedOccurrenceId: failedOccurrence.id } : {}),
         runStep: buildEntryRunStep(reDispatchDefinition, startedAt),
-        ...(plan.mode === 'resume' && plan.reDispatchStep === 'pr.integrate' &&
+        ...(plan.mode === 'resume' && plan.reDispatchStep === 'pr.integrate' && partialPublication?.kind === 'docs_verification_upgrade'
+          ? { destinationCheckpointResult: stoppedVerification!.publicationInput as import('@autocatalyst/api-contract').JsonValue } :
+          plan.mode === 'resume' && plan.reDispatchStep === 'pr.integrate' &&
             (expectedPublication || carriedRecovery || storedDocs.success || publicationRecoveryStep(stoppedStep, run.failureReason ?? undefined))
           ? { destinationCheckpointResult: {
               ...(storedDocs.success ? { kind: 'docs_publication_refresh', docsPublication: storedDocs.data }

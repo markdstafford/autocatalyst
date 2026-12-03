@@ -1378,15 +1378,25 @@ export class DefaultOrchestrator implements Orchestrator {
         }
         return undefined;
       })();
-      const recovery = verificationRecoverySchema.safeParse(verificationRecovery(runSteps, runStep));
-      const stopped = recovery.success ? runSteps.find(step => step.id === recovery.data.originStepId) : undefined;
+      const rework = verificationRecovery(runSteps, runStep);
+      const recovery = rework?.recovery;
+      let verificationRework: import('./convergence-engine.js').ConvergenceEngineInput['verificationRework'];
+      if (rework && recovery && runStep.step === 'implementation.build' && this.#verification) {
+        const binding = await this.#verificationBinding(run).catch(() => null);
+        const head = binding && await this.#pullRequestOpenDependencies?.publicationGit?.readIdleHead?.(binding.workspace);
+        if (!binding || !head || !rework.buildSources.includes(head)) {
+          return apply({ ...input, origin: 'system', directive: 'fail', reason: 'verification_candidate_changed' });
+        }
+        verificationRework = { branch: binding.workspace.branch, sourceSha: head };
+      }
+      const stopped = recovery ? runSteps.find(step => step.id === recovery.originStepId) : undefined;
       const failure = stopped ? repairHandoff(stopped) : undefined;
       const phaseLog = failure?.trigger === 'verification_failed' && failure.failedPhase.logKey && this.#verification
         ? await this.#runWorkspaceMetadata?.findByRunId(run.id).then(meta => meta ?
           this.#verification?.executor.readLog(meta.workspaceRepoRoot, failure.failedPhase.logKey!).catch(() => null) : null)
         : null;
-      const failureGuidance = failure && recovery.success ? JSON.stringify({ ...failure,
-        ...(failure.trigger === 'merge_conflict' ? { adoptedResolutionSha: recovery.data.adoptedResolutionSha ?? recovery.data.expectedSource } : {}),
+      const failureGuidance = failure && recovery ? JSON.stringify({ ...failure,
+        ...(failure.trigger === 'merge_conflict' ? { adoptedResolutionSha: recovery.adoptedResolutionSha ?? recovery.expectedSource } : {}),
         ...(failure.trigger === 'verification_failed' && failure.failedPhase.logKey ? {
           log: phaseLog ? '/v1/runs/' + encodeURIComponent(run.id) + '/steps/' + encodeURIComponent(failure.occurrenceId) +
             '/verification-logs/' + failure.failedPhase.commandIndex + '?phase=' + failure.failedPhase.phase : 'Unavailable (expired or not retained)'
@@ -1426,7 +1436,8 @@ export class DefaultOrchestrator implements Orchestrator {
         })(),
         ...(resolvedWorkspace !== undefined ? { workspace: resolvedWorkspace } : {}),
         ...(humanGuidance ? { humanGuidance } : {}),
-        ...(recoveryDiagnostics ? { recoveryDiagnostics } : {})
+        ...(recoveryDiagnostics ? { recoveryDiagnostics } : {}),
+        ...(verificationRework ? { verificationRework } : {})
       });
 
       if (result.cancelled || signal.aborted) throw new StaleDispatchError();
@@ -1953,7 +1964,7 @@ export class DefaultOrchestrator implements Orchestrator {
       }
       if (expectedSource === undefined && previous?.step === 'implementation.build') {
         const build = convergenceCheckpointSchema.safeParse(previous.checkpointResult);
-        if (build.success) expectedSource = [...build.data.rounds].reverse()
+        if (build.success) expectedSource = build.data.reworkSourceSha ?? [...build.data.rounds].reverse()
           .map(round => round.implementerCommitSha).find(sha => fullGitSha.safeParse(sha).success) ?? undefined;
       }
       if (expectedSource === undefined && previous?.step === 'pr.human_review') {

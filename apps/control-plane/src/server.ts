@@ -2396,6 +2396,13 @@ export async function createControlPlaneServer(
           return head && (expectedSource === undefined || head === expectedSource) ? head : null;
         } catch { return null; }
       },
+      async validateVerificationRework(run, expectedSources) {
+        try {
+          const { workspace } = await recoveryBinding(run);
+          const head = await pullRequestOpenDependencies.publicationGit?.readIdleHead?.(workspace);
+          return head && expectedSources.includes(head) ? head : null;
+        } catch { return null; }
+      },
       async validateExistingPublication(run, id, source) {
         try {
           const { workspace, target, credential } = await recoveryBinding(run, true);

@@ -35,6 +35,8 @@ export interface PublicationGitPort {
   readTarget(input: PublicationWorkspace): Promise<string | null>;
   readSource(input: PublicationWorkspace): Promise<string | null>;
   readCandidate(input: PublicationWorkspace): Promise<string | null>;
+  /** For an interrupted build only: validate repository, owned branch and idle Git, permitting edits. */
+  readIdleHead?(input: PublicationWorkspace): Promise<string | null>;
   readTree?(input: PublicationWorkspace, commit: string): Promise<string | null>;
   verifyFreeze(input: PublicationWorkspace, reviewedSha: string, freeze: SpecFreezeResult): Promise<boolean>;
   sameTree(input: PublicationWorkspace, first: string, second: string): Promise<boolean>;

@@ -120,6 +120,8 @@ export function resolveRecoveryPlan(input: ResolveRecoveryPlanInput): RecoveryPl
   }
 
   const handoff = repairHandoff(input.stoppedStep);
+  if (input.explicitMode !== 'start_over' && input.continuingVerificationRecovery &&
+      input.stoppedStep.step === 'implementation.build') return RESUME_PLAN('implementation.build');
   if (input.explicitMode !== 'start_over' && (handoff || input.continuingVerificationRecovery)) {
     const retainedPr = input.existingPublication &&
       ((handoff?.placement === 'pr_finalization' && handoff.trigger === 'merge_conflict') ||
@@ -187,6 +189,7 @@ export class RunRecoveryWorkspaceError extends Error {
 export interface RunRecoveryDependencies {
   validateVerificationRecovery?(run: Run, handoff: VerificationRepairHandoff): Promise<string | null>;
   validateVerificationSource?(run: Run, expectedSource?: string): Promise<string | null>;
+  validateVerificationRework?(run: Run, expectedSources: readonly string[]): Promise<string | null>;
   validateExistingPublication?(run: Run, pullRequestId: string, source?: string): Promise<boolean>;
   /**
    * Whether the run branch carries committed checkpoints beyond the provisioned base ref.

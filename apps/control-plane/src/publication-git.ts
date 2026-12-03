@@ -197,11 +197,11 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
     return lease ? leasedGit(lease, [...config, ...args], cwd, env, signal) : local(args);
   }
 
-  async function candidate(input: PublicationWorkspace): Promise<string> {
+  async function candidate(input: PublicationWorkspace, allowEdits = false): Promise<string> {
     if ((await git(input, ['symbolic-ref', '-q', 'HEAD'])).trim() !== ref(input.branch)) throw new Error('publication_branch_changed');
     const checkedGit = (...args: string[]) => git(input, args, false, undefined, true);
     if ((await checkedGit('rev-parse', '--show-prefix')).trim() !== '') throw new Error('publication_workspace_not_root');
-    if ((await checkedGit('status', '--porcelain=v1', '-z', '--untracked-files=all')).length !== 0 ||
+    if ((!allowEdits && (await checkedGit('status', '--porcelain=v1', '-z', '--untracked-files=all')).length !== 0) ||
         (await checkedGit('ls-files', '-v', '-z')).split('\0').some(path => /^[a-zS] /u.test(path))) {
       throw new Error('publication_workspace_dirty');
     }
@@ -232,6 +232,7 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
   const readCandidate: PublicationGitPort['readCandidate'] = async input => candidate(input).catch(() => null);
   return {
     readCandidate,
+    readIdleHead: input => candidate(input, true).catch(() => null),
     async workspaceHeld(input) {
       try {
         return verificationLeaseHeld(await integrationLeasePath(input));

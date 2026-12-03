@@ -82,3 +82,6 @@ fails closed.
 For a failed setup or check, Resume keeps the exact recorded candidate and sends
 it through a fresh build with the stopped occurrence's evidence. It neither
 retries the command on the unchanged candidate nor queues automatic repair.
+If that rework build itself stops, Resume continues the build with the same
+original diagnostics. Leave the worktree on its owned branch: Resume accepts
+interrupted edits and host-recorded build commits, not unrelated HEAD movement.

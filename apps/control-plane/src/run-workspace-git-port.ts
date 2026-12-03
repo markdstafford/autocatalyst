@@ -104,6 +104,15 @@ export function createRunWorkspaceGitPort(options: RunWorkspaceGitPortOptions): 
     async commitFiles(input) {
       await assertContainment(options.workspacesRoot, input.workspaceRepoRoot);
 
+      const rework = input.verificationRework;
+      const runGit = async (...args: string[]) => (await execFileAsync('git',
+        ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', ...args],
+        { cwd: input.workspaceRepoRoot })).stdout.trim();
+      const branch = rework && 'refs/heads/' + rework.branch;
+      if (rework && (input.onlyPath !== undefined || await runGit('symbolic-ref', '-q', 'HEAD') !== branch ||
+          await runGit('rev-parse', '--verify', 'HEAD^{commit}') !== rework.parent)) {
+        throw new Error('verification_candidate_changed');
+      }
       const { stdout: statusOutput } = await execFileAsync('git', ['status', '--porcelain'], { cwd: input.workspaceRepoRoot });
       const changedFiles = statusOutput.trim().split('\n').filter(Boolean);
       const changedFileCount = changedFiles.length;
@@ -112,15 +121,26 @@ export function createRunWorkspaceGitPort(options: RunWorkspaceGitPortOptions): 
         return { commitSha: null, changedFileCount: 0, changedFilePaths: [] };
       }
 
-      if (input.onlyPath === undefined) {
+      let commitSha: string;
+      if (rework && branch) {
+        // Prepare the object without moving HEAD. Recording the exact object
+        // first lets a restart distinguish our commit from unrelated movement.
+        await runGit('add', '--all');
+        const tree = await runGit('write-tree');
+        commitSha = await runGit('commit-tree', tree, '-p', rework.parent, '-m', input.message);
+        await rework.record(commitSha, false);
+        if (await runGit('symbolic-ref', '-q', 'HEAD') !== branch) throw new Error('verification_candidate_changed');
+        await runGit('update-ref', '-m', input.message, branch, commitSha, rework.parent);
+        await rework.record(commitSha, true);
+      } else if (input.onlyPath === undefined) {
         await execFileAsync('git', ['add', '--all'], { cwd: input.workspaceRepoRoot });
         await execFileAsync('git', ['commit', '-m', input.message], { cwd: input.workspaceRepoRoot });
+        commitSha = await runGit('rev-parse', 'HEAD');
       } else {
         validatePath(input.onlyPath);
         await execFileAsync('git', ['--literal-pathspecs', '-c', 'core.hooksPath=/dev/null', 'commit', '--only', '-m', input.message, '--', input.onlyPath], { cwd: input.workspaceRepoRoot });
+        commitSha = await runGit('rev-parse', 'HEAD');
       }
-      const { stdout: sha } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: input.workspaceRepoRoot });
-      const commitSha = sha.trim();
 
       // Use git diff-tree to get only the files added or modified in this specific commit
       // (excludes deletions, renames are captured as the new path via --diff-filter=ACMR).

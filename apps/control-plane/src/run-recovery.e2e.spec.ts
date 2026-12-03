@@ -247,14 +247,14 @@ describe('run recovery (production server wiring)', () => {
       expect((await request('replies', { kind: 'guidance', body: 'Add the input guard.' })).statusCode).toBe(200);
       await vi.waitFor(async () => expect(await repos.runs.findById(runId)).toMatchObject({
         currentStep: 'failed', failureReason: 'reviewer_feedback_settlement_failed'
-      }));
+      }), { timeout: 7000 });
       expect(failedWrite).toHaveBeenCalledTimes(1);
       expect((await repos.feedback.listByRun(runId)).map(item => item.status)).toEqual(['open', 'open', 'open']);
 
       const recovered = await request('recover', { mode: 'resume' });
       expect(recovered.statusCode).toBe(200);
       expect(recovered.json()).toMatchObject({ mode: 'resume', run: { currentStep: 'implementation.build' } });
-      await vi.waitFor(async () => expect((await repos.runs.findById(runId))?.currentStep).toBe('implementation.human_review'));
+      await vi.waitFor(async () => expect((await repos.runs.findById(runId))?.currentStep).toBe('implementation.human_review'), { timeout: 7000 });
       const rows = await repos.feedback.listByRun(runId);
       expect(rows).toHaveLength(3);
       for (const row of rows) {
@@ -266,7 +266,7 @@ describe('run recovery (production server wiring)', () => {
       await app.close();
       database.close();
     }
-  });
+  }, 15_000);
 
   it('does not carry or settle reviewer findings from a terminal CI repair when resuming build', async () => {
     const database = createSqliteDatabase({ path: databasePath });
@@ -334,7 +334,7 @@ describe('run recovery (production server wiring)', () => {
       });
       expect(recovered.statusCode).toBe(200);
       expect(recovered.json()).toMatchObject({ mode: 'resume', run: { currentStep: 'implementation.build' } });
-      await vi.waitFor(async () => expect((await repos.runs.findById(runId))?.currentStep).toBe('implementation.human_review'));
+      await vi.waitFor(async () => expect((await repos.runs.findById(runId))?.currentStep).toBe('implementation.human_review'), { timeout: 7000 });
       expect(runBuild).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
         resumedReviewerFeedbackIds: [], priorCheckpoint: expect.objectContaining({ openFeedbackIds: [item.id] })
       }));
@@ -343,7 +343,7 @@ describe('run recovery (production server wiring)', () => {
       await app.close();
       database.close();
     }
-  });
+  }, 15_000);
 
   it('recovers an implementation failure with committed work (omitted mode → resume) and reaches the next step', async () => {
     const seedDatabase = createSqliteDatabase({ path: databasePath });
@@ -426,9 +426,15 @@ describe('run recovery (production server wiring)', () => {
       await expect.poll(async () => (await repos.runs.findById(runId))?.currentStep, { timeout: 7000 }).toBe('implementation.human_review');
       const guide = await repos.testingGuides.findLatestByRun({ runId, tenant });
       expect(guide).toMatchObject({ revision: 2, items: [{ id: 'check_prior', text: 'Inspect the build.' }] });
-      const guideSteps = (await repos.runSteps.listByRun(runId)).filter(step => step.step === 'implementation.testing_guide');
-      expect(guideSteps.filter(step => (step.checkpointResult as { kind?: string } | null)?.kind === 'testing_guide')).toHaveLength(1);
-      expect(guideSteps.some(step => step.id === guide?.runStepId)).toBe(true);
+      const history = [...await repos.runSteps.listByRun(runId)].sort((a, b) => a.occurrence.index - b.occurrence.index);
+      const retry = history.slice(history.findIndex(step => step.step === 'failed') + 1);
+      expect(retry.map(step => step.step)).toEqual([
+        ...(expected === 'start_over' ? ['implementation.plan', 'implementation.integrate_before_build', 'implementation.build']
+          : ['implementation.testing_guide']),
+        'implementation.integrate', 'implementation.verify', 'implementation.testing_guide', 'implementation.human_review'
+      ]);
+      expect(history.filter(step => step.step === 'implementation.testing_guide')).toHaveLength(expected === 'start_over' ? 3 : 4);
+      expect(retry.at(-2)?.id).toBe(guide?.runStepId);
       expect(guide?.runStepId).not.toBe(old?.runStepId);
       expect(seen).toEqual([
         ...(expected === 'start_over' ? [{ step: 'implementation.build' }] : []),

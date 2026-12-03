@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
-  conflictPathSchema, phaseEvidenceSchema, projectVerificationSchema, verificationActivitySchema,
+  conflictPathSchema, convergenceCheckpointSchema, phaseEvidenceSchema, projectVerificationSchema, verificationActivitySchema,
   verificationPlacementSchema, verificationShaSchema,
   type ProjectVerification, type RunStep, type VerificationActivity, type VerificationPhaseEvidence
 } from '@autocatalyst/api-contract';
@@ -103,17 +103,27 @@ export function repairHandoff(step: RunStep): VerificationRepairHandoff | undefi
 /** Follow only the current rework lane; a fresh plan or subsequent integration consumes it. */
 export function verificationRecovery(steps: readonly RunStep[], through: RunStep) {
   const eligible = new Set(['implementation.integrate_before_build', 'implementation.build', 'implementation.awaiting_input', 'pr.integrate', 'failed']);
+  let buildSources: readonly string[] | undefined;
   for (const step of [...steps].sort((a, b) => b.occurrence.index - a.occurrence.index)) {
     if (step.occurrence.index > through.occurrence.index) continue;
     if (!eligible.has(step.step)) break;
     const stored = verificationCheckpoint(step);
     const read = verificationRecoverySchema.safeParse(stored?.recovery ?? step.checkpointResult);
+    if (!buildSources && step.step === 'implementation.build') {
+      const checkpoint = convergenceCheckpointSchema.safeParse(step.checkpointResult);
+      const snapshotHead = checkpoint.success ? checkpoint.data.reworkSourceSha ??
+        [...checkpoint.data.rounds].reverse().map(round => round.implementerCommitSha)
+          .find(sha => verificationShaSchema.safeParse(sha).success) : undefined;
+      // A prepared receipt precedes the atomic ref update. On a crash either
+      // exact object can be at HEAD; do not adopt arbitrary descendants.
+      if (snapshotHead) buildSources = checkpoint.success && checkpoint.data.preparedReworkSha
+        ? [checkpoint.data.preparedReworkSha, snapshotHead] : [snapshotHead];
+      else if (read.success) buildSources = [read.data.expectedSource];
+    }
     if (read.success && steps.some(origin => origin.id === read.data.originStepId && repairHandoff(origin))) {
-      return {
-        ...read.data,
-        ...(through.step === 'implementation.build' && stored?.activity.outcome === 'integrated' && stored.activity.candidateSha
-          ? { expectedSource: stored.activity.candidateSha } : {})
-      };
+      const base = through.step === 'implementation.build' && stored?.activity.outcome === 'integrated'
+        ? stored.activity.candidateSha ?? read.data.expectedSource : read.data.expectedSource;
+      return { recovery: { ...read.data, expectedSource: base }, buildSources: buildSources ?? [base] };
     }
     if (step.step === 'implementation.integrate_before_build' || step.step === 'pr.integrate') break;
   }

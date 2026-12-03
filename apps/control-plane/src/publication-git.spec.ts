@@ -193,6 +193,14 @@ describe('publication Git', () => {
     expect(await git(f.target, 'ls-remote', f.remote, 'refs/heads/feature/run')).toBe('');
   }));
 
+  it.each(['gpg.program', 'core.askpass'])('rejects a workspace with %s configured', async key => fixture(async f => {
+    const head = await git(f.work, 'rev-parse', 'HEAD');
+    await git(f.work, 'config', '--local', key, '/must-not-run');
+    await expect(f.gitPort.sameTree(f.input, head, head)).rejects.toThrow('publication_workspace_unsafe_config');
+    expect(await f.gitPort.integrate(f.input)).toEqual({ kind: 'workspace_unavailable' });
+    expect(await git(f.work, 'rev-parse', 'HEAD')).toBe(head);
+  }));
+
   it('will not touch a dirty or busy worktree and reports unverifiable refs separately', async () => fixture(async f => {
     await writeFile(join(f.work, 'untracked'), 'keep');
     expect(await f.gitPort.integrate(f.input)).toEqual({ kind: 'workspace_unavailable' });
