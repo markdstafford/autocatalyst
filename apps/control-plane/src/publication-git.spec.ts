@@ -214,11 +214,14 @@ describe('publication Git', () => {
 
 describe('guarded publication and repair through the run orchestrator', () => {
   it.each(['target-only repair', 'repair guidance after restart', 'conflict after source push',
-    'repair with the same tree', 'repair blocked by review', 'PR head catches up after restart'] as const)('%s', async scenario => fixture(async f => {
+    'repair with the same tree', 'repair blocked by review', 'PR head catches up after restart',
+    'legacy re-finalization', 'legacy re-finalization with delayed confirmation'] as const)('%s', async scenario => fixture(async f => {
     const needsGuidance = scenario === 'repair guidance after restart';
     const conflictAfterPush = scenario === 'conflict after source push';
     const lagging = scenario === 'PR head catches up after restart';
-    const path = lagging ? join(f.root, 'repair.sqlite') : ':memory:';
+    const refinalizing = scenario.startsWith('legacy re-finalization');
+    const delayedRefinalization = scenario === 'legacy re-finalization with delayed confirmation';
+    const path = lagging || delayedRefinalization ? join(f.root, 'publication.sqlite') : ':memory:';
     let database = createSqliteDatabase({ path });
     try {
       await migrateSqliteDatabase(database);
@@ -257,13 +260,21 @@ describe('guarded publication and repair through the run orchestrator', () => {
       let merged = false;
       let providerHead: string | undefined;
       let providerUnavailable = false;
-      let repairPushes = 0;
+      let updatePushes = 0;
+      let refinalizedHead: string | undefined;
+      let receiptObservedBeforeConfirmation: boolean | undefined;
       const head = async () => (await git(f.target, 'ls-remote', f.remote, `refs/heads/${branch}`)).split('\t')[0]!;
       const facts = async () => {
         if (providerUnavailable) throw new Error('PR read unavailable');
+        const sourceHead = await head();
+        if (receiptObservedBeforeConfirmation === undefined && refinalizedHead !== undefined && sourceHead === refinalizedHead) {
+          const open = await repos.runs.findLatestOpenRunStep({ runId, step: 'pr.open' });
+          const checkpoint = open?.checkpointResult as { kind?: string; receipt?: { headSha: string } } | null | undefined;
+          receiptObservedBeforeConfirmation = checkpoint?.kind === 'publication_pushed' && checkpoint.receipt?.headSha === sourceHead;
+        }
         return {
           number: 42, provider: 'github', state: merged ? 'merged' as const : 'open' as const, branch,
-          url: 'https://github.com/test/repo/pull/42', headRepository: 'test/repo', baseBranch: 'main', headSha: providerHead ?? await head()
+          url: 'https://github.com/test/repo/pull/42', headRepository: 'test/repo', baseBranch: 'main', headSha: providerHead ?? sourceHead
         };
       };
       const codeHosts = createCodeHostRegistry([{ provider: 'github', create: () => ({
@@ -330,10 +341,10 @@ describe('guarded publication and repair through the run orchestrator', () => {
               await git(f.target, 'push', 'origin', 'main');
               return pushed;
             }
-          } : lagging ? {
+          } : lagging || refinalizing ? {
             ...f.gitPort,
             async pushCandidate(...args) {
-              if (args[2] !== undefined) repairPushes++;
+              if (refinalizing ? refinalizedHead !== undefined : args[2] !== undefined) updatePushes++;
               return f.gitPort.pushCandidate(...args);
             }
           } : f.gitPort,
@@ -367,6 +378,50 @@ describe('guarded publication and repair through the run orchestrator', () => {
       expect((await orchestrator.dispatch(scope)).run.currentStep).toBe('pr.human_review');
       const failedHead = await head();
       expect(failedHead).toBe(reviewed[0]);
+      if (refinalizing) {
+        const pr = (await repos.pullRequests.findByRun(runId))!;
+        const marker = () => repos.pullRequests.readPublishedHead({ ...scope, pullRequestId: pr.id });
+        const gates = async () => (await repos.runSteps.listByRun(runId)).filter(row => row.step === 'pr.human_review');
+        const originalGate = (await gates())[0]!;
+        expect(await marker()).toBe(failedHead);
+        refinalizedHead = await f.commit(f.work, 'revision.txt', 'approved revision');
+        await orchestrator.setRunStep({ ...scope, principal: owner, step: 'pr.finalize' });
+        expect((await orchestrator.dispatch(scope)).run.currentStep).toBe('pr.open');
+        expect(reviewed[1]).toBe(refinalizedHead);
+        if (delayedRefinalization) {
+          providerHead = failedHead;
+          expect((await orchestrator.dispatch(scope)).run).toMatchObject({
+            currentStep: 'failed', failureReason: 'pr_publication_push_unverified'
+          });
+          expect(await head()).toBe(refinalizedHead);
+          expect(await marker()).toBe(failedHead);
+          expect(await gates()).toHaveLength(1);
+          database.close();
+          database = createSqliteDatabase({ path });
+          repos = createDrizzleDomainRepositories(database);
+          repairs = new DrizzleRepairRepository(database);
+          orchestrator = createOrchestrator();
+          providerHead = undefined;
+          await orchestrator.reopenFailedRun({
+            runId, reDispatchStep: 'pr.open', runStep: {
+              step: 'pr.open', phase: 'pr', role: 'none', startedAt: clock(), endedAt: null, durationMs: null
+            }
+          }, scope.tenant);
+        }
+        expect((await orchestrator.dispatch(scope)).run.currentStep).toBe('pr.human_review');
+        expect(await head()).toBe(refinalizedHead);
+        expect(await marker()).toBe(refinalizedHead);
+        expect(await repos.pullRequests.findByRun(runId)).toEqual(pr);
+        expect(created).toBe(1);
+        expect(updatePushes).toBe(1);
+        expect(receiptObservedBeforeConfirmation).toBe(true);
+        const reviewGates = await gates();
+        expect(reviewGates).toHaveLength(2);
+        expect(reviewGates[0]?.id).toBe(originalGate.id);
+        expect(reviewGates[0]?.endedAt).not.toBeNull();
+        expect(reviewGates[1]?.endedAt).toBeNull();
+        return;
+      }
       if (lagging) providerHead = failedHead;
       expect((await readActivity()).at(-1)).toMatchObject({ prCiCoverage: 'ticker_disabled' });
       await orchestrator.detectMerges(owner.tenantId); // Non-authorized ingress only reconciles terminal state.
@@ -455,7 +510,7 @@ describe('guarded publication and repair through the run orchestrator', () => {
         ]);
         expect(marker()).toBe(repairedHead);
         expect((await readActivity()).filter(row => row.step === 'pr.human_review')).toHaveLength(2);
-        expect(repairPushes).toBe(1);
+        expect(updatePushes).toBe(1);
         expect(reviewed).toHaveLength(2); // Initial final review plus one repair final review.
         orchestrator = createOrchestrator();
       }
