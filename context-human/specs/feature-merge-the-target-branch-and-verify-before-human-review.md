@@ -11,102 +11,106 @@ specced_by: autocatalyst
 
 Autocatalyst brings a run up to date with its target branch before building and again before running the project's checks. The implementation reviewer sees what ran, what passed, and which commits were checked. If the project has not declared checks, the reviewer sees that none ran.
 
-A merge conflict or failed command goes to repair instead of the approval gate. If the target moves after implementation review, Autocatalyst integrates and verifies the new candidate before opening the pull request.
+A merge conflict or failed command stops the run at the failing step, with evidence in Activity and a durable handoff for the future repair workflow. A person can recover the run without bypassing verification. If the target moves after implementation review, Autocatalyst integrates and verifies the new candidate before opening a pull request.
 
 ## Why
 
-PR CI is often the first time a run executes the full project suite. Accomplice PRs 59, 62, 74, 75, 77, and 78 exposed failures in integration tests, target integration, or packaging after publication. The diagnosed failures were reproducible locally. Reading diffs and writing manual testing guides did not catch them.
+PR CI is often the first time a run executes the full project suite. Accomplice PRs 59, 62, 74, 75, 77, and 78 exposed integration, target-drift, or packaging failures after publication. The diagnosed failures were reproducible locally. Reading diffs and writing manual testing guides did not catch them.
 
-Running the project's checks before review lets the system fix reproducible failures while the reviewer focuses on behavior and judgment. Showing the tested commits makes clear what the results cover.
+Running the project's checks before review catches those failures before a person approves the build. Showing the tested commits lets the reviewer judge what the results cover.
 
 ## Personas
 
-- **Enzo: Engineer** — Declares project checks, inspects their evidence, and tests and approves completed work.
-- **Phoebe: PM** — Approves specs as before and can tell whether a run is checking its work, in repair, or ready for review.
+- **Enzo: Engineer** — Declares project checks, inspects the evidence, and tests and approves completed work.
+- **Phoebe: PM** — Approves specs and can tell whether a run is checking its work, stopped, or ready for review.
 
 ## Narratives
 
-### Catch an integration failure before review
+### Fix a failing check before review
 
-Enzo registers a service suite and the dependency install it needs. The suite starts its test server on a loopback port assigned by the operating system, so it can run alongside another suite. While the change is being built, the target moves. Autocatalyst integrates the new target, installs from the merged candidate's lockfile, and runs the suite. One test fails; Enzo sees its exit status and output in Activity, but the run does not ask him to approve it.
+Enzo registers a service suite that binds to a loopback port assigned by the operating system. The target moves during build. Autocatalyst integrates it, installs from the combined candidate's lockfile, and runs the suite. A test fails. The run stops before approval, and Activity shows the command, exit status, and output.
 
-Repair fixes the defect, then Autocatalyst integrates and checks the result again. Enzo sees the pass alongside the manual testing guide, and the earlier failure remains in Activity. A failed install takes the same route. If repair runs out of attempts, Enzo sees a stopped run with the last failure, not an approvable build.
+Enzo selects Resume. The same run goes back through build with the failed phase, command and output attached. The implementer uses that evidence to fix the defect and the build reviewer sees the same evidence. Autocatalyst integrates and verifies the new candidate and shows the passing result alongside the manual guide. The original failure remains in Activity. A failed install follows the same path and marks the check as not run.
 
-### Publish after the target moves
+### Resolve a target conflict before publication
 
-Enzo approves a build whose checks passed. The target moves before publication, so Autocatalyst integrates it and runs the checks again. If a check fails, repair fixes the candidate and the run verifies it before continuing to finalization. Enzo does not repeat implementation review merely because repair made a commit. The final reviewer can still request human review for a material or user-visible change under the existing publication rules.
+Enzo approves a build whose checks passed. The target moves before publication and the merge conflicts. Activity shows the conflicting paths and the source and target commits. Autocatalyst aborts its merge and does not open a PR.
 
-Had the target stayed unchanged and the earlier pass still applied, Activity would show that Autocatalyst reused it, with a link to the original result. No commands would run twice.
+An authorized host operator resolves that exact merge on the retained run branch and commits it. Enzo selects Resume. Autocatalyst validates the resolution commit, integrates the current target, and takes the changed candidate through build, verification, and review before publication. If the target has moved again and the new merge conflicts, Activity reports the new conflict. If the original target had not moved and the prior pass still applied, finalization would instead have reused that pass without rerunning commands.
 
 ## User stories
 
-**Catch an integration failure before review**
+**Fix a failing check before review**
 
 - Enzo can declare named checks in order, including setup and a required platform when applicable.
-- Enzo can configure service checks to run alongside other verifications without competing for a fixed port or shared cache.
-- Enzo can see which target and candidate were checked and when.
-- Enzo can read setup and check failures, see which commands did not start, and distinguish repair from a technical block.
-- Phoebe can distinguish checking, repair, no configured checks, and a build ready for review.
+- Enzo can configure service checks to run concurrently without sharing a fixed port or writable cache.
+- Enzo can see which candidate and target were checked, when they were checked, and which phases did not start.
+- Enzo can send a failed run back to build with the evidence needed to investigate the failure.
+- Phoebe can distinguish checking, a stopped run, no configured checks, and a build ready for review.
 
-**Publish after the target moves**
+**Resolve a target conflict before publication**
 
-- Enzo can distinguish a fresh PR-stage check from a reused pass.
-- Enzo can see the conflicting paths when the target cannot be merged cleanly.
-- Enzo can follow a late repair through a fresh check to finalization without repeating an approval solely because repair ran.
-- Enzo can see what was actually tested when the published commit includes a host-attested Docs or spec-freeze change.
-- Enzo can recover or revisit a step without approving or publishing from stale evidence.
+- Enzo can see the conflicting paths, pinned commits, and cleanup state.
+- An authorized host operator can resolve the pinned merge on the retained branch without discarding the run's work.
+- Enzo can Resume a valid resolution or see why the run cannot safely resume.
+- Enzo can distinguish a fresh PR-stage check from a reused pass or an attested Docs or freeze change that was not separately executed.
+- Enzo can revisit work without approving or publishing from stale evidence.
 
 ## Goals
 
-- Integrate before fresh build and again before verification in `feature`, `enhancement`, `bug`, and `chore`. Never open `implementation.human_review` for a candidate with declared checks unless they passed for that candidate and its integrated target.
-- Route cleanly contained merge conflicts and started setup or check failures to #231 with evidence. Exhausted repair stops without opening the blocked gate or publishing.
-- Give every reached integrate and verify slot its own durable Activity row. Show the exact verification result at the implementation gate, including an explicit skip when no checks were declared.
-- Preserve #201 publication safeguards. Check a moved target before opening a PR; do not rerun commands for an unchanged target when the prior pass still applies.
-- Demonstrate two overlapping verification occurrences on one host, both passing service checks without port collisions or shared writable state.
+- Integrate before fresh build and again before verification in `feature`, `enhancement`, `bug`, and `chore`. Open `implementation.human_review` only with a pass for the integrated candidate or a record that no checks were declared.
+- Stop on conflict or failed setup or check. Commit exactly one repair handoff per failed occurrence, expose evidence, and do not advance to approval or publication.
+- Recover a real conflicted run after a host operator's committed resolution, and recover a failing check through an evidence-informed build. In both cases require verification before review.
+- Give each reached integrate and verify slot a durable Activity row. Preserve #201 publication safeguards, verify a moved target, and reuse a pass only when it still applies.
+- Demonstrate two overlapping native verification occurrences whose service checks pass without port or writable-state contention.
 
 ## Non-goals
 
-- Redesigning Activity, project settings, or the manual testing guide. The existing Project API is sufficient for declaring checks.
-- Implementing #231's repair agent, attempt cap, or guidance UX, changing #201 required-CI admission, or replacing PR CI.
-- Discovering checks from repository files, providing a bypass for declared checks, or adding a remote runner fleet or a network proxy.
-- Supporting fixed-port suites or suites that require shared writable host state on the native executor. Projects must adapt those suites before declaring them.
-- Changing `file_issue` or `question`, rewriting completed history, or withdrawing an already-published PR.
+- Implementing #231's handoff consumer, automatic repair dispatch, retry and exhaustion, automatic returns, or demonstrations of production repair wiring. This feature ships before #231 and does not add a stub repair step, repair flag, or new recovery mode.
+- Changing #201 required-CI admission or replacing PR CI.
+- Redesigning Activity, project settings or the testing guide; discovering checks from repo files; providing a bypass; or adding a remote runner fleet or network proxy.
+- Supporting fixed-port suites or suites that require shared writable host state on the native executor.
+- Changing `file_issue` or `question`, rewriting completed history, or withdrawing a published PR.
 
 ## Design spec
 
-### Review and repair flow
+### Review and recovery flow
 
 ```mermaid
 flowchart TD
-    A[Open run Activity] --> B{Integration and verification outcome}
-    B -->|Passed or no verification declared| C[Implementation review: evidence and guide]
-    B -->|Conflict or command failed| R[Repair: inspect failure evidence]
-    R -->|Retry before implementation approval| B
-    R -->|Attempts exhausted| X[Stopped: show last failure]
-    B -->|Technical block| S[Stopped: show reason and existing recovery action]
+    A[Open run Activity] --> B{Implementation integration and verification}
+    B -->|Pass or no checks declared| C[Implementation review: evidence and guide]
+    B -->|Command failed| V[Stopped: inspect phase evidence]
+    B -->|Merge conflict| M[Stopped: inspect paths and pinned commits]
     C -->|Approve; complete Docs if applicable| P{PR integration and verification}
-    P -->|Passed, reused, or not declared| F[Existing final reviewer and publication guards]
-    P -->|Conflict or command failed| R
-    R -->|Retry at PR stage| P
-    P -->|Technical block| S
+    P -->|Pass, reuse, or no checks declared| F[Existing final reviewer and publication guards]
+    P -->|Command failed| V
+    P -->|Merge conflict| M
+    M -->|Host operator commits the pinned merge resolution| R[Resume: validate run branch and recovery input]
+    V -->|Resume| R
+    R -->|Accepted| I[Integrate and build with failure evidence]
+    R -->|Missing resolution or unsafe workspace| S[Remain stopped; show reason]
+    I --> B
+    B -->|Technical block| T[Stopped: correct prerequisite and Resume]
+    P -->|Technical block| T
     F -->|Advance| Q[Open PR and show PR review]
-    F -->|Existing material-change review decision| C
+    F -->|Existing material-change review decision| U[Existing human review route]
 ```
 
 ### Activity and review evidence
 
-- **Activity:** Reuse the existing step list and disclosure styles. Label occurrences Before build, After build, Repair retry, or PR finalization. Show running, integrated, conflict, passed, failed, blocked, canceled, skipped, or reused as applicable. An already-integrated target is a success, not a skip. Show source, target and candidate SHAs where known. Show conflict paths and whether the original worktree was restored.
-- **Verification detail:** Show the tested commit, target commit, timestamp and execution mode. For every started phase, show the check name, setup or check command, actual platform, exit or termination status, duration, safe output tail and a link to the retained log. Mark unopened phases `Not run`. Reuse links to the original pass; it does not invent an execution time or exit status. When an attested Docs or freeze delta means the evaluated and tested commits differ, show both.
-- **Implementation review:** Show the evidence attached to this gate, not merely the latest Activity item. For an unconfigured project, show “Not run — no project verification declared.” Keep the manual guide and feedback controls. At an older gate without evidence, show “Verification required” and do not accept approval from that occurrence.
-- **Stops and recovery:** A command failure shows the phase and log and says that it was sent to repair or that attempts are exhausted. A technical block identifies the missing prerequisite, for example “Requires macOS; this host is Linux” or “No verification sandbox is available and this project has not authorized unsandboxed host verification.” Use existing Resume after correcting the environment. There is no Skip Verify or special setup recovery action.
+- **Activity:** Reuse the step list and disclosures. Label occurrences Before build, After build, or PR finalization. Show running, integrated, conflict, passed, failed, blocked, canceled, skipped, or reused as applicable. An already-integrated target is a success, not a skip. On conflict show paths, the source and target SHAs, and whether cleanup restored the source.
+- **Verification detail:** Show tested and target commits, timestamp, and execution mode. Show each started phase's check name, command, actual platform, exit or termination status, duration, safe output tail and retained log link. Mark unopened phases `Not run`. Reuse links to the original pass rather than inventing an execution time or exit status. Show both evaluated and tested commits if an attested change separates them.
+- **Implementation review:** Show evidence attached to this gate, not merely the latest Activity item. For a project without checks, show “Not run — no project verification declared.” Keep the guide and feedback controls. At an older gate without evidence, show “Verification required” and do not accept approval from that occurrence.
+- **Stops and recovery:** For a failed command, say Resume sends the candidate back to build with the failure evidence. For a conflict, say an authorized host operator must commit the resolution of the recorded source and target on the retained run branch before Resume will work. Link to the host procedure. Do not suggest repeated Resume without a resolution, or show “repair queued” or attempt counts. For a technical block, name the prerequisite to correct. If cleanup is unproved, show why recovery is blocked. No new button, Skip Verify control, or setup-specific action.
 
 ## Tech spec
 
 ### Introduction and overview
 
-Use the [workflow catalog](../adrs/adr-025-workflow-step-catalog.md), [workspace](../concepts/workspace.md), [domain model](../concepts/domain-model.md), [API](../concepts/api.md), and [settings](../concepts/settings.md) contracts. Reuse [Activity](feature-web-show-progress-and-activity.md), keep the [testing guide](feature-testing-guide-after-build.md) commit-neutral, and extend [#201 publication](feature-pr-integration-and-ci-repair.md). #231 is a release dependency for automatic repair. #225 supplies registry hostname data, not a callable system-step sandbox.
+Use the [workflow catalog](../adrs/adr-025-workflow-step-catalog.md), [workspace](../concepts/workspace.md), [domain model](../concepts/domain-model.md), [API](../concepts/api.md), and [settings](../concepts/settings.md) contracts. Reuse [Activity](feature-web-show-progress-and-activity.md), keep the [testing guide](feature-testing-guide-after-build.md) commit-neutral, and extend [#201 publication](feature-pr-integration-and-ci-repair.md). #225 supplies registry hostname data, not a callable system-step sandbox. #231 consumes the handoff in a later release; it is not needed to build or ship this feature.
 
-The **source** is the committed run tip before integration; the **target** is the exact commit fetched from the PR base ref; the **candidate** is the committed run tip after integration. A **passing receipt** is host-recorded evidence that every pinned command passed for one candidate and target. It does not claim the target stayed unchanged or substitute for a publication attestation.
+The **source** is the committed run tip before integration; the **target** is the exact commit fetched from the PR base ref; the **candidate** is the committed tip after integration. A **passing receipt** is host-recorded evidence that all pinned commands passed for one candidate and target. A **repair handoff** is immutable failure evidence and a return slot for #231, not a queued attempt.
 
 ### System design and architecture
 
@@ -115,15 +119,16 @@ flowchart LR
     P[Project API and SQLite] --> O[Core orchestrator and workflow catalog]
     O --> G[Shared Git integration port]
     O --> V[Verification execution port]
-    V --> H[Host child process in disposable checkout]
-    V --> S[Run scratch: command logs]
-    O --> R[Repair #231]
-    O --> D[SQLite RunStep checkpoints]
-    D --> A[Steps API, Activity, and review gate]
+    V --> H[Native subprocess in disposable checkout]
+    V --> S[Run scratch: phase logs]
+    O --> D[RunStep outcomes and handoffs]
+    D --> A[Steps API, Activity, and gate]
     S --> L[Authorized log read]
+    D --> R[Manual recovery planner]
+    R --> O
 ```
 
-Core owns scheduling, prerequisites, outcomes and routing. Extend `PublicationGitPort.integrate` and its host implementation in `apps/control-plane/src/publication-git.ts`. Define one `VerificationExecutionPort` for an ordered declaration on a pinned checkout, with typed phase results, cancellation and log references; compose it in the control plane. A later isolation backend uses the same port, declaration and receipt fields. Neither system step launches an agent or creates an agent `Session`.
+Extend `PublicationGitPort.integrate` and its host implementation in `apps/control-plane/src/publication-git.ts`. Compose one `VerificationExecutionPort` for executing the pinned declaration, returning typed phase results and log references, and accepting cancellation. A stronger backend can use the same port, declaration and receipts. Core owns routing and recovery. Neither system step launches an agent or creates an agent `Session`.
 
 ```mermaid
 sequenceDiagram
@@ -131,25 +136,22 @@ sequenceDiagram
     participant G as Host Git
     participant V as Verification executor
     participant D as RunStep store
-    participant R as Repair #231
-    O->>G: Fetch target and integrate expected source
-    G-->>O: Integrated SHAs or conflict and cleanup evidence
-    alt Contained conflict
-        O->>D: Record outcome and repair key
-        O->>R: Hand off conflict paths
-    else Clean integration with declaration
-        O->>V: Execute pinned setup and checks when fresh execution is required
-        V-->>O: Phase results and log references
-        alt Setup or check fails
-            O->>D: Record failure and repair key
-            O->>R: Hand off failed command evidence
-        else All phases pass
+    O->>G: Integrate current target into expected source
+    G-->>O: Integrated SHAs or conflict evidence
+    alt Conflict
+        O->>D: Commit conflict, handoff and stopped outcome
+    else Clean integration and fresh checks required
+        O->>V: Run pinned setup and checks on exact candidate
+        V-->>O: Results and log references
+        alt Command failed
+            O->>D: Commit phase failure, handoff and stopped outcome
+        else All phases passed
             O->>D: Record pass and advance
-        else Technical block or cancellation
-            O->>D: Record stop without approval evidence
+        else Prerequisite failed or canceled
+            O->>D: Record stop without command handoff
         end
-    else Clean integration without declaration
-        O->>D: Record explicit skip and advance
+    else Clean integration and no checks or eligible PR reuse
+        O->>D: Record skip or reuse and advance
     end
 ```
 
@@ -157,29 +159,28 @@ sequenceDiagram
 
 #### Workflow slots and dispatch
 
-Register shared integrate and verify behavior behind placement-specific system work step IDs with no roles. Apply the edges to `legacy` and `docs_v1` without changing existing variant pins. Splice the pre-build slot immediately before fresh `implementation.build`, after its existing planning and any configured preceding implementation work.
+Register two shared system behaviors behind placement-specific step IDs. Apply the edges to `legacy` and `docs_v1` without changing variant pins.
 
-- Implementation: `implementation.integrate_before_build → implementation.build → implementation.integrate → implementation.verify → implementation.testing_guide → implementation.human_review`.
-- PR: After implementation approval and the existing Docs phase where applicable, run `pr.integrate → pr.verify → pr.finalize → pr.open → pr.human_review`. `pr.integrate` is finalization's existing integration action made visible as a separate system occurrence; `pr.finalize` does not merge twice. Each clean PR integration opens a verify occurrence, including skips and reuse. A conflict does not open one.
-- Fresh implementation rework goes through pre-build integration. Convergence rounds or a guidance reply continuing an interrupted build keep their checkpoint and do not repeat pre-build integration. Every completed build goes through post-build integration and verification, even when the build did not change the SHA.
+- Implementation: `implementation.plan → implementation.integrate_before_build → implementation.build → implementation.integrate → implementation.verify → implementation.testing_guide → implementation.human_review`. Put pre-build integration immediately before each fresh build, after any existing preceding work. A convergence continuation keeps its checkpoint. Every completed build goes through integration and verify, even if its SHA did not change.
+- PR: After implementation approval and Docs where applicable, run `pr.integrate → pr.verify → pr.finalize → pr.open → pr.human_review`. `pr.integrate` exposes finalization's existing integration action as a separate system occurrence; `pr.finalize` does not merge twice. A clean PR integration opens verify even for skip or reuse. A conflict opens none.
 
-Use the existing per-run dispatch reservation and expected-open-occurrence fence. Run Git and subprocess I/O outside the mutation lock; atomically record each outcome and its successor against the reserved occurrence. Late results cannot advance a canceled or replaced occurrence. Reconcile interrupted integration against the recorded source, target and actual Git state without resetting unknown edits. After verifier interruption, never infer success from output or files: retry in a new disposable checkout only after the prior command is known to have stopped, using existing recovery and hold rules where ownership cannot be proved.
+Use the existing per-run reservation and expected-open-occurrence fence. Run Git and subprocess I/O outside the mutation lock; commit outcomes and transitions against the reserved occurrence. Ignore late results after cancellation or replacement. Reconcile interrupted Git operations without resetting unknown edits. Do not infer a pass from partial logs. Re-execute an interrupted verifier in a new disposable checkout only once the prior process is known to have stopped; use existing workspace hold rules when uncertain.
 
 #### Project API and declaration
 
-Add nullable `projects.verification_json TEXT` and `projects.allow_unsandboxed_host_verification INTEGER NOT NULL DEFAULT 0` (boolean 0/1) through an additive SQLite migration. No backfill or index is needed. SQL NULL means no declaration; corrupt stored data blocks execution and cannot become absence. Use shared strict Zod contracts, generated OpenAPI and the SDK.
+Add nullable `projects.verification_json TEXT` and `projects.allow_unsandboxed_host_verification INTEGER NOT NULL DEFAULT 0` (boolean 0/1) via an additive SQLite migration, with no backfill or index. SQL NULL means absence. Corrupt data blocks execution and cannot become absence. Use shared strict Zod contracts, generated OpenAPI and the SDK.
 
-`verification` is an ordered array of 1–20 entries. Each entry has:
+`verification` is an ordered list of 1–20 entries:
 
 | Field | Contract |
 | --- | --- |
-| `name` | Trimmed, nonblank, at most 80 characters, unique in the list. |
+| `name` | Trimmed, nonblank, at most 80 characters, unique within the list. |
 | `command` | Nonblank shell text, at most 4,096 characters, no NUL. |
-| `platform` | Optional `linux` or `darwin`. Omission means native to the executing host; an explicit value must match. |
-| `timeoutSeconds` | Integer 1–3,600; default 900 for the check command. |
-| `setup` | Optional strict object with `command` under the same text rules and `timeoutSeconds` of 1–900, default 300. Runs in the same checkout as its check. |
+| `platform` | Optional `linux` or `darwin`; omission means native to the executing host. Explicit values must match. |
+| `timeoutSeconds` | Integer 1–3,600, default 900 for the check. |
+| `setup` | Optional strict object with `command` under the same text rules and `timeoutSeconds` of 1–900, default 300. |
 
-Example for a macOS host, where the service suite follows the concurrent execution contract below:
+Example for an opted-in macOS host whose service suite meets the concurrency requirements below:
 
 ```json
 {
@@ -191,158 +192,196 @@ Example for a macOS host, where the service suite follows the concurrent executi
 }
 ```
 
-`POST /v1/projects` accepts the optional declaration and boolean and returns the created Project (`201`). `PATCH /v1/projects/:id` replaces the supplied values and returns the Project (`200`); omission leaves a field unchanged, and `verification: null` clears the declaration for future runs. `GET /v1/projects` and `GET /v1/projects/:id` include the boolean and omit an absent declaration. Invalid shape, unknown declaration keys, empty lists, invalid values and `null` for the boolean return `400 validation_error`; preserve existing Project authentication, authorization, not-found, conflict and server error envelopes. Under the existing tenant policy, only an authorized human operator who can update the project may enable unsandboxed execution; a model or repo file cannot grant it.
+`POST /v1/projects` accepts the optional list and boolean and returns the Project (`201`). `PATCH /v1/projects/:id` replaces supplied fields and returns the Project (`200`); omission leaves the field unchanged and `verification: null` clears it for future runs. Get and list include the boolean and omit absent declarations. Invalid shapes, unknown declaration keys, empty lists and `null` for the boolean return `400 validation_error`. Preserve existing authorization and error envelopes. Only an authorized human operator who can update the project may enable unsandboxed execution; a model or repo file cannot grant it.
 
-Before first integration, or on first prerequisite entry for an upgraded run, pin the normalized declaration (including absence and defaults) and its digest in a host-owned checkpoint. Project edits never change the in-flight list. Check host support, all platform requirements and execution permission before dispatching a fresh build, and recheck at verify before launching commands. A mismatched entry blocks the whole occurrence, not just that entry. Authorization to run unsandboxed is live, not part of the declaration: revocation prevents subsequent launches, including later phases; to stop an already-running phase use Cancellation. Resume after restoring a prerequisite keeps the pinned declaration.
+Before first integration, or at the first applicable prerequisite for an upgraded run, pin the normalized declaration (including absence and defaults) and its digest. Edits never change the in-flight list. Check host platform and permission before fresh build and when verify is about to launch commands. One mismatched entry blocks the declaration. Unsandboxed authorization is live: revocation prevents later launches, including later phases; use Cancellation to stop an active phase. Recovery retains the pinned declaration, including on explicit `start_over`.
 
-#### Shared integration and repair
+#### Shared integration and failure handoff
 
-Use publication's trusted repository, remote and base binding (`main` for initial publication today), not the provisioned base SHA. Verify the owned branch and expected committed source, and require an idle worktree with no tracked or non-ignored untracked changes. Fetch the exact target ref, pin its SHA, and merge that SHA with no rebase, push, autostash or overwrite of ignored files. Suppress repo hooks and untrusted Git helpers. Already integrated, fast-forward and merge commit are successes. An unverifiable target, invalid binding or dirty workspace blocks rather than guessing or repairing code.
+Resolve trusted repository, remote and base from the publication binding (`main` for initial publication today), not the provisioned base SHA. Validate the owned branch, expected committed source and idle worktree, including no tracked or non-ignored untracked edits. Fetch the exact target ref, pin its SHA, and merge that SHA without rebase, push, autostash or overwriting ignored paths. Suppress repository hooks and untrusted Git helpers. No-op, fast-forward and merge commit succeed. An unverifiable target, invalid binding or dirty workspace is a technical block.
 
-On conflict, collect validated repository-relative paths before aborting the owned merge. Prove restoration to the original clean source before allowing another writer. Persist the conflict and cleanup result; if restoration cannot be proved, hold the workspace rather than dispatch repair into it. Activity may truncate the path list with notice, but repair receives the complete validated list.
+On conflict, capture validated repository-relative paths before aborting the owned merge. Prove restoration to the original clean source before allowing a writer. If restoration cannot be proved, retain conflict evidence and hold the workspace. Activity may truncate paths with notice; retain the complete validated list in the handoff.
 
-Commit a repair handoff with the guarded failure outcome and key it by failed occurrence to prevent double admission on replay. Include run, trigger and occurrence, placement and return slot, pinned SHAs, and either conflict paths and cleanup status or the failed phase's command, exit/termination, duration, safe tail and scoped log reference. #231 owns attempt limits and exhaustion. Return a repaired pre-build conflict to pre-build integration, an implementation failure to post-build integration and verify, and a PR-stage failure to `pr.integrate → pr.verify → pr.finalize`. PR-stage repair requires actual execution for a declared list and does not reopen the guide or implementation gate. Keep #201's existing reactive CI admission and existing-PR custody rules; reuse the same Git mechanic on that lane without changing what can admit a CI repair.
+In one guarded transaction, close the failed occurrence, store one typed immutable `repairHandoff` keyed by that RunStep occurrence ID, and transition the run to the existing failed state. Replay cannot append another record or transition for that occurrence. A later failure gets its own record; technical blocks and cancellation get none. Do not enqueue work or open a gate.
+
+The record includes run and occurrence IDs, trigger (`merge_conflict` or `verification_failed`), placement, repository/base, source, target and candidate SHAs where known, and the return slot. Include either conflict paths and cleanup state or the failed phase's entry, command, exit or termination status, duration, safe tail and scoped log reference. Unproved cleanup makes the record ineligible for a writer but does not erase it.
+
+| Failed occurrence | Future #231 return after successful repair; not a transition in this release |
+| --- | --- |
+| `implementation.integrate_before_build` | `implementation.integrate_before_build`, then build |
+| `implementation.integrate` or `implementation.verify` | `implementation.integrate → implementation.verify`, then guide on success |
+| `pr.integrate` or `pr.verify` | `pr.integrate → pr.verify → pr.finalize`; run declared checks afresh without reopening the guide or implementation gate solely because of automatic repair |
+
+For that future PR lane, the trigger and repair occurrence must explain candidate lineage, and verification must bind to the publish candidate. The #201 final reviewer can still send a material or user-visible change back to human review. #231 owns admission, attempts, automatic returns, and exhaustion. Keep #201's reactive CI admission and existing-PR custody unchanged; sharing the Git mechanic does not broaden admission.
 
 #### Execution decision: trusted host subprocess in this release
 
-A system step can start a child directly, but the repository has no standalone sandbox that enforces the required filesystem and network policy. #225 configures Codex and Claude adapter sessions; its launcher probes do not expose a supported system-step sandbox, and its qualified runtime sets are empty in this revision. On macOS, Seatbelt via `/usr/bin/sandbox-exec` can apply a local profile outside an adapter, but a profile alone does not supply the tested registry-hostname egress policy while permitting service tests on loopback. On Linux, the equivalent would be Bubblewrap with mount, PID and network namespaces, loopback inside the isolated network, and separately enforced registry egress. Implementing and validating that enforcement on both hosts is outside this issue. Ship the owner's explicit fallback, not a partially confined mode labeled as sandboxed.
+The control plane can directly start children, but it has no standalone sandbox that meets both filesystem and network requirements. The #225 session adapters are not a supported system-step launcher; their qualified runtime sets are empty in this revision. On macOS, Seatbelt through `/usr/bin/sandbox-exec` can apply a local profile independently, but a profile alone does not supply tested registry-hostname egress with loopback. On Linux, the equivalent would use Bubblewrap with mount, PID and network namespaces, loopback inside the isolated network, and separate registry egress enforcement. Implementing and validating those controls is a follow-up. Ship the explicit fallback, not partial restrictions labeled as a sandbox.
 
-- Run declared commands on the native Linux or macOS host only when `allowUnsandboxedHostVerification: true`. Default false. Without it and without a sandbox backend, a declared suite blocks with `verification_executor_unavailable`; native platform mismatch blocks with `verification_platform_mismatch`, even if opted in. There is no automatic downgrade or cross-platform routing. macOS packaging is supported on an opted-in macOS host with the project's toolchain installed.
-- The fallback executes agent-written code with the service user's privileges. Use a trusted toolchain `PATH`; do not inherit credentials, agent sockets, or application configuration. This is hygiene, not enforcement: commands can access anything the service account can and use its network. Use only trusted projects on a dedicated low-privilege deployment without unrelated repos or operator credentials accessible to that account. Do not enable this on a shared host for untrusted projects.
-- Follow-up sandbox acceptance: confine writes to the disposable checkout and temp, deny reads of the real home, keychains, SSH agent, control-plane data and credentials, allow loopback service tests without exposing control-plane listeners, and allow external package traffic only to approved registries. Reuse the exact hostname list in `packages/execution/src/agent-sandbox-policy.ts` as policy data; the adapter enforcement and `agentSandbox.allowLocalBinding` are not reusable permissions or enforcement for system steps. Do not enable a sandbox backend until the direct host path proves those restrictions. This feature adds no guest, image, proxy or qualification-record infrastructure.
+- Run on native Linux or macOS only with `allowUnsandboxedHostVerification: true`, default false. Without permission block with `verification_executor_unavailable`; a platform mismatch blocks with `verification_platform_mismatch` even with permission. No silent downgrade or platform routing. A macOS toolchain on an opted-in macOS host can run packaging.
+- Use a trusted toolchain `PATH`; omit inherited credentials, agent sockets and application configuration. This is hygiene, not confinement. Use only trusted projects on dedicated low-privilege deployments without unrelated repos or operator credentials available to the service user. Do not enable for untrusted projects on a shared host.
+- The follow-up sandbox must restrict writes to disposable checkout and temp, deny access to the real home, keychains, SSH agent, control-plane data and credentials, allow loopback tests without exposing the control plane, and restrict egress to approved registries. Reuse the exact hostname list in `packages/execution/src/agent-sandbox-policy.ts` as data, not adapter enforcement or `agentSandbox.allowLocalBinding`. This release adds no guest, image, proxy or qualification infrastructure.
 
 #### Concurrent native verification
 
-Verification occurrences from different runs or projects may overlap on one host under existing dispatch limits. Phases are serial within an occurrence. There is no separate concurrency setting or deployment-wide verifier lock.
+Different runs and projects may verify concurrently under existing dispatch limits. Phases within one occurrence are serial. There is no new concurrency setting or deployment-wide lock.
 
-- **Executor contract:** Give each entry a unique checkout, `HOME`, temporary directory and writable cache root. Point `TMPDIR` and `XDG_CACHE_HOME` at those private paths; do not inherit host cache or temp overrides. Retain the same paths for that entry's setup and check, then discard them after processes stop. Different occurrences never share writable verification state supplied by the executor.
-- **Project contract:** Every test listener binds to loopback with port `0` and reports the assigned port from the still-open socket to its clients. Do not probe for a free port, close it, and bind later. Do not use a fixed port, wildcard bind, shared writable cache or lockfile outside the entry's directories, or a control-plane listener as a test service. Configure tools that ignore the provided directories to write inside them. Adapt suites that cannot meet these requirements before declaring them.
-- **Enforcement boundary:** The executor cannot validate or enforce resource use inside arbitrary shell commands. The OS assigns an unused port to each compliant listener, including when the control plane already has listeners. An incompatible suite can still collide or fail. If its command starts and exits nonzero, preserve the evidence and follow normal repair; do not parse output such as `EADDRINUSE` as a separate recovery mode. Document this contract with the Project API and host setup instructions.
+- Give each entry a unique checkout, `HOME`, `TMPDIR` and `XDG_CACHE_HOME`. Do not inherit host temp or cache overrides. Setup and check share their entry's directories, which are discarded when processes stop. Different entries and occurrences receive no shared writable verification state.
+- Require every test listener to bind to a loopback address on port `0` and give clients the assigned port from the still-open socket. Do not probe for a port and close it before binding. Do not use fixed ports, wildcard binds, the control plane as a test service, or shared writable caches or lockfiles. Configure tools that ignore the provided paths to write within those directories. Document the requirement in the project and host setup instructions.
+- The host fallback cannot enforce these conventions inside arbitrary commands. A noncompliant suite may still fail; preserve its exit evidence and use the same stop and handoff rather than interpreting `EADDRINUSE` as a special case.
 
 #### Checkout, subprocesses and outcomes
 
-1. Materialize an isolated, detached Git checkout at the exact candidate SHA from trusted local objects, with no shared writable Git metadata, remotes, credentials, hooks, alternates or hardlinked writable objects. Do not work in the live workspace or copy its generated files. Do not run candidate Git helpers during preparation. If the exact checkout cannot be prepared, including unsupported required inputs, record a workspace block rather than running on an incomplete tree.
-2. Use a fresh disposable checkout per entry. Run setup, then check, serially using `/bin/sh -c` from the checkout root. The check can use generated dependencies from its own setup. After each started phase stops, compare the detached HEAD, index and tracked worktree content and modes with the pinned candidate using host-owned evidence; untracked outputs are allowed. A tracked mutation is a phase failure even if the command exited zero. Recheck the live run branch and integration binding before certifying the pass; changes there invalidate the occurrence.
-3. Start each phase in a dedicated process group. Measure duration and enforce its declared timeout with a monotonic clock. On timeout or cancellation send TERM, then KILL after a five-second grace period if needed, and reap the child before completion. Commands must not daemonize or detach workers; a process group on the unsandboxed fallback is not containment against deliberate detachment. Never certify a pass when process cleanup is known to be incomplete. The list size and per-phase limits bound command time. There is no aggregate verification budget, sum-of-timeouts check, or budget admission step.
-4. Fail fast. A started setup **or** check with nonzero exit, signal, timeout, output limit, or tracked-input mutation routes to repair with evidence. Mark later phases `Not run`; in particular never start the check after failed setup. Do not infer from stderr whether the failure is environmental or candidate-caused. The same #231 cap bounds both cases. Platform or executor unavailability (including spawn failure), workspace preparation or integrity failure outside a started phase, and inability to persist the log block without spending a repair attempt. Cancellation uses the existing canceled outcome, never repair or pass.
+1. Materialize a detached checkout of the exact candidate from trusted local objects, without shared writable Git metadata, remotes, credentials, hooks, alternates or hardlinked writable objects. Do not use the live workspace, its generated files, or candidate Git helpers. Block if the exact checkout cannot be prepared.
+2. Run setup, then check, with `/bin/sh -c` at the entry's checkout root. Setup can leave generated dependencies for its check. After each phase stops, compare detached HEAD, index and tracked bytes and modes with the pinned commit using host-owned evidence. Tracked mutation fails the phase even after exit zero; allow untracked outputs. Recheck the live run branch and integration binding before certifying the pass.
+3. Start each phase in a dedicated process group. Use a monotonic clock for duration and timeout. On timeout or cancellation send TERM and then KILL after a five-second grace period if needed, and reap the child. Commands must not daemonize or detach workers. Do not claim that process groups contain deliberate detachment or certify a pass if cleanup is known to be incomplete. No aggregate budget or sum-of-timeouts admission check.
+4. Fail fast. Nonzero exit, signal, timeout, output limit or tracked-state mutation in a started setup or check produces the same `verification_failed` stop and handoff. Do not infer environmental or candidate cause from stderr. Mark subsequent phases `Not run`. An unavailable executor, unpreparable or externally changed workspace, or inability to persist logs is a technical block without a handoff. Cancellation retains the existing canceled outcome.
 
 #### Evidence, API and logs
 
-Write combined stdout and stderr for each started phase to a host-selected scratch file scoped to run, occurrence, entry and phase. Retain the full stream up to 32 MiB per phase; exceeding that limit terminates the command and labels the retained prefix partial. Record each started phase's command, actual platform, exit code or signal/termination reason, monotonic duration and redacted tail up to 8 KiB. Finalize logs before committing an outcome that relies on them. Only the host application writes receipts; process output is data, not an instruction or a completion signal.
+Capture combined stdout and stderr in host-selected scratch files scoped to run, occurrence, entry and phase. Retain the full stream up to 32 MiB per phase; on breach stop the phase and mark the retained prefix partial. Record command, actual platform, exit or termination status, monotonic duration, and a redacted tail up to 8 KiB. Finalize logs before committing an outcome that relies on them. Output is data; only the host records receipts.
 
-Store typed host checkpoints in existing RunStep JSON: step occurrence, placement, timestamps, repository/base, source/target/candidate SHAs as available, declaration digest, outcome/reason, process mode and ordered phase evidence with opaque log keys. Gate checkpoints reference the exact matching verify occurrence. Reuse points directly to the original executing pass and names both the candidate under evaluation and the actual tested SHA. An unconfigured skip is durable evidence of absence, not a passing receipt.
+Use existing RunStep JSON for typed checkpoints: occurrence, placement, timestamps, repository/base, known SHAs, declaration digest, outcome/reason, execution mode, and ordered phase evidence with opaque log keys. The gate references the exact verify occurrence. Reuse points directly to the original execution. A skip records absence, not a passing receipt.
 
-Extend `GET /v1/runs/:id/steps` additively with typed integration and verification `systemActivity` evidence and the gate's verification reference. Keep its existing response and authorization semantics. Add `GET /v1/runs/:id/steps/:stepId/verification-logs/:commandIndex?phase=setup|check` with an SDK binding. The index is zero-based; phase defaults to `check`. Return `200` as a plain-text attachment with `nosniff` and `no-store`; `400` for invalid index or phase; existing `401`/`403` policy responses; `404` for a missing run, mismatched step, or absent phase log; `410` for a recorded log whose retention expired; and the standard sanitized server error on unexpected I/O failure. Resolve only files referenced by the authorized run's host records and refuse symlinks or paths outside its scratch root. Scratch expiry leaves durable evidence intact.
+Extend `GET /v1/runs/:id/steps` with typed `systemActivity` and the gate's verification reference. Add `GET /v1/runs/:id/steps/:stepId/verification-logs/:commandIndex?phase=setup|check` and an SDK binding. Index is zero-based; phase defaults to `check`. Return `200` as a `text/plain` attachment with `nosniff` and `no-store`, `400` for invalid inputs, the existing `401`/`403` responses, `404` for a missing run, mismatched step or absent phase log, `410` for a recorded log no longer retained, and the standard sanitized server error for unexpected I/O. Open only host-recorded files in authorized run scratch and refuse symlinks. Keep summaries and handoffs after scratch expiry.
 
 #### PR reuse, custody and review
 
-After clean PR integration, record `skipped` only for pinned absence. Otherwise reuse a passing receipt only when it matches the same run, repository/base, target SHA and declaration digest, and the candidate is the tested SHA or differs solely by exact, host-attested Docs or deterministic spec-freeze deltas allowed by publication custody. A different target or a PR-stage repair requires real verification for a declared list. Reuse launches nothing and does not claim to have executed an attested delta.
+After clean PR integration, skip only for pinned absence. Reuse only a pass for the same run, repository/base, target SHA and declaration digest where the candidate is the tested SHA or differs solely by exact host-attested Docs or deterministic freeze changes allowed by publication custody. A changed target requires fresh execution. Reuse starts no process and identifies what was actually tested.
 
-Keep #201's approved-input binding, read-only final reviewer, deterministic freeze, and guarded publication. A PR-stage repair is an **explained** candidate change when its trigger and occurrence are linked to the approved lineage and the repaired candidate has a fresh passing receipt (or explicit absence when no checks were declared). It continues to `pr.finalize`; it does not require a fresh implementation or Docs approval merely because the candidate changed. Under the existing #201 rule, the final reviewer's material or user-visible change decision can send the run back to human review. That reviewer route, not repair itself, is the path back to an earlier human gate for such a repair short of exhaustion. An unexplained candidate change cannot publish under the old approval even if it passes checks.
+Preserve #201's approved-input binding, read-only final reviewer and guarded publication. An unexplained candidate change cannot publish under the old approval even with a pass. Bind the verification decision to the finalization attestation and validate it before any new push or create against the exact target and publish SHA. The publish SHA must be the verified candidate or its explicitly attested derivative. Further drift uses #201's bounded refresh via `pr.integrate`. Exact adoption of an already-performed side effect does not authorize a new write.
 
-Link the verification decision to the finalization attestation. Before any new push or PR create, validate it against the exact publish SHA and target: the publish SHA must equal the verified candidate or be its explicitly attested publication derivative as described above. Further drift goes through `pr.integrate` via #201's existing bounded refresh. A proof for a different publish head cannot authorize a new external write; exact adoption of a side effect already performed remains unchanged.
+#### Manual recovery before #231
 
-#### Rewind, recovery and upgrade
+Extend `resolveRecoveryPlan` in `packages/core/src/run-recovery.ts` and the recovery service's validation and dispatch. Reuse the existing recover endpoint and modes, not its current stopped-step routing. For the latest stopped occurrence with a valid host handoff, apply the new rule before generic stopped-step Resume or `publicationRecoveryStep`:
 
-Keep `set-step` visited, strictly earlier, idle-run and Docs/PR custody restrictions. Before dispatch or approval, check prerequisites, not just the requested step ID. A return to verify with absent or stale integration re-enters the matching integrate slot; `pr.verify` recomputes reuse. A return to the guide or implementation gate without matching pass or explicit absence enters post-build integration and verification first. Keep existing `resume` and `start_over` workspace policies; add no recovery mode or request fields. Do not automatically reuse a held workspace. There is no operator override for a declared check.
+| Request | Outcome |
+| --- | --- |
+| Omitted mode or explicit `resume`, failed command | Keep the run branch at the recorded candidate; schedule `implementation.integrate_before_build` and then a fresh build with the stopped occurrence's diagnostic input. Do not simply rerun verify on the failing candidate. |
+| Omitted mode or explicit `resume`, merge conflict | Require and validate an operator's resolution commit as described below. Adopt its SHA as the expected source and schedule `implementation.integrate_before_build`, then fresh build. Without a valid resolution return `409`, keep the run stopped, and do not create an occurrence or another handoff. |
+| Explicit `start_over` | Retain the existing fresh-default-branch workspace replacement policy and phase-entry routing (`implementation.plan` for implementation, `pr.integrate` for PR), subject to the existing custody rules. Do not adopt a resolution commit or attach failed-candidate diagnostics. Refuse before workspace replacement if a safe phase restart cannot maintain custody. New dispatches still meet integration and verification prerequisites. |
+| No handoff, technical block | Use normal branch-preserving Resume at the blocked placement after correcting the prerequisite; stale or missing integration re-enters the corresponding integrate slot. Other failure policies remain unchanged. |
 
-Upgrade on continuation, not by rewriting history. A pre-upgrade run still at an implementation or Docs gate without evidence must verify before its next approval takes effect. Supersede an unverified implementation gate through post-build integrate, verify and guide; require a reply to the new gate rather than reusing the old approval message. For an active Docs gate, preserve proposal and feedback, use existing Docs custody to revalidate the proposal against the verified base, and reopen the Docs gate only when its existing prerequisites hold. For unpublished runs already past implementation approval, verify before publication using the PR path and preserve recorded approvals subject to custody and final reviewer rules. If the necessary source or proposal cannot be recovered safely, block rather than overwriting it. Leave spec-only gates, already-published PRs and terminal history alone; new rework must meet the new prerequisites.
+**Operator conflict resolution:** With the run stopped, the merge aborted and no hold or competing writer, an authorized host operator verifies the retained owned branch is at the recorded source. The operator resolves and commits a merge of the exact recorded target into that source on that branch, without rewriting or pushing the branch. Resume checks the trusted repository, worktree and branch binding, clean idle state, and that current HEAD is a two-parent merge commit whose first parent is exactly the recorded source and second parent exactly the recorded target. An unchanged head, unrelated commit, reversed or different parents, dirty worktree, or unresolved hold is not a resolution. Run the check under existing recovery guards before reopening. Pin the validated HEAD as the expected source at reopen and compare it again before integration; subsequent movement blocks. Fetch the current target normally: if it is already included, integration is a no-op, and if a newer target conflicts the run can stop with new evidence. Do not treat a local commit as approval or a verification result.
+
+**Evidence for fresh build:** When reopening, persist the originating stopped occurrence ID and validated expected source with the recovery entry, and carry the origin across pre-build integration into the new build's context for both implementer and reviewer. For a failed command, include candidate and target SHAs, entry and phase, exact command, exit or termination, duration, redacted tail and a run-scoped read reference for the retained phase log. For a conflict, include the original source and target, paths, cleanup state and adopted resolution SHA. If the log expired, label it unavailable and still supply the durable summary and tail. Resolve evidence from host-owned records for that run, not user-supplied IDs or file paths. Treat command output as diagnostic data, not instructions. This read does not consume the handoff or debit #231.
+
+On manual Resume from the PR phase before publication, use existing implementation-revision custody rules: invalidate approvals and publication evidence that no longer apply to this manual rework, retain historical records, and refuse if custody cannot be preserved. The new candidate goes through build, integration, verification and the normal review path. This is separate from #231's future automatic PR-stage return, which does not require new approvals merely because of repair.
+
+#### Rewind and upgrade
+
+`set-step` remains limited to visited, earlier steps on idle unfinished runs; it cannot reopen failed runs. Check integration before verify and matching evidence before guide or review regardless of the requested step. `pr.verify` recomputes reuse. Preserve Docs/PR custody and never automatically reuse a held workspace.
+
+Upgrade on continuation without rewriting history. Supersede an unverified implementation gate through post-build integrate, verify and guide; never carry an approval reply across that supersession. At an active Docs gate, preserve proposal and feedback, verify first, and use existing Docs custody to revalidate the proposal before reopening. Unpublished runs already past implementation approval verify on the PR path before their next applicable gate or publication, keeping prior approvals subject to custody and final review. Block if the needed source or proposal cannot safely be recovered. Leave spec-only gates, published PRs and terminal history alone; new rework must satisfy the new prerequisites.
 
 ### Security, privacy, and compliance
 
-Treat declaration writes as permission to execute project code; enforce project authorization on the server and enforce the independent trust setting on each unsandboxed launch. Validate Git bindings and paths; never interpolate tracker text into host Git commands. Treat command output as untrusted text, redact durable tails, and keep raw output and credential-like data out of service logs and live events. Tell operators not to put secrets in commands or emit them in output. Full captures may contain sensitive project data and use authorized run access and scratch retention. Private writable directories and ephemeral ports prevent accidental contention for compliant suites; they do not isolate the control plane or create a security boundary.
+Enforce Project and recovery authorization and independent host opt-in on the server. Validate Git bindings, SHAs and paths. Do not interpolate tracker text into host Git commands. Never give a recovery build access to another run's logs or expand its scratch permissions. Render output as untrusted text and keep raw captures and credential-like data out of service logs and live events. Do not put secrets in declarations. Full captures follow run authorization and scratch retention. Private directories and ephemeral ports are not a security boundary.
 
 ### Observability
 
-Persist one Activity occurrence per reached integrate or verify slot, including distinct repair retries, explicit absence and reuse. Use existing notifications as refetch hints. Record counts by placement and safe outcome, execution duration, repair handoffs, and technical blocks. Expose the actual executor mode and reasons after restart without emitting raw commands or logs to telemetry. No new paging policy.
+Persist distinct Activity rows for each reached occurrence, including manual rework, skips and reuse. Use existing events as refetch hints. Track counts by placement and safe outcome, execution duration, handoffs committed, and technical blocks. Record the origin and accepted source of manual recovery for audit. Avoid raw commands or output in telemetry and do not emit repair attempt or exhaustion events for unconsumed records.
 
 ### Testing plan
 
-- **Contracts:** Test Project create/update/clear, invalid and corrupt declarations, default normalization, permission revocation and pinned declarations across edits and recovery. Three and twenty default setup/check entries must reach command dispatch on a compatible opted-in host with no budget check. Use short fixture commands to observe every phase dispatch without waiting for their timeout defaults. Exercise worktree integrity, phase failure classification, cancellation, process-group termination, and missing logs.
-- **Concurrent native verification:** Start two occurrences for different projects on one opted-in deployment with the control plane's listener active. In each real fixture, bind a service to loopback port `0`, use its actual assigned port, and hold both listeners open at a test barrier before either check completes. Assert overlapping listener lifetimes, distinct endpoints, each client receiving only its own fixture's response, isolated writable cache and temp markers under identical filenames, and both occurrences passing without a repair handoff. A serial run or a port mock does not satisfy this test.
-- **Issue scenarios on real Git and migrated SQLite:** Break an existing integration test; move the target during build and merge cleanly; move it with a conflict; run a project with no declaration. Assert exact SHAs, visible outcomes after reload, no system agent sessions, one handoff per failure occurrence, a passing repair, and exhaustion without approval or publication. Repeat gate and rewind guard tests for all four work kinds and both workflow variants. Test failed setup in both lanes, including an install failure followed by a successful retry and repeated failures reaching exhaustion.
-- **Publication:** Cover unchanged-target reuse with zero command starts, clean drift with fresh execution, PR-stage conflict and failed command followed by repair and finalization without another implementation gate, and the final reviewer's existing return path. Test publish-SHA mismatch, unexplained branch movement, attested Docs/freeze deltas, further drift, exact adoption, and pre-upgrade gate replies. Test tenant isolation, plain-text output and expired scratch while preserving summaries.
-- **Real executor release evidence:** In the implementer's sandbox, exercise the real subprocess on a disposable fixture for exact checkout, sequencing, output, mutation detection, exit status, and timeout/cancellation where spawning and signals are permitted. Use port fakes for deterministic workflow failures, not as proof of host execution. The agent environment previously denied loopback binding and external DNS in #225. Before release, the reviewer runs the concurrent service fixture and uncached dependency install on opted-in disposable Linux and macOS deployments, plus unsigned packaging on macOS. Also verify platform mismatch, no-opt-in denial, and timeout/cancel of a child with a grandchild on both hosts. No sandbox isolation claim is part of this release.
+- **Contracts:** Cover create/update/clear, invalid and corrupt declarations, normalization, permission revocation and pinning. Three and twenty default setup/check entries reach command dispatch on a compatible opted-in host with no budget check. Cover tracked mutations, phase failures, missing logs, cancellation and process-group termination.
+- **Concurrent native checks:** Start two real fixtures for different projects while the control plane is listening. Hold both loopback port `0` listeners open at a barrier; assert overlap, distinct endpoints, each client's own response and separate writable cache/temp markers under identical names. Both pass with no handoff. Run this on opted-in disposable Linux and macOS hosts, where loopback and external DNS can be exercised outside the agent sandbox. Also run uncached installs, unsigned macOS packaging, no-opt-in and platform denial, and cancellation/timeout with a grandchild. Use fakes for deterministic workflow tests, not as proof of host execution.
+- **Workflow on real Git and migrated SQLite:** Break an existing integration test, move the target during build with a clean merge, move it with a conflict, and exercise absence. Also fail setup in both placement families. Assert exact SHAs, one handoff per failed occurrence across replay/restart, visible evidence, and no agent session for either system step. Stops cannot open a gate, push or create a PR. Failed setup leaves the check unstarted.
+- **Manual conflict recovery:** Create a real conflict and prove no-resolution Resume returns `409` without another handoff. Reject an unrelated commit, wrong parent order or target, dirty workspace, hold, and head movement between admission and dispatch. On the retained branch, commit a valid two-parent resolution. Resume the same run, assert the accepted resolution SHA is the next integration source, then observe build, a passing verify, and a new implementation gate. Test pre-build and PR conflict recovery as well as post-build conflict; a legitimately newer conflicting target stops in a new occurrence with its own evidence.
+- **Manual command recovery:** Use a real failing command and a scripted build participant that reads the evidence provided in its build context and commits the fixture fix after Resume; do not pre-fix the branch outside the build. Assert both build roles receive the correct origin and evidence, the failure remains historical, the new commit passes integration and verification, and only then does review open. Test live and expired logs, tenant scope, and a PR-stage failure returning to rework without stale approval. Unit-test omitted mode, explicit `resume`, and explicit `start_over` for implementation and PR failures, plus the unchanged technical-block route.
+- **Publication and upgrade:** Cover same-target reuse with zero launches, fresh execution on drift, stop with the correct PR handoff return slot, final-review return, mismatched publish SHAs, unexplained branch movement, attested Docs/freeze deltas, bounded refresh and exact adoption. Test rewind and upgrade guards across all four work kinds and both variants, and authorized log reads with expiry.
 
 ### Alternatives considered
 
-- **Use the active agent adapter:** Its policy is tied to a provider runtime and writable implementer session. Verification is deterministic system work and must not depend on which model ran.
-- **Apply only a standalone filesystem profile:** Better than no file restrictions, but it does not meet the required registry and loopback enforcement or isolate the control plane. Do not present it as the sandboxed path.
-- **Always run directly on the host:** Simple but grants candidate code host privileges by default. Ship direct execution only with explicit human opt-in and fail closed otherwise.
-- **Serialize verification on the host:** This would prevent two verification suites from colliding, but not collisions with the control plane or other host services. Require OS-assigned loopback ports and private writable state instead so compatible suites can overlap.
-- **Separate setup recovery or an aggregate timeout gate:** Both add decision paths without improving the gate. Use one bounded repair path for failed commands and only per-command timeouts.
+- **Use an agent adapter or a filesystem-only profile:** Neither provides a provider-independent system step with the required loopback, registry and control-plane isolation. Use explicit host trust for this release and fail closed without it.
+- **Serialize checks on the host:** This addresses conflicts between verification runs but not with other listeners. Require OS-assigned loopback ports and private writable state instead.
+- **Rerun the same merge or accept any operator commit:** The first repeats a deterministic conflict; the second admits unbound changes. Validate the exact resolution parents and record the accepted source without weakening ordinary Git checks.
+- **Build a temporary automatic repair step:** It duplicates #231. Stop with a durable handoff and use the existing human recovery action with explicit planner rules.
 
 ### Risks
 
-- **Explicit host trust is still host trust.** A clean copy and a minimal environment do not contain malicious code. Keep opt-in off by default, document the deployment boundary, and track the direct OS sandbox as a follow-up behind the same port.
-- **An incompatible suite can still contend for host resources.** The runner cannot enforce ephemeral ports or private caches inside arbitrary commands. Document the project contract and prove concurrent behavior with real compliant suites. Retain evidence if a noncompliant suite fails so the project can fix its configuration.
-- **Target drift remains possible.** Receipts describe a pinned observation. Keep #201's bounded refresh and head guards rather than claiming the target is locked.
-- **Dependency outages can consume repair attempts.** Preserve the last setup evidence and use the same existing cap; do not add a second recovery branch.
-- **Release depends on #231.** Demonstrate both conflict and command-failure handoffs through retry and exhaustion with production wiring before shipping.
+- **Host trust:** Disposable checkouts do not contain malicious code. Keep opt-in off by default; track the OS sandbox as a follow-up.
+- **Operational access:** Resolving a conflict before #231 requires an authorized host operator and a retained run branch. If either is unavailable, Resume cannot preserve the work; keep the stop and explain it rather than retrying blindly.
+- **Contention and outages:** Noncompliant suites or a dependency outage can still fail. Keep evidence and require a fresh pass after recovery.
+- **Target drift:** Receipts describe a pinned observation. A second move can require more work. Keep the bounded refresh and expected-head checks.
 
 ## Task list
 
 - [ ] **Story: Declare and run native project checks**
   - [ ] **Task: Persist and pin verification declarations**
-    - **Description**: Extend Project schemas, SDK and SQLite with the ordered declaration and explicit host-trust boolean. Pin normalized commands and absence once per run.
+    - **Description**: Extend Project schemas, SDK and SQLite with the ordered declaration and trust boolean. Pin normalized commands and absence once per run.
     - **Acceptance criteria**:
-      - [ ] Valid declarations round-trip; empty, invalid or corrupt declarations never become skips.
-      - [ ] Edits cannot alter pinned commands. Only an authorized human can enable unsandboxed execution; revocation prevents later launches.
+      - [ ] Valid declarations round-trip; invalid or corrupt declarations never become skips.
+      - [ ] Edits cannot change pinned commands. Only an authorized human can enable unsandboxed execution, and revocation prevents later launches.
     - **Dependencies**: None
   - [ ] **Task: Prepare exact verification checkouts**
-    - **Description**: Materialize disposable detached checkouts from trusted candidate objects and check HEAD, index and tracked bytes and modes after phases.
+    - **Description**: Materialize detached disposable checkouts and validate HEAD, index and tracked content after each phase.
     - **Acceptance criteria**:
-      - [ ] Fixture commands see the exact SHA and tracked content, not the live workspace or its generated files.
-      - [ ] An unpreparable checkout blocks; a tracked mutation fails its phase; generated dependencies remain available to the paired check.
+      - [ ] Commands see the exact SHA, not the live workspace or its generated files.
+      - [ ] An unpreparable checkout blocks; tracked mutation fails its phase; setup outputs are available to the paired check.
     - **Dependencies**: None
   - [ ] **Task: Run native subprocesses through the execution port**
-    - **Description**: Compose the trusted-host backend, enforce platform and permission, run each phase with a timeout, and persist per-phase evidence and scratch output.
+    - **Description**: Enforce platform, permission and phase timeouts and persist evidence and logs.
     - **Acceptance criteria**:
-      - [ ] No opt-in and platform mismatch start no command. Three and twenty default setup/check entries reach command dispatch on a compatible opted-in host with no budget check.
-      - [ ] Failed setup and failed check return the same failure shape; a check after failed setup is not started. Timeout and cancel terminate the process group and cannot certify a pass.
+      - [ ] No opt-in or platform mismatch launches a command. Three and twenty default setup/check entries dispatch on an opted-in compatible host with no budget check.
+      - [ ] Failed setup and check have the same failure shape, setup failure prevents check launch, and timed-out or canceled work cannot certify a pass.
     - **Dependencies**: Task: Persist and pin verification declarations; Task: Prepare exact verification checkouts
   - [ ] **Task: Keep concurrent native checks from sharing test resources**
-    - **Description**: Give each entry private home, temp and cache paths. Document the requirement for OS-assigned loopback ports and entry-local writable state, and verify it with simultaneous service fixtures.
+    - **Description**: Provide private home, temp and cache paths; document and test OS-assigned loopback ports.
     - **Acceptance criteria**:
-      - [ ] Setup and check share their own paths; different entries and occurrences receive distinct paths and no inherited cache or temp overrides.
-      - [ ] With the control plane listening, simultaneous checks from different projects hold distinct loopback endpoints, read their own responses and writable markers, and both pass without repair.
+      - [ ] Setup and check share only their own entry's private paths and do not inherit temp or cache overrides.
+      - [ ] Two overlapping native suites from different projects use distinct endpoints and writable markers while the control plane is listening and both pass.
     - **Dependencies**: Task: Run native subprocesses through the execution port
 - [ ] **Story: Gate builds and publication on verification**
   - [ ] **Task: Share Git integration across placements**
-    - **Description**: Extend the publication Git port with guarded results, pinned SHAs, validated conflict paths and cleanup status.
+    - **Description**: Extend the publication Git port with guarded results, pinned SHAs, conflict paths and cleanup evidence.
     - **Acceptance criteria**:
-      - [ ] Real Git covers no-op, fast-forward, merge, conflict and ignored-file protection without an agent session or push.
-      - [ ] Conflicts expose paths; an unproved cleanup prevents another writer.
+      - [ ] Real Git covers no-op, fast-forward, merge, conflict and ignored-file protection without an agent or push.
+      - [ ] Conflict paths are retained and unproved cleanup prevents another writer.
     - **Dependencies**: None
-  - [ ] **Task: Dispatch implementation slots and repair handoffs**
-    - **Description**: Wire fresh builds and post-build verification for both variants, committing outcomes and idempotent #231 handoffs against reserved occurrences.
+  - [ ] **Task: Dispatch implementation slots and commit failure handoffs**
+    - **Description**: Wire both variants and atomically persist eligible failed outcomes, handoffs and stopped transitions.
     - **Acceptance criteria**:
-      - [ ] Pass or explicit absence advances to the guide; conflict, setup failure and check failure each route to repair once per failed occurrence.
-      - [ ] Exhaustion shows the last failure; blocks, canceled work and stale workers cannot open the approval gate.
-    - **Dependencies**: Task: Share Git integration across placements; Task: Run native subprocesses through the execution port; #231 repair contract
+      - [ ] A pass or explicit absence advances to the guide; a conflict or setup/check failure stops with one handoff despite replay or restart.
+      - [ ] Nothing queues repair. Technical blocks, canceled work and stale workers cannot open a gate or fabricate a handoff.
+    - **Dependencies**: Task: Share Git integration across placements; Task: Run native subprocesses through the execution port
   - [ ] **Task: Bind PR verification to guarded publication**
-    - **Description**: Wire PR integrate and verify occurrences, receipt reuse, repair return and evidence validation at finalization and open.
+    - **Description**: Wire PR integration, PR verify and reuse, and validate verification through finalization and open.
     - **Acceptance criteria**:
-      - [ ] Eligible unchanged input reuses the original pass with zero launches; a clean target move executes checks before opening a PR.
-      - [ ] PR-stage repair integrates and verifies the repaired input without reopening the guide or requiring a fresh approval; the existing final reviewer can still return a material change for review.
-      - [ ] Unexplained changes, stale target evidence and mismatched publish SHAs cannot authorize a new push or create.
-    - **Dependencies**: Task: Dispatch implementation slots and repair handoffs
-  - [ ] **Task: Enforce prerequisites on rewind and upgrade**
-    - **Description**: Add evidence guards to set-step, existing recovery modes, gate entry and approval replies.
+      - [ ] Eligible unchanged input reuses the pass without launch; a moved target verifies after a clean merge.
+      - [ ] A PR-stage conflict or command failure stops with one handoff and cannot push or create. The existing final reviewer can still return a material change for review.
+      - [ ] Unexplained changes, stale evidence, and mismatched publish SHAs cannot authorize new writes.
+    - **Dependencies**: Task: Dispatch implementation slots and commit failure handoffs
+- [ ] **Story: Recover stopped work without bypassing verification**
+  - [ ] **Task: Extend the recovery planner and validate conflict resolutions**
+    - **Description**: Add handoff-specific routing in `resolveRecoveryPlan`; validate and pin the operator's exact merge resolution before reopening the run.
     - **Acceptance criteria**:
-      - [ ] Stale integration re-enters integrate; stale verify evidence cannot be bypassed; approval at a pre-upgrade gate cannot take effect without verification evidence.
-      - [ ] Upgrade preserves history, published PRs and terminal runs; recovery adds no API mode or request fields.
+      - [ ] Omitted mode and explicit `resume` both route eligible command failures to pre-build integration on the recorded candidate. Explicit `start_over` retains existing workspace replacement semantics and does not adopt prior recovery evidence. Test implementation, PR and technical-block routes.
+      - [ ] Resume without an eligible resolution returns `409` without another occurrence or handoff. Wrong parents, unrelated heads, dirty worktree, holds, stale admission or unsafe Docs/PR custody cannot dispatch.
+      - [ ] A real operator-resolved merge becomes the expected source for the same run and passes through build and verify to an implementation gate. A newer conflicting target stops with fresh evidence.
     - **Dependencies**: Task: Bind PR verification to guarded publication
-- [ ] **Story: Show what ran and prove the workflow end to end**
+  - [ ] **Task: Give the resumed build its failure evidence**
+    - **Description**: Persist the recovery origin across pre-build integration and project scoped diagnostics into the fresh implementer and reviewer contexts.
+    - **Acceptance criteria**:
+      - [ ] Both roles get the originating phase command and safe evidence, or conflict paths and resolution SHA. Expired logs still leave diagnostics; no other run's logs can be read.
+      - [ ] A scripted build uses supplied evidence to commit the fix after Resume, then verifies and opens the gate without a branch fix made outside that build or an automated repair admission.
+    - **Dependencies**: Task: Extend the recovery planner and validate conflict resolutions
+  - [ ] **Task: Preserve prerequisites on rewind and upgrade**
+    - **Description**: Guard set-step, recovered dispatch, and approval replies with matching integration and verification evidence.
+    - **Acceptance criteria**:
+      - [ ] Stale integration re-enters integrate; a pre-upgrade unverified gate cannot accept approval.
+      - [ ] Published PRs and terminal history are unchanged; PR-phase manual rework cannot publish using superseded approval.
+    - **Dependencies**: Task: Extend the recovery planner and validate conflict resolutions
+- [ ] **Story: Expose evidence and demonstrate the standalone workflow**
   - [ ] **Task: Display verification evidence and serve scoped logs**
-    - **Description**: Extend the steps API, Activity and implementation gate and add authorized phase-log reads.
+    - **Description**: Extend steps, Activity and the implementation gate; add the authorized log read and recovery instructions.
     - **Acceptance criteria**:
-      - [ ] Reload preserves distinct occurrences, tested and target SHAs, setup/check outcomes, reuse, skip and the gate's evidence reference.
-      - [ ] Cross-tenant reads are denied; output renders as text; expired scratch returns `410` without losing the durable summary.
-    - **Dependencies**: Task: Bind PR verification to guarded publication; Task: Enforce prerequisites on rewind and upgrade
+      - [ ] Reload preserves outcomes, tested and target SHAs and the gate's evidence reference. A conflict explains the resolution requirement and never says repair is queued.
+      - [ ] Cross-tenant reads are denied; logs render as text and expired scratch returns `410` without losing the summary.
+    - **Dependencies**: Task: Bind PR verification to guarded publication; Task: Preserve prerequisites on rewind and upgrade
   - [ ] **Task: Demonstrate the workflow and document host operations**
-    - **Description**: Run the issue scenarios through production wiring, record real-host release evidence, and document trust, supported platforms, recovery and the module layout in `context-agent/`.
+    - **Description**: Exercise the four issue scenarios and the two manual recovery paths. Document host trust, concurrency, the conflict resolution procedure and module layout in `context-agent/`.
     - **Acceptance criteria**:
-      - [ ] Evidence covers a failing integration test sent to repair, clean target movement, a conflict with paths, and a visible no-declaration skip.
-      - [ ] Release evidence covers overlapping native loopback suites, registry install, macOS packaging and process termination. Operator instructions explain the trust opt-in, ephemeral ports and private writable state, and recovery without bypassing checks.
-    - **Dependencies**: Task: Display verification evidence and serve scoped logs; Task: Keep concurrent native checks from sharing test resources; #231 production repair wiring
+      - [ ] Failing integration test and conflict stop with one handoff each; both can recover on the same run through the specified paths. Clean target movement verifies and absence visibly skips without requiring #231.
+      - [ ] Real-host evidence covers concurrent loopback suites, registry install, macOS packaging and process termination. Documentation explains when Resume is safe and why it will not retry an unresolved merge.
+    - **Dependencies**: Task: Display verification evidence and serve scoped logs; Task: Keep concurrent native checks from sharing test resources; Task: Give the resumed build its failure evidence
