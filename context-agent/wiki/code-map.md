@@ -265,6 +265,15 @@ Last updated: 2026-11-29 (Project implementer sandbox settings, #225).
 - `apps/web/src/runs/verification-evidence.tsx` displays durable evidence and downloads logs through the authenticated SDK. See [host verification and conflict recovery](project-verification.md) for operating constraints.
 - Focused tests: `native-verification.spec.ts`, `verification-lease.spec.ts`, `project-verification.spec.ts` (contract and SQLite), the recovery cases in `fake/fake-mode.integration.spec.ts`, and `apps/web/src/runs/verification-evidence.spec.tsx` (gate attachment and hold copy).
 
+## Shared repair lane (#231)
+
+- `packages/core/src/repair-lane.ts` types causes, PR bindings, per-attempt claims and saved continuations. `orchestrator.ts` admits repaired verification/integration handoffs and exact PR feedback batches; it drives the existing verification slots and guarded publication without routing through build. The position comes from the occurrence, not an agent result.
+- `packages/persistence/src/repair-lane-repository.ts` and migration `0021_repair_workflow.sql` own immediate SQLite admission, legacy ordinal accounting, current-step fencing, retries, publication receipt and feedback settlement. `pr-ci-repair-repository.ts` and the legacy worker remain for pre-cutover claims and history.
+- `publication-git.ts` retains a conflict under the integration lease, checks the index and path scope before staging, and verifies the host commit’s exact two parents. No agent starts, commits or aborts a merge.
+- `pr-lifecycle.ts` authorizes batch/periodic admission and consumes the GitHub adapter’s exact-head checks/conflict evidence. `pr-open-handler.ts` reuses the prior marker and attestation; an old-head observation after a verified push waits on the same occurrence.
+- `convergence-engine.ts` runs repair-only rounds, staged human dispositions and occurrence-scoped finding IDs. The routing resolver uses repair role/default routes before build-model compatibility defaults. `run-pr-review.tsx` and `pr-system-activity.tsx` extend review and Activity; `use-run-detail.ts` retains a stale-decision notice for the current selection across a gate refresh (`run-detail-pull-request.spec.tsx`).
+- See [repair configuration and recovery](repair-workflow.md). Focused proofs: control-plane `publication-git.spec.ts` (shared repair workflow, including independent SQLite connections and restart custody), `config.spec.ts`, persistence `project-repository.spec.ts`, GitHub adapter `github-required-checks.spec.ts`.
+
 ## Guarded PR publication and CI repair (#201)
 
 - The pinned review snapshot checks credential-like filename patterns at token boundaries. Ordinary filenames such as `task-decomposition.md` must still materialize.

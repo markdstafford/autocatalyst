@@ -20,15 +20,23 @@ export interface PublicationWorkspace {
 
 export type PublicationIntegration =
   | { readonly kind: 'integrated'; readonly sourceSha: string; readonly targetSha: string; readonly headSha: string }
-  | { readonly kind: 'conflict'; readonly sourceSha: string; readonly targetSha: string; readonly paths: readonly string[]; readonly cleanup: 'restored' | 'inspection_required' }
+  | { readonly kind: 'conflict'; readonly sourceSha: string; readonly targetSha: string; readonly paths: readonly string[]; readonly cleanup: 'restored' | 'inspection_required'; readonly retained?: true }
   | { readonly kind: 'target_unverified'; readonly sourceSha?: string }
   | { readonly kind: 'workspace_unavailable'; readonly hold?: boolean; readonly sourceSha?: string; readonly targetSha?: string };
 
 export interface PublicationGitPort {
   integrate(input: PublicationWorkspace, expectedSource?: string, options?: {
     readonly signal?: AbortSignal;
+    readonly retainConflictFor?: string;
+    readonly pinnedTarget?: string;
     readonly pin?: (sourceSha: string, targetSha: string) => Promise<boolean>;
   }): Promise<PublicationIntegration>;
+  repairReviewDiff?(input: PublicationWorkspace, sourceSha: string, candidateSha: string): Promise<string>;
+  /** Resolve only the paths in the retained merge; commit the two pinned parents on the host. */
+  completeRepairMerge?(input: PublicationWorkspace, owner: string, protectedPaths?: readonly string[]): Promise<string | null>;
+  commitRepairEdits?(input: PublicationWorkspace, sourceSha: string, round: number,
+    protectedPaths: readonly string[], allowedPaths?: readonly string[]): Promise<import('./run-workspace-git.js').RunWorkspaceCommitResult>;
+  abortRepairMerge?(input: PublicationWorkspace, owner: string): Promise<boolean>;
   workspaceHeld?(input: PublicationWorkspace): Promise<boolean>;
   validateResolution?(input: PublicationWorkspace, source: string, target: string): Promise<string | null>;
   isAncestor?(input: PublicationWorkspace, ancestor: string, candidate: string): Promise<boolean>;
@@ -94,7 +102,7 @@ export async function resolvePublicationBinding(run: Run, deps: PublicationBindi
   return { ...binding, credential: binding.credential };
 }
 
-const attestationSchema = z.object({
+export const publicationAttestationSchema = z.object({
   repository: z.string().min(1).max(250),
   branch: z.string().min(1).max(250),
   base: z.string().min(1).max(250),
@@ -106,14 +114,14 @@ const attestationSchema = z.object({
   reviewOccurrenceId: z.string().min(1).optional()
 }).strict();
 
-const receiptSchema = z.object({
+export const publicationPushReceiptSchema = z.object({
   kind: z.literal('publication_push_receipt'),
   runId: z.string().min(1),
   repository: z.string().min(1),
   branch: z.string().min(1),
   headSha: fullGitSha
 }).strict();
-export type PublicationPushReceipt = z.infer<typeof receiptSchema>;
+export type PublicationPushReceipt = z.infer<typeof publicationPushReceiptSchema>;
 
 function fields(value: JsonValue): Record<string, JsonValue> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, JsonValue> : {};
@@ -122,7 +130,7 @@ function fields(value: JsonValue): Record<string, JsonValue> {
 export function publicationAttestation(step: RunStep | undefined, workspace: PublicationWorkspace) {
   const checkpoint = fields(step?.checkpointResult ?? null);
   if (checkpoint['kind'] !== 'pull_request_finalize' || checkpoint['directive'] !== 'advance') return null;
-  const parsed = attestationSchema.safeParse(checkpoint['attestation']);
+  const parsed = publicationAttestationSchema.safeParse(checkpoint['attestation']);
   if (!parsed.success || (parsed.data.reviewedTree !== undefined) !== (parsed.data.reviewOccurrenceId !== undefined) ||
       (parsed.data.reviewOccurrenceId !== undefined && parsed.data.reviewOccurrenceId !== step?.id)) return null;
   const { repository, branch, base } = parsed.data;
@@ -132,7 +140,7 @@ export function publicationAttestation(step: RunStep | undefined, workspace: Pub
 export function findPublicationReceipt(steps: readonly RunStep[], runId: string, workspace: PublicationWorkspace, headSha: string): PublicationPushReceipt | null {
   for (const step of [...steps].sort((a, b) => b.occurrence.index - a.occurrence.index)) {
     if (step.step !== 'pr.open') continue;
-    const parsed = receiptSchema.safeParse(fields(step.checkpointResult)['receipt']);
+    const parsed = publicationPushReceiptSchema.safeParse(fields(step.checkpointResult)['receipt']);
     if (parsed.success && parsed.data.runId === runId && parsed.data.repository === workspace.repository &&
         parsed.data.branch === workspace.branch && parsed.data.headSha === headSha) return parsed.data;
   }
@@ -157,7 +165,7 @@ export function publicationEpoch(steps: readonly RunStep[]): { count: number; so
         reset = true;
       }
     }
-    if (checkpoint['sourcePushed'] === true || receiptSchema.safeParse(checkpoint['receipt']).success) sourcePushed = true;
+    if (checkpoint['sourcePushed'] === true || publicationPushReceiptSchema.safeParse(checkpoint['receipt']).success) sourcePushed = true;
     if (!reset && checkpoint['kind'] === 'publication_stop' && checkpoint['code'] === 'pr_publication_refreshed') count++;
   }
   return { count, sourcePushed };

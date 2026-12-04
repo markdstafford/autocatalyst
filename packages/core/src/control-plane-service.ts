@@ -76,6 +76,7 @@ import { parseSpecFrontmatter } from './spec-frontmatter.js';
 import type { WorkspaceFileSystemPort } from './spec-authoring-service.js';
 import { getRunStepDefinition } from './run-step-catalog.js';
 import { docsPublicationSchema } from './docs-review.js';
+import { repairOccurrence } from './repair-lane.js';
 import { repairHandoff, verificationCheckpoint, verificationRecovery, verificationReference, verificationSlot, type VerificationExecutionPort } from './run-verification.js';
 import { buildEntryRunStep } from './run-lifecycle.js';
 
@@ -441,6 +442,7 @@ function persistenceFailed(message: string, cause?: unknown): ControlPlaneServic
 function mapImplementationGateMutationError(error: unknown, message: string): ControlPlaneServiceError {
   if (error instanceof OrchestratorError) {
     switch (error.code) {
+      case 'forbidden':
       case 'conflict':
       case 'unknown_test_items':
         return new ControlPlaneServiceError(error.code, error.message, { details: error.details, cause: error });
@@ -802,10 +804,13 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       const checkpoint = verificationCheckpoint(step);
       const slot = verificationSlot(step.step);
       if (slot) {
-        const activity = checkpoint?.activity ?? {
+        const position = repairOccurrence(step)?.position;
+        const baseActivity = checkpoint?.activity ?? {
           kind: slot.integrate ? 'target_integration' as const : 'project_verification' as const,
           key: step.id, placement: slot.placement, timestamp: step.startedAt, outcome: 'running' as const
         };
+        const activity = { ...baseActivity, ...(position === 'before' || position === 'after' || position === 'verify'
+          ? { repairPosition: position } : {}) };
         const canceled = activity.outcome === 'running' && step.endedAt !== null &&
           steps.some(next => next.occurrence.index === step.occurrence.index + 1 && next.step === 'canceled');
         return { ...step, checkpointResult: null, systemActivity: [...step.systemActivity ?? [],
@@ -815,7 +820,8 @@ export class DefaultControlPlaneService implements ControlPlaneService {
           } : {}) } : activity] };
       }
       const ref = verificationReference(step);
-      return { ...step, checkpointResult: publicSpecCheckpoint(step.checkpointResult), ...(ref ? { verificationStepId: ref } : {}) };
+      const confirmedHead = fullGitSha.safeParse((step.checkpointResult as { confirmedHeadSha?: unknown } | null)?.confirmedHeadSha);
+      return { ...step, ...(confirmedHead.success ? { confirmedHeadSha: confirmedHead.data } : {}), checkpointResult: publicSpecCheckpoint(step.checkpointResult), ...(ref ? { verificationStepId: ref } : {}) };
     }) };
   }
 
@@ -1186,7 +1192,8 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       try {
         if (!this.#orchestrator.createImplementationFeedback) throw persistenceFailed('Implementation feedback is unavailable.');
         return await this.#orchestrator.createImplementationFeedback({
-          runId: run.id, tenant: run.tenant, principal: author, title: input.request.title, body: input.request.body
+          runId: run.id, tenant: run.tenant, principal: author, title: input.request.title, body: input.request.body,
+          ...(input.request.prReviewStepId !== undefined ? { prReviewStepId: input.request.prReviewStepId } : {})
         });
       } catch (error) {
         throw mapImplementationGateMutationError(error, 'Failed to create implementation feedback.');
@@ -1320,6 +1327,14 @@ export class DefaultControlPlaneService implements ControlPlaneService {
     }
 
     const request = input.request;
+    if (feedback.prReviewStepId || ('prReviewStepId' in request && request.prReviewStepId)) {
+      if (!this.#orchestrator.updatePrFeedback) throw new ControlPlaneServiceError('conflict', 'PR feedback is unavailable.');
+      try {
+        return feedbackResponseSchema.parse(await this.#orchestrator.updatePrFeedback({
+          runId: run.id, tenant: run.tenant, feedbackId: feedback.id, principal: actor, request
+        }));
+      } catch (error) { throw mapImplementationGateMutationError(error, 'Failed to update PR feedback.'); }
+    }
     if (feedback.target === 'docs') {
       try {
         if (!this.#orchestrator.updateDocsFeedback) throw persistenceFailed('Documentation feedback is unavailable.');
@@ -1730,6 +1745,17 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       throw new ControlPlaneServiceError('conflict', `Run '${input.runId}' has no recoverable stopped step.`);
     }
 
+    if (repairOccurrence(stoppedStep) && this.#orchestrator.resumeRepair) {
+      if (input.request.mode === 'start_over') throw new ControlPlaneServiceError('conflict','Use Resume to preserve the repair branch.');
+      try {
+        const resumed = await this.#orchestrator.resumeRepair({ runId: run.id, tenant: run.tenant, principal: input.principal });
+        if (resumed) return { run: mapRunToApiRun(resumed.run, await this.#resolveRunContext(resumed.run)), mode: 'resume' };
+      } catch (error) {
+        if (error instanceof OrchestratorError) throw new ControlPlaneServiceError(mapOrchestratorErrorCode(error.code), error.message);
+        if (isActiveRunConflictError(error)) throw new ControlPlaneServiceError('conflict', 'Another run is active on this topic.');
+        throw error;
+      }
+    }
     if (await this.#orchestrator.workspaceHeld?.({ runId: run.id, tenant: run.tenant })) {
       throw new ControlPlaneServiceError('conflict', 'The workspace is held for authorized host inspection.');
     }

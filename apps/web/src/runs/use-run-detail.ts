@@ -90,6 +90,7 @@ export interface RunDetailState {
   answerGuidance?(pauseStepId: string, body: string): Promise<RunActionResult>;
   readonly pullRequest: PullRequestFact;
   readonly pullRequestCheck: PullRequestCheck;
+  readonly prReviewNotice?: string;
   readonly checkPullRequest?: () => void;
   readonly sessions: SessionsFact;
   readonly activity: ActivityFacts;
@@ -110,7 +111,9 @@ export interface RunDetailState {
    * are refreshed and the stream follows the next run state; on failure the raw error is returned so
    * the caller can distinguish `feedback_gate_blocked` from other control-plane errors.
    */
-  replyToGate(kind: 'approve' | 'request_changes'): Promise<RunActionResult>;
+  createPrComment?(gateId: string, title: string, body: string): Promise<RunActionResult>;
+  updatePrComment?(gateId: string, feedbackId: string, status: 'resolved' | 'open', body?: string): Promise<RunActionResult>;
+  replyToGate(kind: 'approve' | 'request_changes', prReviewStepId?: string): Promise<RunActionResult>;
   /** Resolve an addressed comment (`updateRunFeedback` with `status: 'resolved'`), then refresh. */
   resolveComment(feedbackId: string): Promise<RunActionResult>;
   /** Reopen a declined comment with a reason (`updateRunFeedback` with `status: 'open'`), then refresh. */
@@ -180,6 +183,7 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
   const [acceptance, setAcceptance] = useState<{
     owner: AcceptanceController; state: AcceptanceSnapshot
   }>();
+  const [prReviewNotice, setPrReviewNotice] = useState<{ generation: number; message: string }>();
 
   // Refs read inside async callbacks without re-subscribing the effect.
   const runRef = useRef<Run | undefined>(run);
@@ -771,12 +775,22 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
     selectionRef.current?.refresh();
   }
 
-  async function replyToGate(kind: 'approve' | 'request_changes'): Promise<RunActionResult> {
+  function refreshPrReviewConflict(error: unknown, selection: typeof selectionRef.current) {
+    if (!(error instanceof ControlPlaneClientError) || error.status !== 409 || !selection || selection !== selectionRef.current) return;
+    const details = error.response.error.details;
+    if (details && typeof details === 'object' && 'code' in details && details.code === 'stale_pr_review') {
+      setPrReviewNotice({ generation: selection.generation, message: error.response.error.message });
+    }
+    selection.refresh();
+  }
+
+  async function replyToGate(kind: 'approve' | 'request_changes', prReviewStepId?: string): Promise<RunActionResult> {
     const currentRunId = runId;
     const selection = selectionRef.current;
     if (currentRunId === undefined) {
       return { status: 'error', error: new Error('No run is selected.') };
     }
+    if (prReviewStepId) setPrReviewNotice(undefined);
     if (kind === 'approve' && run?.currentStep === 'implementation.human_review') {
       // Even if the initial reads are delayed, a PR opened by this approval is manual-only.
       selection?.skipSelectionCheck();
@@ -786,14 +800,29 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
       const gate = run?.currentStep === 'implementation.human_review'
         ? cache.get(currentRunId)?.steps?.find(step => step.step === 'implementation.human_review' && step.endedAt === null)
         : undefined;
-      const response = await client.replyToRun(currentRunId, kind === 'approve' && gate?.verificationStepId
+      const response = await client.replyToRun(currentRunId, prReviewStepId ? { kind, prReviewStepId } : kind === 'approve' && gate?.verificationStepId
         ? { kind, implementationReviewStepId: gate.id } : { kind });
-      if (run?.currentStep === 'implementation.human_review' && selection === selectionRef.current &&
+      if ((run?.currentStep === 'implementation.human_review' || prReviewStepId) && selection === selectionRef.current &&
         readVersion === getRunReadVersion?.() && response?.run?.id === currentRunId) selection?.applyReply(response.run);
       // Refresh immediately; the stream transition also triggers a refresh as the run moves.
       selection?.refresh();
       return { status: 'ok' };
     } catch (error: unknown) {
+      if (prReviewStepId) refreshPrReviewConflict(error, selection);
+      return { status: 'error', error };
+    }
+  }
+
+  async function mutatePrComment(mutation: (id: string) => Promise<unknown>): Promise<RunActionResult> {
+    if (!runId) return { status: 'error', error: new Error('No run is selected.') };
+    const selected = selectionRef.current;
+    setPrReviewNotice(undefined);
+    try {
+      await mutation(runId);
+      selected?.refresh();
+      return { status: 'ok' };
+    } catch (error) {
+      refreshPrReviewConflict(error, selected);
       return { status: 'error', error };
     }
   }
@@ -866,6 +895,8 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
       : {}),
     acceptance: acceptance && acceptance.owner === selectedOwner?.acceptance &&
       selectedOwner.runId === runId && selectedOwner.cache === cache ? acceptance : undefined,
+    ...(prReviewNotice && selectedOwner?.generation === prReviewNotice.generation && selectedOwner.runId === runId &&
+      selectedOwner.cache === cache ? { prReviewNotice: prReviewNotice.message } : {}),
     actionSteps: selectedHistory?.pending === false && selectedHistory.error === undefined ? selectedHistory.value : undefined,
     pullRequest,
     pullRequestCheck,
@@ -881,6 +912,10 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
     createSpecComment,
     reloadSpec,
     replyToGate,
+    createPrComment: (gateId, title, body) => mutatePrComment(id =>
+      client.createRunFeedback(id, { target: 'implementation', prReviewStepId: gateId, title, body })),
+    updatePrComment: (gateId, feedbackId, status, body) => mutatePrComment(id =>
+      client.updateRunFeedback(id,feedbackId,{ status, prReviewStepId: gateId, ...(body ? { body } : {}) })),
     resolveComment,
     reopenComment,
     declineFinding,

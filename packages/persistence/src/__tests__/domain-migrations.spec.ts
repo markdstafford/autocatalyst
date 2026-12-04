@@ -109,6 +109,11 @@ describe('domain schema migrations', () => {
           state text NOT NULL, branch text NOT NULL, created_at text NOT NULL, updated_at text NOT NULL
         );
         CREATE TABLE run_steps (id text PRIMARY KEY NOT NULL, run_id text NOT NULL);
+        CREATE TABLE feedback (
+          id text PRIMARY KEY NOT NULL, run_id text NOT NULL REFERENCES runs(id), owner_json text NOT NULL,
+          tenant text NOT NULL, target text NOT NULL, status text NOT NULL, title text NOT NULL, body text NOT NULL,
+          anchor_json text, thread_json text NOT NULL, created_at text NOT NULL, updated_at text NOT NULL
+        );
         CREATE TABLE test_results (
           id text PRIMARY KEY NOT NULL, run_id text NOT NULL, tester_json text NOT NULL,
           outcome text NOT NULL, evidence_json text, feedback_refs_json text NOT NULL,
@@ -139,6 +144,8 @@ describe('domain schema migrations', () => {
       const costJson = JSON.stringify({ model: { provider: 'openai', model: 'gpt-4.1' }, usd: 125, tokens: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 } });
       rawDb.prepare(`INSERT INTO runs (id, topic_id, owner_json, tenant, work_kind, current_step, terminal, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run('run_seq', 'topic_seq', '{}', 'tenant1', 'feature', 'spec.author', 0, now, now);
+      rawDb.prepare('INSERT INTO feedback VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run('fb_old','run_seq','{}','tenant1','implementation','open','Legacy','Legacy',null,'[]',now,now);
       rawDb.prepare('INSERT INTO run_workspace_metadata VALUES (?, ?, ?, ?, ?)').run('run_seq', 'work', '/work/repo', now, 'origin/main');
       rawDb.prepare(`INSERT INTO pull_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run('legacy-pr', 'run_seq', '{}', 'tenant1', 'github', 1, 'https://github.com/test/repo/pull/1', 'open', 'feature/test', now, now);
@@ -152,6 +159,8 @@ describe('domain schema migrations', () => {
       try {
         await migrateSqliteDatabase(database);
         const internal = asInternalSqliteDatabase(database);
+        expect(internal.client.prepare('SELECT id, pr_review_step_id FROM feedback').get())
+          .toEqual({ id: 'fb_old', pr_review_step_id: null });
         expect(internal.client.prepare('SELECT id, current_step FROM runs').all())
           .toEqual([{ id: 'run_seq', current_step: 'spec.author' }]);
         expect(internal.client.prepare('SELECT count(*) AS n FROM testing_guides').get()).toEqual({ n: 0 });

@@ -34,6 +34,7 @@ export interface ControlPlaneAppConfig {
   /** GitHub username to stamp as specced_by on spec.author results. Read from GITHUB_LOGIN env var. */
   readonly specAuthorIdentity?: string;
   readonly pullRequestCiRepairLimit?: number;
+  readonly repairAttemptLimit?: number;
   readonly pullRequestReconciliationTicker?: PullRequestReconciliationTickerConfig;
   /**
    * Absolute path to a built web client directory to serve from the control-plane
@@ -168,6 +169,15 @@ export function parsePullRequestCiRepairLimit(value: string | undefined): number
   return limit;
 }
 
+export function parseRepairAttemptLimit(value: string | undefined): number {
+  if (value === undefined) return 2;
+  const limit = Number(value);
+  if (!/^\d+$/u.test(value) || !Number.isSafeInteger(limit) || limit < 1) {
+    throw new Error('AUTOCATALYST_REPAIR_ATTEMPT_LIMIT must be a positive safe integer.');
+  }
+  return limit;
+}
+
 function parsePullRequestReconciliationTicker(
   argv: readonly string[],
   env: NodeJS.ProcessEnv
@@ -297,6 +307,8 @@ export function readControlPlaneAppConfig(
     bearerToken: parseBearerToken(bearerTokenValue),
     masterSecret: parseMasterSecret(masterSecretValue),
     runConcurrency: parseRunConcurrency(runConcurrencyValue),
+    ...(env['AUTOCATALYST_REPAIR_ATTEMPT_LIMIT'] !== undefined
+      ? { repairAttemptLimit: parseRepairAttemptLimit(env['AUTOCATALYST_REPAIR_ATTEMPT_LIMIT']) } : {}),
     ...(env['AUTOCATALYST_PR_CI_REPAIR_LIMIT'] !== undefined
       ? { pullRequestCiRepairLimit: parsePullRequestCiRepairLimit(env['AUTOCATALYST_PR_CI_REPAIR_LIMIT']) } : {}),
     ...(workspaceRoots !== undefined ? { workspaceRoots } : {}),

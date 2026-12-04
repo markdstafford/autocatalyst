@@ -67,6 +67,7 @@ function buildProjectedSchema(
   step?: string
 ): ProviderStructuredOutputSchema {
   switch (schemaId) {
+    case 'autocatalyst.repair.reviewer.v1':
     case 'autocatalyst.reviewer_result.v1':
       return buildReviewerResultProjection(target, step === 'spec.author');
     case 'autocatalyst.reviewed_spec_author.v1':
@@ -79,6 +80,7 @@ function buildProjectedSchema(
         required: ['spec', 'dispositions'],
         additionalProperties: false
       };
+    case 'autocatalyst.repair.implementer.v1':
     case 'autocatalyst.implementer_dispositions.v1':
       return buildImplementerDispositionsProjection(target);
     case 'autocatalyst.spec_author.v1':

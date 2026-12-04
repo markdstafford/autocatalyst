@@ -8,6 +8,9 @@ import { secretHandlePattern } from './secret.js';
 // Route + status constants
 // ---------------------------------------------------------------------------
 
+export const repairCheckNamesSchema = z.array(z.string().trim().min(1)).nonempty()
+  .refine(names => new Set(names).size === names.length, 'Check names must be unique.');
+
 export const projectCollectionPath = '/v1/projects' as const;
 export const projectResourcePath = '/v1/projects/:id' as const;
 export const createProjectSuccessStatusCode = 201 as const;
@@ -107,6 +110,7 @@ export const projectSchema = z.object({
   codeHostSetting: projectSettingReferenceSchema.nullable(),
   credentialRefs: z.array(credentialReferenceSchema),
   verification: projectVerificationSchema.optional(),
+  repairCheckNames: repairCheckNamesSchema.optional(),
   allowUnsandboxedHostVerification: z.boolean().default(false),
   agentSandbox: projectAgentSandboxSchema.optional(),
   createdAt: z.string().datetime(),
@@ -129,6 +133,7 @@ export const createProjectInputSchema = z.object({
   codeHostSetting: projectSettingReferenceSchema.nullable(),
   credentialRefs: z.array(credentialReferenceSchema),
   verification: projectVerificationSchema.optional(),
+  repairCheckNames: repairCheckNamesSchema.optional(),
   allowUnsandboxedHostVerification: z.boolean().optional(),
   agentSandbox: projectAgentSandboxSchema.optional()
 }).strict().superRefine(requireTenantMatchesOwner);
@@ -150,6 +155,7 @@ export const createProjectRequestSchema = z.object({
   codeHostSetting: projectSettingReferenceRequestSchema.nullable().optional(),
   credentialRefs: z.array(secretBackedCredentialReferenceSchema).optional(),
   verification: projectVerificationSchema.optional(),
+  repairCheckNames: repairCheckNamesSchema.optional(),
   allowUnsandboxedHostVerification: z.boolean().optional(),
   agentSandbox: projectAgentSandboxSchema.optional()
 }).strict();
@@ -166,6 +172,7 @@ export const updateProjectRequestSchema = z.object({
   codeHostSetting: projectSettingReferenceRequestSchema.nullable().optional(),
   credentialRefs: z.array(secretBackedCredentialReferenceSchema).optional(),
   verification: projectVerificationSchema.nullable().optional(),
+  repairCheckNames: repairCheckNamesSchema.nullable().optional(),
   allowUnsandboxedHostVerification: z.boolean().optional(),
   agentSandbox: projectAgentSandboxSchema.optional()
 }).strict().refine(
@@ -174,8 +181,8 @@ export const updateProjectRequestSchema = z.object({
     value.issueTrackerSetting !== undefined ||
     value.codeHostSetting !== undefined ||
     value.credentialRefs !== undefined ||
-    value.agentSandbox !== undefined || value.verification !== undefined || value.allowUnsandboxedHostVerification !== undefined,
-  { message: 'Update must include at least one of displayName, issueTrackerSetting, codeHostSetting, credentialRefs, agentSandbox, verification, allowUnsandboxedHostVerification.' }
+    value.agentSandbox !== undefined || value.verification !== undefined || value.repairCheckNames !== undefined || value.allowUnsandboxedHostVerification !== undefined,
+  { message: 'Update must include at least one of displayName, issueTrackerSetting, codeHostSetting, credentialRefs, agentSandbox, verification, repairCheckNames, allowUnsandboxedHostVerification.' }
 );
 
 // ---------------------------------------------------------------------------

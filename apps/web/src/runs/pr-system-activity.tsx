@@ -1,5 +1,9 @@
 import type { RunStep, RunSystemActivity } from '@autocatalyst/api-contract';
 
+type RepairActivity = Extract<RunSystemActivity, { kind: 'repair_trigger' | 'repair_attempt' | 'repair_round' | 'repair_observation_health' }>;
+function isLaneActivity(entry: RunSystemActivity): entry is RepairActivity {
+  return entry.kind === 'repair_observation_health' || entry.kind === 'repair_trigger' || entry.kind === 'repair_attempt' || entry.kind === 'repair_round';
+}
 type PrActivity = Exclude<RunSystemActivity, { kind: 'docs' } | { kind: 'target_integration' | 'project_verification' }>;
 const short = (sha: string) => sha.slice(0, 12);
 const integrationReasons = {
@@ -54,13 +58,15 @@ function label(entry: PrActivity) {
 }
 
 export function PrSystemActivity({ step }: { step: RunStep }) {
+  const repair = step.systemActivity?.filter(isLaneActivity) ?? [];
   const entries = step.systemActivity?.filter((entry): entry is PrActivity =>
-    entry.kind !== 'docs' && entry.kind !== 'target_integration' && entry.kind !== 'project_verification');
+    !isLaneActivity(entry) && entry.kind !== 'docs' && entry.kind !== 'target_integration' && entry.kind !== 'project_verification');
   const note = step.prCiCoverage === 'ticker_disabled' || step.prCiCoverage === 'tenant_not_covered';
-  if (step.prCiCoverage === undefined && (entries?.length ?? 0) === 0) return null;
+  if (step.prCiCoverage === undefined && (entries?.length ?? 0) === 0 && repair.length === 0) return null;
   return <div className="space-y-2 break-words border-l border-border py-1 pl-3 ml-3">
     {step.prCiCoverage === 'enabled' ? <p className="text-subtext">Periodic CI watching is enabled for this run.</p> : null}
     {note ? <p className="text-subtext">Periodic CI watching is off for this run. Check CI on GitHub or ask an operator to enable watching for this tenant.</p> : null}
+    {repair.map(entry => <RepairEntry key={entry.key} entry={entry} />)}
     {entries?.map(entry => <div key={entry.key} className="space-y-1">
       <p className="font-medium">{label(entry)}</p>
       {entry.kind === 'integration' ? <>
@@ -93,5 +99,32 @@ export function PrSystemActivity({ step }: { step: RunStep }) {
       {'paths' in entry && entry.paths?.length ? <ul className="list-inside list-disc">{entry.paths.map(path => <li key={path}>{path}</li>)}</ul> : null}
       {'cleanup' in entry && entry.cleanup ? <p>{entry.cleanup === 'restored' ? 'The original local head was restored.' : 'Merge cleanup needs authorized host inspection.'}</p> : null}
     </div>)}
+  </div>;
+}
+
+function RepairEntry({ entry }: { entry: RepairActivity }) {
+  if (entry.kind === 'repair_observation_health') return <p>{entry.status === 'external_head'
+    ? 'The observed PR head is not a verified run-owned publication. No repair write was authorized.'
+    : 'Check or target observation unavailable; this is not a passing result.'}</p>;
+  if (entry.kind === 'repair_trigger') {
+    const cause = { verification_failed: 'Project verification failed', merge_conflict: 'Local integration conflict',
+      ci_failure: 'PR checks failed', pr_conflict: 'PR conflicts with the target', human_feedback: 'Changes requested at PR review' }[entry.cause];
+    const description = entry.code === 'repair_disabled' ? 'CI repair disabled — limit is 0'
+      : entry.code === 'repair_budget_exhausted' ? 'CI repair limit reached for this PR' : 'Repair queued';
+    return <div><p>{cause} · {description}</p>
+      {entry.headSha ? <p className="text-subtext">Head {short(entry.headSha)}</p> : null}
+      {entry.checks?.length ? <ul className="list-inside list-disc">
+        {entry.checks.map(check => <li key={check.id}>{check.name} · {check.conclusion}</li>)}
+      </ul> : null}
+    </div>;
+  }
+  if (entry.kind === 'repair_round') return <p>Attempt {entry.attempt} of {entry.cap} · Implementer and reviewer round {entry.round} · {entry.outcome.replaceAll('_',' ')}</p>;
+  const title = { queued: 'Queued', claimed: 'Running', awaiting_human: 'Waiting for renewed human approval',
+    publishing: 'Waiting for head confirmation', failed: 'Retrying', succeeded: 'Succeeded', stopped: 'Stopped before publication',
+    superseded: 'Superseded' }[entry.state];
+  return <div><p>Repair attempt {entry.attempt} of {entry.cap} · {title}</p>
+    {entry.reason ? <p>{entry.reason === 'repair_exhausted' ? 'Repair attempt limit exhausted.' : entry.reason.replaceAll('_',' ')}</p> : null}
+    {entry.lastReason ? <p>Last failure: {entry.lastReason.replaceAll('_',' ')}</p> : null}
+    {entry.workspaceHold ? <p>Workspace held for host inspection.</p> : null}
   </div>;
 }

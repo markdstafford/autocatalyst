@@ -70,8 +70,14 @@ export const repairHandoffSchema = z.discriminatedUnion('trigger', [
 ]);
 export type VerificationRepairHandoff = z.infer<typeof repairHandoffSchema>;
 
+export const repairPositionSchema = z.enum(['before', 'edit', 'after', 'verify', 'finalize', 'publish', 'human_review']);
+export const repairOccurrenceSchema = z.object({
+  laneId: z.string().min(1), attempt: z.number().int().positive(), position: repairPositionSchema
+}).strict();
+
 export const verificationCheckpointSchema = z.object({
   kind: z.literal('verification_slot'),
+  repair: repairOccurrenceSchema.optional(),
   activity: verificationActivitySchema,
   pin: declarationPinSchema.optional(),
   repairHandoff: repairHandoffSchema.optional(),

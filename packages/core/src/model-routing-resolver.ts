@@ -85,6 +85,7 @@ export interface ModelRoutingResolution {
   readonly routeId: string;
   readonly profileId: string;
   readonly routingTableId: string;
+  readonly skillRefs?: readonly string[];
 }
 
 export interface ModelRoutingDistinctResolution {
@@ -160,6 +161,18 @@ function matchesAgentDefault(entry: ModelRoutingEntry, step: string): boolean {
     'defaultForStep' in entry.route &&
     entry.route.defaultForStep === true
   );
+}
+
+function agentEntries(table: ModelRoutingTableSettings, step: string, role: SessionRole): ModelRoutingEntry[] {
+  const forStep = (key: string) => {
+    const exact = table.entries.filter(entry => matchesAgentExact(entry, key, role));
+    return exact.length ? exact : table.entries.filter(entry => matchesAgentDefault(entry, key));
+  };
+  const selected = forStep(step);
+  if (selected.length || step !== 'repair') return selected;
+  // Upgrade default for repositories with an existing build route. Inherit the
+  // model, not the build step identity or its task inputs/skills.
+  return forStep('implementation.build').map(({ skillRefs: _buildSkills, ...entry }) => entry);
 }
 
 function matchesDirect(entry: ModelRoutingEntry, step: string): boolean {
@@ -365,7 +378,8 @@ async function resolveEntryToProfile(
     credentialReference,
     routeId: entry.id,
     profileId: entry.profileId,
-    routingTableId
+    routingTableId,
+    ...(entry.skillRefs ? { skillRefs: entry.skillRefs } : {})
   };
 }
 
@@ -418,16 +432,7 @@ export function createModelRoutingResolver(options: CreateModelRoutingResolverOp
         );
       }
 
-      // Try exact match first
-      const exactMatches = table.entries.filter((e) => matchesAgentExact(e, input.step, input.role));
-      let entry: ModelRoutingEntry;
-      if (exactMatches.length > 0) {
-        entry = selectSingleRoute(exactMatches, errorDetails);
-      } else {
-        // Fall back to step-level default
-        const defaultMatches = table.entries.filter((e) => matchesAgentDefault(e, input.step));
-        entry = selectSingleRoute(defaultMatches, errorDetails);
-      }
+      const entry = selectSingleRoute(agentEntries(table, input.step, input.role), errorDetails);
 
       return resolveEntryToProfile(options, entry, tableId, 'agent', input.tenant, input.runId);
     },
@@ -474,14 +479,7 @@ export function createModelRoutingResolver(options: CreateModelRoutingResolverOp
           routingTableId: tableId
         };
 
-        const exactMatches = table.entries.filter((e) => matchesAgentExact(e, input.step, role));
-        let entry: ModelRoutingEntry;
-        if (exactMatches.length > 0) {
-          entry = selectSingleRoute(exactMatches, errorDetails);
-        } else {
-          const defaultMatches = table.entries.filter((e) => matchesAgentDefault(e, input.step));
-          entry = selectSingleRoute(defaultMatches, errorDetails);
-        }
+        const entry = selectSingleRoute(agentEntries(table, input.step, role), errorDetails);
 
         const resolution = await resolveEntryToProfile(
           options,

@@ -11,12 +11,14 @@ export const createRunReplySuccessStatusCode = 200 as const;
 export const runReplyRequestSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('approve'),
+    prReviewStepId: z.string().min(1).optional(),
     docsReview: docsReviewReferenceSchema.optional(),
     implementationReviewStepId: z.string().min(1).optional(),
     body: z.string().min(1).optional()
   }).strict(),
   z.object({
     kind: z.literal('feedback'),
+    prReviewStepId: z.string().min(1).optional(),
     docsReview: docsReviewReferenceSchema.optional(),
     title: z.string().min(1),
     body: z.string().min(1),
@@ -32,9 +34,15 @@ export const runReplyRequestSchema = z.discriminatedUnion('kind', [
   // directive as `revise` with no `createdFeedbackId`.
   z.object({
     kind: z.literal('request_changes'),
+    prReviewStepId: z.string().min(1).optional(),
     docsReview: docsReviewReferenceSchema.optional()
   }).strict()
-]);
+]).superRefine((reply, ctx) => {
+  if ('prReviewStepId' in reply && reply.prReviewStepId && reply.kind === 'feedback' &&
+      (!reply.title.trim() || !reply.body.trim())) ctx.addIssue({
+    code: z.ZodIssueCode.custom, path: ['body'], message: 'PR feedback requires a nonblank title and body.'
+  });
+});
 
 export const runReplyClassificationSchema = z.object({
   directive: z.enum(['advance', 'revise']),

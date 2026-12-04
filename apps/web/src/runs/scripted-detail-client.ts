@@ -337,6 +337,7 @@ export function createScriptedDetailClient(init?: { run?: Run }): ScriptedDetail
         owner: { id: 'user-1', kind: 'human', tenantId: 'tenant-1', displayName: 'Phoebe' },
         tenant: 'tenant-1',
         target: request.target,
+        ...('prReviewStepId' in request && request.prReviewStepId ? { prReviewStepId: request.prReviewStepId } : {}),
         status: 'open',
         title: request.title,
         body: request.body,

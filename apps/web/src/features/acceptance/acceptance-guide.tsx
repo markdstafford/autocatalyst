@@ -140,6 +140,25 @@ function AcceptanceItem({ item, row, owner, editable, selected, inDialog }: {
   );
 }
 
+export function ImplementationFeedbackComposer({ draft, disabled, error, change, submit }: {
+  readonly draft: string; readonly disabled: boolean; readonly error?: string | undefined;
+  readonly change: (value: string) => void; readonly submit: () => void;
+}): ReactNode {
+  return <form className="space-y-2" onSubmit={event => {
+    event.preventDefault();
+    if (!disabled) submit();
+  }} onKeyDown={event => {
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      if (!disabled) submit();
+    }
+  }}>
+    <Textarea aria-label="General feedback" rows={3} value={draft} onChange={event => change(event.currentTarget.value)} />
+    {error ? <p role="alert" className="text-sm text-red">{error}</p> : null}
+    <Button type="submit" disabled={disabled}>Add feedback</Button>
+  </form>;
+}
+
 function GeneralFeedback({ state, owner }: { readonly state: AcceptanceSnapshot; readonly owner: AcceptanceController }): ReactNode {
   const submitDisabled = !state.decision || state.replying || state.posting || !state.draft.trim();
   const now = new Date().toISOString();
@@ -147,23 +166,11 @@ function GeneralFeedback({ state, owner }: { readonly state: AcceptanceSnapshot;
     <section aria-label="General feedback" className="space-y-2">
       <h2 className="text-md font-medium">General feedback</h2>
       {state.atGate ? (
-        <form className="space-y-2" onSubmit={event => {
-          event.preventDefault();
-          if (!submitDisabled) owner.addFeedback();
-        }} onKeyDown={event => {
-          if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && !event.nativeEvent.isComposing) {
-            event.preventDefault();
-            if (!submitDisabled) owner.addFeedback();
-          }
-        }}>
-          <Textarea aria-label="General feedback" rows={3} value={state.draft}
-            onChange={event => owner.changeDraft(event.currentTarget.value)} />
-          {state.feedbackError ? <p role="alert" className="text-sm text-red">{state.feedbackError}</p> : null}
-          <Button type="submit" disabled={submitDisabled}>Add feedback</Button>
-        </form>
+        <ImplementationFeedbackComposer draft={state.draft} disabled={!!submitDisabled} error={state.feedbackError}
+          change={owner.changeDraft} submit={owner.addFeedback} />
       ) : null}
       <ul className="space-y-2">
-        {state.feedback.filter(item => item.anchor === undefined).map(item => {
+        {state.feedback.filter(item => !item.prReviewStepId && item.anchor === undefined).map(item => {
           const author = item.thread[0]?.author;
           return (
             <li key={item.id} className="space-y-1 rounded-sm border border-border p-3">

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { parsePullRequestCiRepairLimit, readControlPlaneAppConfig } from './config.js';
+import { parsePullRequestCiRepairLimit, parseRepairAttemptLimit, readControlPlaneAppConfig } from './config.js';
 
 describe('readControlPlaneAppConfig', () => {
   it('keeps new Docs enrollment off unless explicitly enabled', () => {
@@ -627,5 +627,17 @@ describe('CI repair admission limit', () => {
   });
   it.each(['', '-1', '1.1', '1e3', 'Infinity', '9007199254740992'])('rejects %j', input => {
     expect(() => parsePullRequestCiRepairLimit(input)).toThrow('nonnegative safe integer');
+  });
+});
+
+describe('per-lane repair attempt limit', () => {
+  it('defaults to two and accepts an explicit positive safe decimal integer', () => {
+    expect(parseRepairAttemptLimit(undefined)).toBe(2);
+    expect(parseRepairAttemptLimit('3')).toBe(3);
+    expect(readControlPlaneAppConfig(['--fake-mode'], { AUTOCATALYST_REPAIR_ATTEMPT_LIMIT: '3' }).repairAttemptLimit).toBe(3);
+  });
+
+  it.each(['', '0', '-1', '2.5', '1e2', ' 2', '9007199254740992'])('rejects %j', value => {
+    expect(() => parseRepairAttemptLimit(value)).toThrow(/AUTOCATALYST_REPAIR_ATTEMPT_LIMIT/u);
   });
 });

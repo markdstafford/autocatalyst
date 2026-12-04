@@ -3,6 +3,8 @@ import {
   IMPLEMENTER_DISPOSITIONS_SCHEMA_ID,
   PR_FINALIZE_SCHEMA_ID,
   REVIEWER_RESULT_SCHEMA_ID,
+  REPAIR_IMPLEMENTER_SCHEMA_ID,
+  REPAIR_REVIEWER_SCHEMA_ID,
   SPEC_AUTHOR_SCHEMA_ID,
   stampSpecAuthorResultIdentity,
   type SpecAuthorResultContractOptions
@@ -204,7 +206,7 @@ export const reviewerResultNormalizer: ResultNormalizer = {
   id: 'reviewer-result-clean-review',
   description: 'Normalizes the reviewer-authored "no findings" near miss; never fabricates a verdict from an empty result.',
   normalize(input) {
-    if (input.schemaId !== REVIEWER_RESULT_SCHEMA_ID) return { status: 'unchanged' };
+    if (input.schemaId !== REVIEWER_RESULT_SCHEMA_ID && input.schemaId !== REPAIR_REVIEWER_SCHEMA_ID) return { status: 'unchanged' };
     if (!isPlainObject(input.candidate)) return { status: 'unchanged' };
 
     // An empty object is left unchanged on purpose: it means the reviewer never
@@ -230,7 +232,7 @@ export const reviewerNullFindingsNormalizer: ResultNormalizer = {
   id: 'reviewer-null-findings-strip',
   description: 'Strips null optional fields from reviewer results returned by OpenAI strict-mode structured output.',
   normalize(input) {
-    if (input.schemaId !== REVIEWER_RESULT_SCHEMA_ID) return { status: 'unchanged' };
+    if (input.schemaId !== REVIEWER_RESULT_SCHEMA_ID && input.schemaId !== REPAIR_REVIEWER_SCHEMA_ID) return { status: 'unchanged' };
     if (!isPlainObject(input.candidate)) return { status: 'unchanged' };
     const candidate = { ...input.candidate };
     let changed = false;
@@ -260,7 +262,7 @@ export const implementerDispositionsNullStripNormalizer: ResultNormalizer = {
   id: 'implementer-dispositions-null-strip',
   description: 'Strips null dispositions from implementer disposition results returned by OpenAI strict-mode structured output.',
   normalize(input) {
-    if (input.schemaId !== IMPLEMENTER_DISPOSITIONS_SCHEMA_ID) return { status: 'unchanged' };
+    if (input.schemaId !== IMPLEMENTER_DISPOSITIONS_SCHEMA_ID && input.schemaId !== REPAIR_IMPLEMENTER_SCHEMA_ID) return { status: 'unchanged' };
     if (!isPlainObject(input.candidate)) return { status: 'unchanged' };
     if (!Object.prototype.hasOwnProperty.call(input.candidate, 'dispositions') || input.candidate['dispositions'] !== null) {
       return { status: 'unchanged' };

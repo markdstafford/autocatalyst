@@ -27,6 +27,7 @@ function integrationEntry(step: RunStep): RunSystemActivity | undefined {
 
 export function createPrActivityReader(input: {
   readonly repairs: RepairRepository;
+  readonly laneActivity?: (run: Run, steps: readonly RunStep[]) => Promise<readonly { stepId: string; entry: unknown }[]>;
   readonly pullRequests: PullRequestRepository;
   readonly coverage: (tenant: string) => Promise<PrCiCoverage>;
 }): RepairActivityReader {
@@ -85,11 +86,16 @@ export function createPrActivityReader(input: {
         }
       }
     }
+    for (const { stepId, entry } of await input.laneActivity?.(run, steps) ?? []) add(stepId, entry);
     const openGate = pr?.state === 'open' && !run.terminal && run.currentStep === 'pr.human_review';
     const coverage = openGate ? await input.coverage(run.tenant) : undefined;
     return steps.map(step => {
       const integration = integrationEntry(step);
-      const activity = [...(entries.get(step.id) ?? []), ...(integration === undefined ? [] : [integration])];
+      const health = obj(obj(step.checkpointResult)['prRepairHealth']);
+      const healthEntry = runSystemActivitySchema.safeParse({
+        ...health, kind: 'repair_observation_health', key: step.id + ':observation-health'
+      });
+      const activity = [...(entries.get(step.id) ?? []), ...(healthEntry.success ? [healthEntry.data] : []), ...(integration === undefined ? [] : [integration])];
       return {
         ...step, ...(activity.length > 0 ? { systemActivity: activity } : {}),
         ...(coverage !== undefined && step.step === 'pr.human_review' && step.endedAt === null ? { prCiCoverage: coverage } : {})

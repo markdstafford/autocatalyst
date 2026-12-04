@@ -105,6 +105,8 @@ export const SPEC_AUTHOR_SCHEMA_ID = 'autocatalyst.spec_author.v1' as const;
 export const REVIEWED_SPEC_AUTHOR_SCHEMA_ID = 'autocatalyst.reviewed_spec_author.v1' as const;
 export const SYSTEM_SPEC_AUTHOR_SPECCED_BY = 'autocatalyst' as const;
 export const REVIEWER_RESULT_SCHEMA_ID = 'autocatalyst.reviewer_result.v1' as const;
+export const REPAIR_REVIEWER_SCHEMA_ID = 'autocatalyst.repair.reviewer.v1' as const;
+export const REPAIR_IMPLEMENTER_SCHEMA_ID = 'autocatalyst.repair.implementer.v1' as const;
 export const IMPLEMENTER_DISPOSITIONS_SCHEMA_ID = 'autocatalyst.implementer_dispositions.v1' as const;
 export const PR_FINALIZE_SCHEMA_ID = 'autocatalyst.pr_finalize.v1' as const;
 
@@ -304,11 +306,11 @@ export function registerPullRequestFinalizeResultContract(
 }
 
 export function registerReviewerResultContract(
-  registry: StepResultContractRegistry
+  registry: StepResultContractRegistry, step = 'implementation.build'
 ): StepResultContractRegistry {
   return registry.register({
-    step: 'implementation.build',
-    schemaId: REVIEWER_RESULT_SCHEMA_ID,
+    step,
+    schemaId: step === 'repair' ? REPAIR_REVIEWER_SCHEMA_ID : REVIEWER_RESULT_SCHEMA_ID,
     schema: reviewerResultSchema,
     resultFile: 'step-result.json',
     normalizers: [reviewerNullFindingsNormalizer, reviewerResultNormalizer]
@@ -320,11 +322,11 @@ export function registerReviewerResultContract(
 // validated against distinct contracts and can never be crossed. The concrete
 // per-round result file is supplied by the boundary validation config.
 export function registerImplementerDispositionsResultContract(
-  registry: StepResultContractRegistry
+  registry: StepResultContractRegistry, step = 'implementation.build'
 ): StepResultContractRegistry {
   return registry.register({
-    step: 'implementation.build',
-    schemaId: IMPLEMENTER_DISPOSITIONS_SCHEMA_ID,
+    step,
+    schemaId: step === 'repair' ? REPAIR_IMPLEMENTER_SCHEMA_ID : IMPLEMENTER_DISPOSITIONS_SCHEMA_ID,
     schema: implementerDispositionsResultSchema,
     resultFile: 'step-result.json',
     normalizers: [implementerDispositionsNullStripNormalizer]

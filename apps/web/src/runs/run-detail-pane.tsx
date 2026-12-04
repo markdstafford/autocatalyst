@@ -25,6 +25,7 @@ import { AcceptanceGuide } from '../features/acceptance/acceptance-guide.js';
 import type { Mark } from '../features/acceptance/acceptance-state.js';
 import { RunDetailAcceptanceOverlay } from './run-detail-acceptance-overlay.js';
 import { useRunDetailFooterOptional } from './run-detail-footer.js';
+import { RunPrReview } from './run-pr-review.js';
 import { RunDocsPane } from './run-docs-pane.js';
 import { canDecideGate } from './gate-decision.js';
 import { docsActivityCopy, latestDocsOutcome } from './docs-review-state.js';
@@ -276,6 +277,7 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
         <div className="shrink-0 px-4 pb-4 pt-4">
           <RunDetailHeader run={run} editor={titleEditor} {...(onRename === undefined ? {} : { onRename })} />
           {actionOutcome}
+          {detail.prReviewNotice ? <p role="alert" className="text-sm text-red">{detail.prReviewNotice}</p> : null}
           {detail.guidancePause && detail.answerGuidance && currentPrincipalIsHuman !== false ? (
             <GuidanceReply key={detail.guidancePause.stepId} pause={detail.guidancePause} answer={detail.answerGuidance} />
           ) : null}
@@ -297,6 +299,10 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
               {docsActivityCopy[docsOutcome.code]}{' · '}
               <button type="button" className="text-primary underline" onClick={() => setKeptTabId('activity')}>View Activity</button>
             </p> : null}
+            {run.currentStep === 'pr.human_review' && !run.terminal && currentPrincipalIsHuman !== false ? (() => {
+              const gate = detail.activity.steps.value?.find(step => step.step === 'pr.human_review' && step.endedAt === null);
+              return gate ? <RunPrReview key={gate.id} gate={gate} detail={detail} principalId={currentPrincipalId} /> : null;
+            })() : null}
             <RunDetailSummary
               run={run}
               pullRequest={detail.pullRequest}

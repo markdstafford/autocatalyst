@@ -12,6 +12,7 @@ export const feedbackSchema = z.object({
   owner: nonModelPrincipalSchema,
   tenant: z.string().min(1),
   target: feedbackTargetSchema,
+  prReviewStepId: z.string().min(1).optional(),
   status: feedbackStatusSchema,
   title: z.string().min(1),
   body: z.string().min(1),
@@ -29,6 +30,7 @@ export const feedbackResponseSchema = z.object({
   owner: nonModelPrincipalSchema,
   tenant: z.string().min(1),
   target: feedbackTargetSchema,
+  prReviewStepId: z.string().min(1).optional(),
   status: feedbackStatusSchema,
   title: z.string().min(1),
   body: z.string().min(1),
@@ -43,6 +45,7 @@ export const createFeedbackInputSchema = z.object({
   owner: nonModelPrincipalSchema,
   tenant: z.string().min(1),
   target: feedbackTargetSchema,
+  prReviewStepId: z.string().min(1).optional(),
   status: feedbackStatusSchema,
   title: z.string().min(1),
   body: z.string().min(1),
@@ -71,10 +74,15 @@ export const createRunFeedbackRequestSchema = z.discriminatedUnion('target', [
   }).strict(),
   z.object({
     target: z.literal('implementation'),
+    prReviewStepId: z.string().min(1).optional(),
     title: z.string().min(1),
     body: z.string().min(1)
   }).strict()
-]);
+]).superRefine((item, ctx) => {
+  if (item.target === 'implementation' && item.prReviewStepId && (!item.title.trim() || !item.body.trim())) ctx.addIssue({
+    code: z.ZodIssueCode.custom, path: ['body'], message: 'PR feedback requires a nonblank title and body.'
+  });
+});
 
 export const runFeedbackListResponseSchema = z.object({
   feedback: z.array(feedbackResponseSchema)
@@ -104,8 +112,8 @@ export const updateRunFeedbackParamsSchema = z.object({
 }).strict();
 
 export const updateRunFeedbackRequestSchema = z.discriminatedUnion('status', [
-  z.object({ status: z.literal('resolved'), body: z.string().min(1).optional(), docsReview: docsReviewReferenceSchema.optional() }).strict(),
-  z.object({ status: z.literal('open'), body: z.string().min(1).optional(), docsReview: docsReviewReferenceSchema.optional() }).strict(),
+  z.object({ status: z.literal('resolved'), body: z.string().min(1).optional(), docsReview: docsReviewReferenceSchema.optional(), prReviewStepId: z.string().min(1).optional() }).strict(),
+  z.object({ status: z.literal('open'), body: z.string().min(1).optional(), docsReview: docsReviewReferenceSchema.optional(), prReviewStepId: z.string().min(1).optional() }).strict(),
   z.object({ status: z.literal('wont_fix'), body: z.string().trim().min(1) }).strict()
 ]);
 

@@ -773,6 +773,19 @@ describe('createDelegatingExecutionEntryPoint — role routing', () => {
     });
   });
 
+  it('uses independent repair contracts and includes the occurrence and round in the result file', () => {
+    const registry = createControlPlaneStepResultContractRegistry();
+    for (const role of ['implementer','reviewer'] as const) {
+      const context = makeMinimalContext(role, 2);
+      context.run.currentStep = 'repair';
+      const resultFile = 'repair-' + role + '-step-1-round-2.json';
+      context.task.inputs['outputContract'] = { resultFile };
+      const schemaId = 'autocatalyst.repair.' + role + '.v1';
+      expect(resolveScratchResultValidationConfig(context,registry)).toMatchObject({ step: 'repair', schemaId, resultFile });
+      expect(registry.resolve({ step: 'repair', schemaId })).toMatchObject({ status: 'resolved' });
+    }
+  });
+
   it('never crosses the two contracts: reviewer and implementer rounds resolve to distinct files and schemas', () => {
     const reviewer = resolveScratchResultValidationConfig(makeMinimalContext('reviewer', 1));
     const implementer = resolveScratchResultValidationConfig(makeMinimalContext('implementer', 1));

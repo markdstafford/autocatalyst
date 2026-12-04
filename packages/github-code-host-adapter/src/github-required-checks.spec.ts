@@ -73,3 +73,30 @@ describe('exact-head required check observations', () => {
     expect(executeGh.mock.calls.every(([input]) => input.timeoutMs > 0 && input.timeoutMs <= 1000)).toBe(true);
   });
 });
+
+describe('repair check observations', () => {
+  it('qualifies non-required startup failures and applies trimmed case-sensitive names', async () => {
+    const result = (id: string, name: string, conclusion: string) => ({
+      ...check(id, id, 'COMPLETED', now, false), name, conclusion
+    });
+    const read = vi.fn().mockResolvedValue(page([
+      result('startup', ' Tests ', 'STARTUP_FAILURE'), result('wrong_case', 'tests', 'FAILURE'),
+      result('skip', 'Tests', 'SKIPPED'), result('cancel', 'Tests', 'CANCELLED'), result('neutral', 'Tests', 'NEUTRAL')
+    ], 5));
+    await expect(readGitHubRequiredChecks({ owner: 'test', name: 'repo', oid, number: 7, read, allChecks: true, checkNames: ['Tests'] }))
+      .resolves.toEqual({ requiredPending: false, failures: [{ kind: 'check_run', id: 'startup', name: 'Tests', conclusion: 'startup_failure' }] });
+  });
+  it.each(['CONFLICTING', 'UNKNOWN', 'MERGEABLE'])('pins a target only for affirmative conflicts (%s)', async mergeable => {
+    const target = 'b'.repeat(40);
+    const raw = { url: 'https://github.com/test/repo/pull/7', number: 7, state: 'OPEN', headRefName: 'feature/run',
+      headRepository: { name: 'repo' }, headRepositoryOwner: { login: 'test' }, headRefOid: oid, baseRefName: 'main',
+      baseRefOid: target, mergeable, mergeStateStatus: 'BLOCKED' };
+    const response = { stdout: JSON.stringify(raw), truncated: false };
+    const executeGh = vi.fn().mockResolvedValueOnce(response).mockRejectedValueOnce(new Error('checks unavailable')).mockResolvedValueOnce(response);
+    const adapter = createGitHubCodeHostAdapter({ executeGh, git: { pushBranch: vi.fn() } });
+    const observation = await adapter.observeCi?.({ target: { provider: 'github', owner: 'test', name: 'repo' },
+      number: 7, credential: { token: 'test' }, deadlineMs: Date.now() + 1000, allChecks: true });
+    expect(observation?.facts.conflictingTargetSha).toBe(mergeable === 'CONFLICTING' ? target : undefined);
+    expect(observation?.failures).toBeNull();
+  });
+});

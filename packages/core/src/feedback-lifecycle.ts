@@ -55,6 +55,7 @@ export interface CreateGateFeedbackInput {
   readonly tenant: string;
   readonly principal: NonModelPrincipal;
   readonly target: FeedbackTarget;
+  readonly prReviewStepId?: string;
   readonly title: string;
   readonly body: string;
   readonly anchor?: FeedbackAnchor;
@@ -69,6 +70,7 @@ export function buildGateFeedback(
     owner: input.owner,
     tenant: input.tenant,
     target: input.target,
+    ...(input.prReviewStepId ? { prReviewStepId: input.prReviewStepId } : {}),
     status: 'open',
     title: input.title,
     body: input.body,
