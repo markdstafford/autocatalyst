@@ -21,6 +21,8 @@ export interface RunnerEventConsumerDependencies {
 export interface ConsumeRunnerEventsInput extends RunnerEventConsumerDependencies {
   readonly events: AsyncIterable<unknown>;
   readonly privateSpecResult?: boolean;
+  /** Shared repair records reviewed evidence at the lane boundary, not in raw terminal activity. */
+  readonly sharedRepair?: boolean;
   readonly runId: string;
   readonly tenant: string;
 }
@@ -113,7 +115,7 @@ export async function consumeRunnerEvents(input: ConsumeRunnerEventsInput): Prom
         terminalSeen = true;
         terminalEvent = event;
         if (event.outcome === 'cancelled') continue;
-        const clientEvent: ClientRunEvent = toClientTerminalEvent(event, input.privateSpecResult);
+        const clientEvent: ClientRunEvent = toClientTerminalEvent(event, input.privateSpecResult || input.sharedRepair);
         try {
           await input.eventsStore.append({ scope, event: clientEvent });
         } catch {
@@ -136,6 +138,9 @@ export async function consumeRunnerEvents(input: ConsumeRunnerEventsInput): Prom
     }
   } catch (error) {
     if (error instanceof AppendFailedError || appendFailedPreTerminal) {
+      // Unlike a terminal append failure, returning here could authorize
+      // another repair writer without proof that the interrupted turn closed.
+      if (input.sharedRepair) throw new RunnerProtocolError('runner_failed', 'Could not drain the repair runner.');
       return { workResult: { directive: 'fail', reason: 'Control plane failed to append runner event.' } };
     }
     if (terminalSeen && !(error instanceof RunnerProtocolError)) {

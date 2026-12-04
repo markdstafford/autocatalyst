@@ -148,8 +148,9 @@ describe('createExecutionEntryPoint', () => {
     });
   });
 
-  it('pre-terminal stream error + close failure → original stream error propagates', async () => {
+  it.each(['implementation.build', 'repair'])('handles a pre-terminal stream error and failed close on %s', async step => {
     const context = makeContext();
+    context.run.currentStep = step;
     const materialize = vi.fn().mockResolvedValue(makeMaterializedEnv(context));
 
     const throwingRunner: Runner = {
@@ -164,11 +165,13 @@ describe('createExecutionEntryPoint', () => {
 
     const entryPoint = createExecutionEntryPoint({ runner: throwingRunner, materialize, resultValidation: { mode: 'none' } });
 
-    await expect(async () => {
+    const result = expect(async () => {
       for await (const _ of entryPoint.execute({ context })) {
         // consume
       }
-    }).rejects.toThrow('Pre-terminal stream error');
+    }).rejects;
+    if (step === 'repair') await result.toMatchObject({ code: 'runner_close_failed' });
+    else await result.toThrow('Pre-terminal stream error');
   });
 
   it('no-terminal stream + close fails → generator completes without throwing', async () => {

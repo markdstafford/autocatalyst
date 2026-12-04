@@ -460,6 +460,13 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
         implDispositions.push(parsedDisposition.data);
       }
 
+      // A check or conflict is not feedback. Tolerate well-formed unsolicited
+      // dispositions in this one case, without carrying them into review or settlement.
+      if (input.repair && input.repair.evidence.cause.kind !== 'human_feedback' &&
+          roundNumber === 1 && lastBlockingFindingContexts.length === 0) {
+        implDispositions.length = 0;
+      }
+
       // In later rounds, require a disposition for every carried-forward blocking finding.
       if (input.repair) {
         const allowed = new Set([...humanItems.map(item => item.id), ...findingsByFeedbackId.keys()]);

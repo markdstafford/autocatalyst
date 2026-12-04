@@ -476,7 +476,7 @@ describe('createExecutionRunUnitOfWork', () => {
       });
     });
 
-    it('pre-terminal append failure produces sanitized fail directive', async () => {
+    it.each(['implementation.build', 'repair'])('handles a pre-terminal append failure on %s', async step => {
       const failingStore: InMemoryRetainedRunEventStore = newStore();
       const origAppend = failingStore.append.bind(failingStore);
       let n = 0;
@@ -490,8 +490,10 @@ describe('createExecutionRunUnitOfWork', () => {
         resolveContext: async () => makeContext(),
         eventsStore: failingStore
       });
-      const result = await unitOfWork.run(makeInput());
-      expect(result).toEqual({ directive: 'fail', reason: 'Control plane failed to append runner event.' });
+      const input = makeInput();
+      const result = unitOfWork.run({ ...input, run: { ...input.run, currentStep: step } });
+      if (step === 'repair') await expect(result).rejects.toMatchObject({ name: 'RunnerProtocolError', code: 'runner_failed' });
+      else await expect(result).resolves.toEqual({ directive: 'fail', reason: 'Control plane failed to append runner event.' });
     });
   });
 

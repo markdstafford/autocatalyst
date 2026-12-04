@@ -20,6 +20,7 @@ export const knownFailureReasonCodes = [
   'agent_sandbox_policy_unsupported',
   'auto_dispatch_failed',
   'runner_failed_before_terminal_result',
+  'runner_close_failed',
   'workspace_provisioning_failed',
   'result_file_missing',
   'routing_table_missing',

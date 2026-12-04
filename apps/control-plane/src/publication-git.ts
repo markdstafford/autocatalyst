@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { access, lstat, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import { integrationLeaseName, processGroupExists, VerificationLease, verificationLeaseHeld } from './verification-lease.js';
+import { integrationLeaseName, processGroupExists, VerificationLease, verificationLeaseHeld, verificationLeaseName } from './verification-lease.js';
 import { fullGitSha, type PublicationGitPort, type PublicationReviewSnapshot, type PublicationWorkspace } from '@autocatalyst/core';
 
 const exec = promisify(execFile);
@@ -56,7 +56,8 @@ async function leasedGit(lease: VerificationLease, args: readonly string[], cwd:
   }
 }
 
-const operationMarkers = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer', 'BISECT_START', 'index.lock'];
+const operationMarkers = ['MERGE_HEAD', 'MERGE_AUTOSTASH', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge',
+  'rebase-apply', 'sequencer', 'BISECT_START', 'index.lock', 'HEAD.lock'];
 
 function ref(branch: string): string {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,249}$/u.test(branch) || branch.includes('..')) throw new Error('publication_ref_invalid');
@@ -71,6 +72,40 @@ function safePath(path: string): boolean {
   return path.length > 0 && path.length <= 240 && !/[\\\p{C}]/u.test(path) &&
     path.split('/').every(part => part !== '' && part !== '.' && part !== '..') &&
     !/(?:^|[^a-z\d])(?:gh[pousr]_|github_pat_|sk-|AKIA)[a-z\d_-]{8,}/iu.test(path);
+}
+
+const gitPaths = (output: string) => output.split('\0').filter(Boolean);
+
+async function repairFilePath(repo: string, path: string): Promise<boolean> {
+  if (!safePath(path) || path.includes('\ufffd') || path.split('/').some(part => part.toLowerCase() === '.git')) return false;
+  let current = repo;
+  const parts = path.split('/');
+  for (const [index, part] of parts.entries()) {
+    current = join(current, part);
+    const stat = await lstat(current).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (stat === null) return true;
+    if (index === parts.length - 1) return stat.isFile() || stat.isSymbolicLink();
+    if (!stat.isDirectory()) return false;
+  }
+  return false;
+}
+
+// A restore must not replace an ignored file, a directory containing one,
+// or a path beneath an ignored obstruction (including on case-folding filesystems).
+function overlapsPaths(paths: readonly string[], protectedPaths: readonly string[]): boolean {
+  const canonical = (path: string) => path.replace(/\/$/u, '').normalize('NFC').toLowerCase();
+  const overlaps = (left: readonly string[], right: ReadonlySet<string>) => left.some(path => {
+    for (let prefix = path; prefix; prefix = prefix.slice(0, Math.max(0, prefix.lastIndexOf('/')))) {
+      if (right.has(prefix)) return true;
+    }
+    return false;
+  });
+  const left = paths.map(canonical);
+  const right = protectedPaths.map(canonical);
+  return overlaps(left, new Set(right)) || overlaps(right, new Set(left));
 }
 
 /** Materialize review inputs without checking out a branch or running Git filters. */
@@ -148,7 +183,7 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
     if (contained === '' || contained === '..' || contained.startsWith(`..${sep}`)) throw new Error('publication_workspace_outside_root');
     const env: NodeJS.ProcessEnv = {
       PATH: '/usr/bin:/bin', GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_CONFIG_SYSTEM: '/dev/null', GIT_ATTR_NOSYSTEM: '1',
+      GIT_CONFIG_SYSTEM: '/dev/null', GIT_ATTR_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0',
       GIT_AUTHOR_NAME: 'Autocatalyst', GIT_AUTHOR_EMAIL: 'autocatalyst@localhost',
       GIT_COMMITTER_NAME: 'Autocatalyst', GIT_COMMITTER_EMAIL: 'autocatalyst@localhost'
     };
@@ -197,6 +232,21 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
     return lease ? leasedGit(lease, [...config, ...args], cwd, env, signal) : local(args);
   }
 
+  async function requireIdleGit(input: PublicationWorkspace, retainedMerge = false) {
+    const names = operationMarkers.filter(name => !retainedMerge || name !== 'MERGE_HEAD');
+    const markers = (await git(input, ['rev-parse', ...names.flatMap(marker => ['--git-path', marker])],
+      false, undefined, true)).trimEnd().split('\n');
+    if (markers.length !== names.length) throw new Error('publication_workspace_busy');
+    for (const path of markers) {
+      try {
+        await lstat(resolve(input.workspaceRepoRoot, path));
+        throw new Error('publication_workspace_busy');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
+  }
+
   async function candidate(input: PublicationWorkspace, allowEdits = false): Promise<string> {
     if ((await git(input, ['symbolic-ref', '-q', 'HEAD'])).trim() !== ref(input.branch)) throw new Error('publication_branch_changed');
     const checkedGit = (...args: string[]) => git(input, args, false, undefined, true);
@@ -205,16 +255,7 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
         (await checkedGit('ls-files', '-v', '-z')).split('\0').some(path => /^[a-zS] /u.test(path))) {
       throw new Error('publication_workspace_dirty');
     }
-    const markers = (await checkedGit('rev-parse', ...operationMarkers.flatMap(marker => ['--git-path', marker]))).trimEnd().split('\n');
-    if (markers.length !== operationMarkers.length) throw new Error('publication_workspace_busy');
-    for (const path of markers) {
-      try {
-        await access(resolve(input.workspaceRepoRoot, path));
-        throw new Error('publication_workspace_busy');
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      }
-    }
+    await requireIdleGit(input);
     return sha(await checkedGit('rev-parse', '--verify', 'HEAD^{commit}'));
   }
 
@@ -227,8 +268,9 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
     return sha(head ?? '');
   }
 
-  const integrationLeasePath = async (input: PublicationWorkspace) => resolve(input.workspaceRepoRoot,
-    (await git(input, ['rev-parse', '--git-path', integrationLeaseName])).trim());
+  const leasePath = async (input: PublicationWorkspace, name: string) => resolve(input.workspaceRepoRoot,
+    (await git(input, ['rev-parse', '--git-path', name])).trim());
+  const integrationLeasePath = (input: PublicationWorkspace) => leasePath(input, integrationLeaseName);
   const retained = new Map<string, {
     lease: VerificationLease; source: string; target: string; paths: ReadonlySet<string>; index: string;
   }>();
@@ -300,14 +342,63 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
         return head;
       } catch { return null; }
     },
-    async abortRepairMerge(input, owner) {
+    async prepareRepairCleanup(input, sourceSha) {
+      const ignoredPaths = async () => gitPaths(await git(input, [
+        'ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'
+      ]));
+      if (await readCandidate(input) !== sourceSha) return null;
+      const repo = await realpath(input.workspaceRepoRoot);
+      const previouslyIgnored = await ignoredPaths();
+      return async authorize => {
+        let lease: VerificationLease | undefined;
+        let mutated = false;
+        let clean = false;
+        try {
+          if (!await authorize() || await realpath(input.workspaceRepoRoot) !== repo) return false;
+          lease = VerificationLease.acquire(await integrationLeasePath(input));
+          if (!lease || verificationLeaseHeld(await leasePath(input, verificationLeaseName)) ||
+              await candidate(input, true) !== sourceSha) return false;
+          if (await readCandidate(input) === sourceSha) return await authorize();
+
+          const diff = async (...options: string[]) => gitPaths(await git(input, [
+            'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--no-renames', '--name-only',
+            '-z', ...options, sourceSha, '--'
+          ]));
+          const tracked = [...new Set([...await diff(), ...await diff('--cached')])];
+          const untracked = gitPaths(await git(input, ['ls-files', '--others', '--exclude-standard', '-z']));
+          const paths = [...tracked, ...untracked];
+          const ignoredIndex = new Set(gitPaths(await git(input, ['ls-files', '--cached', '--ignored', '--exclude-standard', '-z'])));
+          if (overlapsPaths(paths, [...previouslyIgnored, ...await ignoredPaths()]) ||
+              (await diff('--cached', '--diff-filter=A')).some(path => ignoredIndex.has(path))) return false;
+          for (const path of paths) if (!await repairFilePath(repo, path)) return false;
+
+          // No reset of HEAD and no recursive/unbounded clean. Git must still
+          // see the listed files as non-ignored at the point of deletion.
+          if (await candidate(input, true) !== sourceSha || !await authorize()) return false;
+          if (untracked.length) {
+            mutated = true;
+            await git(input, ['--literal-pathspecs', 'clean', '-f', '--', ...untracked], false, authorize, false, lease);
+          }
+          if (tracked.length) {
+            mutated = true;
+            await git(input, ['--literal-pathspecs', 'restore', '--source', sourceSha, '--staged', '--worktree', '--', ...tracked],
+              false, authorize, false, lease);
+          }
+          clean = await readCandidate(input) === sourceSha && await authorize();
+          return clean;
+        } catch { return false; }
+        finally { lease?.release((mutated && !clean) || lease.groupIsLive()); }
+      };
+    },
+    async abortRepairMerge(input, owner, authorize) {
       const key = retainedKey(input, owner);
       const merge = retained.get(key);
       if (!merge) return false;
       let restored = false;
       try {
         if (!merge.lease.groupIsLive() && await mergeMatches(input, merge)) {
-          await git(input, ['merge', '--abort'], false, undefined, false, merge.lease);
+          await requireIdleGit(input, true);
+          await git(input, ['merge', '--abort'], false, authorize, false, merge.lease);
           restored = await readCandidate(input) === merge.source;
         }
         return restored;

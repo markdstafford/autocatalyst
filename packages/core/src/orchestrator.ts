@@ -44,7 +44,7 @@ import type {
   TrackedIssue
 } from '@autocatalyst/api-contract';
 
-import { normalizeFailureReasonForPublicSurface } from '@autocatalyst/execution';
+import { normalizeFailureReasonForPublicSurface, RunnerProtocolError } from '@autocatalyst/execution';
 
 import type { CompleteSpecAuthoringOutput, SpecAuthoringServiceDependencies } from './spec-authoring-service.js';
 import { completeSpecAuthoring } from './spec-authoring-service.js';
@@ -1330,7 +1330,7 @@ export class DefaultOrchestrator implements Orchestrator {
     if (verificationSlot(run.currentStep)) return this.#dispatchVerification(source, apply, commit, signal, claimed);
     if (run.currentStep === 'repair') {
       if (!claimed || !laneWiring) throw new StaleDispatchError();
-      return this.#dispatchLaneEdit(source, claimed, laneWiring.engine, apply, commit, signal);
+      return this.#dispatchLaneEdit(source, claimed, laneWiring, apply, commit, commitTransition, signal);
     }
 
 
@@ -2510,9 +2510,11 @@ export class DefaultOrchestrator implements Orchestrator {
 
     if (directive.directive === 'fail') {
       const reason = normalizeFailureReasonForPublicSurface(directive.reason) ?? 'repair_blocked';
-      return stop(reason, !verification?.workspaceHold && (failure !== undefined ||
-        reason === 'repair_rounds_exhausted' || reason === 'repair_no_change'), verification?.workspaceHold === true ||
-        reason === 'repair_workspace_held');
+      const edit = position === 'edit' ? checkpoint as { workspaceHold?: boolean; cleanup?: string } : undefined;
+      const hold = verification?.workspaceHold === true || edit?.workspaceHold === true || reason === 'repair_workspace_held';
+      const retryable = edit ? edit.cleanup === 'restored' : failure !== undefined ||
+        reason === 'repair_rounds_exhausted' || reason === 'repair_no_change';
+      return stop(reason, retryable && !hold, hold);
     }
     if (position === 'finalize' && directive.directive === 'revise' && !directive.refreshPublication) {
       return this.#moveLane(run, { ...common, state: 'awaiting_human', nextStep: 'implementation.human_review',
@@ -2568,8 +2570,8 @@ export class DefaultOrchestrator implements Orchestrator {
     return typeof value === 'string' && fullGitSha.safeParse(value).success ? value : undefined;
   }
 
-  async #dispatchLaneEdit(source: DispatchSource, lane: RepairAttempt, engine: ConvergenceEngine,
-    apply: Orchestrator['applyDirective'], commit: CommitDispatchResult, signal: AbortSignal) {
+  async #dispatchLaneEdit(source: DispatchSource, lane: RepairAttempt, wiring: { store: RepairLaneStore; engine: ConvergenceEngine },
+    apply: Orchestrator['applyDirective'], commit: CommitDispatchResult, commitTransition: CommitDispatchTransition, signal: AbortSignal) {
     const { run, runStep } = source;
     const git = this.#pullRequestOpenDependencies?.publicationGit;
     const binding = await this.#verificationBinding(run).catch(() => null);
@@ -2583,6 +2585,10 @@ export class DefaultOrchestrator implements Orchestrator {
       return apply({ ...args, directive: 'fail', reason: retained ? 'repair_workspace_held' : 'repair_workspace_unavailable' });
     }
     const workspace = lane.evidence.pr ? { ...binding.workspace, base: lane.evidence.pr.base } : binding.workspace;
+    const placement = repairOccurrence(previous);
+    const integrationOwnsCandidate = placement?.laneId === lane.laneId && placement.attempt === lane.ordinal &&
+      placement.position === 'before' && integration.branch === workspace.branch && integration.base === workspace.base &&
+      integration.repository === workspace.repository && (retained ? integration.sourceSha : integration.candidateSha) === lane.candidateSha;
     const mergeOwner = this.#laneMergeOwner(lane);
     const commitEdits = git.commitRepairEdits.bind(git);
     const artifacts = this.#specAuthoringDependencies?.artifacts;
@@ -2601,59 +2607,88 @@ export class DefaultOrchestrator implements Orchestrator {
     const lastFailedPhaseCommand = failedCommand(lane.lastFailure?.evidence);
     let unfinished = retained;
     let candidateSha = lane.candidateSha;
-    const editCheckpoint = (convergence?: JsonValue) => ({
-      kind: 'repair_edit', candidateSha, ...(convergence !== undefined ? { convergence } : {})
-    });
-    const restoredAndClean = async () => {
-      if (unfinished) {
-        const restored = await git.abortRepairMerge?.(workspace, mergeOwner);
-        unfinished = false;
-        if (!restored) return false;
-      }
-      return await git.readCandidate(workspace).catch(() => null) === candidateSha;
+    const stillOwns = async () => {
+      if (signal.aborted || !await this.#dispatchSourceMatches(source)) return false;
+      const current = await wiring.store.active(run.id);
+      return !signal.aborted && current?.laneId === lane.laneId && current.ordinal === lane.ordinal &&
+        current.stepId === runStep.id && current.state === 'claimed' && current.ownerEpoch === lane.ownerEpoch;
     };
+    const checkClean = async () => !await git.workspaceHeld?.(workspace) &&
+      !await this.#verification?.executor.workspaceHeld?.(workspace.workspaceRepoRoot) &&
+      await git.readCandidate(workspace) === candidateSha;
+    const prepareCleanup = () => git.prepareRepairCleanup?.(workspace, candidateSha).catch(() => null);
+    let cleanup: Awaited<ReturnType<typeof prepareCleanup>>;
+    let convergence: JsonValue | undefined;
+    let reason: string | undefined;
+    let rejected = false;
+    let writerDrained = false;
     try {
-      if (!retained && await git.readCandidate(workspace) !== candidateSha) {
-          return await apply({ ...args, directive: 'fail', reason: 'repair_workspace_held', checkpointResult: editCheckpoint() });
-      }
-      const workflow = await this.#requireWorkflow({ kind: 'existing_run', run });
-      const result = await engine.run({ ...args, run, runStep, workflow, stepDefinition: getRunStepDefinition('repair')!,
-        signal, commitResult: commit, stillOwns: () => this.#dispatchSourceMatches(source),
-        workspace: { workspaceRepoRoot: workspace.workspaceRepoRoot, workspaceHandle: workspace.branch },
-        repair: { occurrenceId: runStep.id, evidence: lane.evidence, candidateSha,
-          ...(conflicts ? { conflicts } : {}), ...(lane.lastFailure ? { lastFailure: lane.lastFailure } : {}),
-          ...(failedPhaseCommand ? { failedPhaseCommand } : {}), ...(lastFailedPhaseCommand ? { lastFailedPhaseCommand } : {}) },
-        ...(git.repairReviewDiff ? { readRepairDiff: (head: string) =>
-          git.repairReviewDiff!(workspace, lane.candidateSha!, head) } : {}),
-        commitRepairRound: async (round) => {
-          if (unfinished) {
-            const resolution = await git.completeRepairMerge?.(workspace, mergeOwner, protectedPaths);
-            if (!resolution) throw new Error('repair_resolution_invalid');
-            unfinished = false;
-            candidateSha = resolution;
-            return { commitSha: resolution, changedFileCount: conflicts?.length ?? 0, changedFilePaths: [...(conflicts ?? [])] };
+      if (!await stillOwns()) throw new StaleDispatchError();
+      if (!integrationOwnsCandidate || (!retained && !await checkClean())) {
+        rejected = true;
+      } else {
+        if (!retained) cleanup = await prepareCleanup();
+        const workflow = await this.#requireWorkflow({ kind: 'existing_run', run });
+        const result = await wiring.engine.run({ ...args, run, runStep, workflow, stepDefinition: getRunStepDefinition('repair')!,
+          signal, commitResult: commit, stillOwns,
+          workspace: { workspaceRepoRoot: workspace.workspaceRepoRoot, workspaceHandle: workspace.branch },
+          repair: { occurrenceId: runStep.id, evidence: lane.evidence, candidateSha,
+            ...(conflicts ? { conflicts } : {}), ...(lane.lastFailure ? { lastFailure: lane.lastFailure } : {}),
+            ...(failedPhaseCommand ? { failedPhaseCommand } : {}), ...(lastFailedPhaseCommand ? { lastFailedPhaseCommand } : {}) },
+          ...(git.repairReviewDiff ? { readRepairDiff: (head: string) =>
+            git.repairReviewDiff!(workspace, lane.candidateSha!, head) } : {}),
+          commitRepairRound: async (round) => {
+            if (!await stillOwns()) throw new StaleDispatchError();
+            if (unfinished) {
+              const resolution = await git.completeRepairMerge?.(workspace, mergeOwner, protectedPaths);
+              if (!resolution) throw new Error('repair_resolution_invalid');
+              unfinished = false;
+              candidateSha = resolution;
+              cleanup = await prepareCleanup();
+              return { commitSha: resolution, changedFileCount: conflicts?.length ?? 0, changedFilePaths: [...(conflicts ?? [])] };
+            }
+            const committed = await commitEdits(workspace, candidateSha, round, protectedPaths, conflicts);
+            candidateSha = committed.commitSha ?? candidateSha;
+            cleanup = await prepareCleanup();
+            return committed;
           }
-          const committed = await commitEdits(workspace, candidateSha, round, protectedPaths, conflicts);
-          candidateSha = committed.commitSha ?? candidateSha;
-          return committed;
-        }
-      });
-      if (result.cancelled || signal.aborted) throw new StaleDispatchError();
-      const checkpointResult = editCheckpoint(result.checkpointResult as unknown as JsonValue);
-      if (!await restoredAndClean()) {
-        return await apply({ ...args, directive: 'fail', reason: 'repair_workspace_held', checkpointResult });
+        });
+        if (result.cancelled || signal.aborted) throw new StaleDispatchError();
+        writerDrained = true;
+        convergence = result.checkpointResult as unknown as JsonValue;
+        rejected = result.workResult.directive !== 'advance';
+        reason = result.workResult.directive === 'needs_input' ? 'repair_rounds_exhausted'
+          : result.workResult.directive === 'fail' ? normalizeFailureReasonForPublicSurface(result.workResult.reason) : undefined;
       }
-      if (result.workResult.directive !== 'advance') return await apply({ ...args, directive: 'fail',
-        reason: result.workResult.directive === 'needs_input' ? 'repair_rounds_exhausted'
-          : result.workResult.directive === 'fail' ? result.workResult.reason ?? 'repair_execution_failed' : 'repair_execution_failed',
-        checkpointResult });
-      return await apply({ ...args, directive: 'advance', checkpointResult });
     } catch (cause) {
-      const clean = await restoredAndClean().catch(() => false);
-      if (signal.aborted || !await this.#dispatchSourceMatches(source)) throw cause;
-      return apply({ ...args, directive: 'fail', reason: clean ? 'repair_execution_failed' : 'repair_workspace_held',
-        checkpointResult: editCheckpoint() });
+      if (cause instanceof StaleDispatchError || !await stillOwns()) throw new StaleDispatchError();
+      rejected = true;
+      reason = cause instanceof RunnerProtocolError && cause.code === 'runner_close_failed'
+        ? cause.code : cause == null ? undefined : safeFailureReasonFromError(cause);
     }
+    return commitTransition(async applyLocked => {
+      if (!await stillOwns()) throw new StaleDispatchError();
+      const clean = writerDrained && await (async () => {
+        if (rejected) {
+          if (reason === 'repair_workspace_held' ||
+              await this.#verification?.executor.workspaceHeld?.(workspace.workspaceRepoRoot)) return false;
+          const restored = unfinished ? await git.abortRepairMerge?.(workspace, mergeOwner, stillOwns)
+            : await cleanup?.(stillOwns);
+          if (!restored) return false;
+        }
+        return (rejected || !unfinished) && await checkClean();
+      })().catch(() => false);
+      if (!await stillOwns()) throw new StaleDispatchError();
+      const failureReason = reason ?? (clean ? 'repair_execution_failed' : 'repair_workspace_held');
+      const checkpointResult = {
+        kind: 'repair_edit', candidateSha, ...(convergence !== undefined ? { convergence } : {}),
+        ...(rejected || !clean ? {
+          reason: failureReason, ...(clean ? { cleanup: 'restored' } : { workspaceHold: true })
+        } : {})
+      };
+      return applyLocked({ ...args, expectedStepId: runStep.id, checkpointResult,
+        ...(rejected || !clean ? { directive: 'fail', reason: failureReason } : { directive: 'advance' }) });
+    });
   }
 
   #repairClock() { return (this.#clock ?? (() => new Date().toISOString()))(); }

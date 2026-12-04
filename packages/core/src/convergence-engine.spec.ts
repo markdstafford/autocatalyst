@@ -487,6 +487,64 @@ function reviewerResultDispatch(round: number, result: ReviewerResult): Scripted
 }
 
 describe('createConvergenceEngine', () => {
+  const repairInput = {
+    runId: fakeRun.id, tenant: fakeRun.tenant, run: { ...fakeRun, currentStep: 'repair' },
+    runStep: { ...fakeRunStep, step: 'repair' }, stepDefinition: { ...stepDefBoth, id: 'repair' as const },
+    workflow: fakeWorkflow
+  };
+  const repairTurn = {
+    occurrenceId: fakeRunStep.id, candidateSha: 'a'.repeat(40)
+  };
+  const fixed = (feedbackId: string): FindingDisposition => ({ feedbackId, disposition: 'fixed', summary: 'Fixed it.' });
+
+  it.each([
+    { name: 'unknown id', dispositions: [fixed(fakeRunStep.id)], reason: 'disposition_invalid' },
+    { name: 'duplicate id', dispositions: [fixed('human-1'), fixed('human-1')], reason: 'disposition_invalid' },
+    { name: 'omitted id', dispositions: [], reason: 'disposition_missing' }
+  ])('rejects $name in a first-round human batch', async ({ dispositions, reason }) => {
+    const dispatcher = new ScriptedDispatcher([implResultAdvance(1, dispositions)]);
+    const git = new StubGit();
+    const engine = createConvergenceEngine({
+      dispatcher, git, feedback: new InMemoryFeedbackRepo(), runSteps: new StubRunStepRepo(), routing: makeRouting(true)
+    });
+    const out = await engine.run({ ...repairInput, repair: { ...repairTurn, evidence: {
+      cause: { kind: 'human_feedback', items: [{ id: 'human-1', title: 'Label', body: 'Change the label.' }] }
+    } } });
+    expect(out.workResult).toEqual({ directive: 'fail', reason });
+    expect(dispatcher.calls[0]?.reviewContext?.requiredDispositions?.map(item => item.feedbackId)).toEqual(['human-1']);
+    expect(dispatcher.calls).toHaveLength(1);
+    expect(git.commits).toEqual([]);
+  });
+
+  it('still rejects a structurally invalid first-round disposition on a non-human repair', async () => {
+    const dispatcher = new ScriptedDispatcher([
+      implResultAdvance(1, [{ feedbackId: fakeRunStep.id, disposition: 'fixed', summary: '' }])
+    ]);
+    const git = new StubGit();
+    const engine = createConvergenceEngine({
+      dispatcher, git, feedback: new InMemoryFeedbackRepo(), runSteps: new StubRunStepRepo(), routing: makeRouting(true)
+    });
+    const out = await engine.run({ ...repairInput, repair: { ...repairTurn, evidence: {
+      cause: { kind: 'pr_conflict', targetSha: 'b'.repeat(40) }
+    } } });
+    expect(out.workResult).toEqual({ directive: 'fail', reason: 'disposition_invalid' });
+    expect(git.commits).toEqual([]);
+  });
+
+  it.each(['ordinary build', 'legacy CI repair'])('leaves %s dispositions unchanged', async scenario => {
+    const dispositions = [fixed(fakeRunStep.id)];
+    const engine = createConvergenceEngine({
+      dispatcher: new ScriptedDispatcher([implResultAdvance(1, dispositions), reviewerResultDispatch(1, { status: 'satisfied' })]),
+      git: new StubGit(), feedback: new InMemoryFeedbackRepo(), runSteps: new StubRunStepRepo(), routing: makeRouting(true)
+    });
+    const out = await engine.run({
+      ...repairInput, run: fakeRun, runStep: fakeRunStep, stepDefinition: stepDefBoth,
+      ...(scenario === 'legacy CI repair' ? { ciRepair: { failedHead: repairTurn.candidateSha, failures: [] } } : {})
+    });
+    expect(out.workResult.directive).toBe('advance');
+    expect(out.checkpointResult?.rounds[0]?.dispositions).toEqual(dispositions);
+  });
+
   it('rejects when step lacks both implementer and reviewer roles', async () => {
     const engine = createConvergenceEngine({
       dispatcher: new ScriptedDispatcher([]),

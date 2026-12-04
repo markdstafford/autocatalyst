@@ -390,6 +390,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
             eventsStore,
             events: tapped,
             ...(privateResult ? { privateSpecResult: true } : {}),
+            ...(repair ? { sharedRepair: true } : {}),
             runId: input.runId,
             tenant: input.tenant
           });
