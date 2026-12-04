@@ -152,6 +152,9 @@ export function createReviewedExecutionDispatcher(
           ...(result.modelPrincipal ? { modelPrincipal: result.modelPrincipal } : {}) };
         checkpointResult = result.checkpointResult;
       } catch (error) {
+        // The shared repair lane must hold the workspace when the runner
+        // escapes without a drained result. Do not turn that into a clean failure.
+        if (input.repair) throw error;
         // Sanitize unexpected throws through the existing failure path.
         const reason = safeFailureReasonFromError(error) ?? 'runner_failed_before_terminal_result';
         return {

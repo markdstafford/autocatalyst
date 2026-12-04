@@ -33,6 +33,15 @@
   steps can dispatch; a dead claimed writer without a verified push receipt must be inspected.
   The Git commit from one repair round is the next round’s candidate, even if verification or
   the runner fails later.
+- A first-round non-human repair with no required feedback returns an empty dispositions array;
+  well-formed unsolicited entries are discarded, never settled. Human batches and carried-forward
+  findings still require valid dispositions.
+- A failed edit records its safe reason independently of any workspace hold. If the writer
+  drained and the current claim still owns the exact candidate, the host aborts its retained
+  merge or restores only affected tracked and new non-ignored paths under its Git lease.
+  A verified clean candidate permits another attempt under the same lane cap and CI slot.
+  Earlier host commits, ignored files, and scratch are preserved; ambiguous custody or cleanup
+  stays held for inspection.
 - Explicit admission drives the whole lane even when ordinary auto-dispatch is disabled.
   Continuations keep this behavior via the durable repair marker when the dispatch reservation
   hands off to the next occurrence. Unmarked successors still follow the ordinary dispatch mode.

@@ -69,6 +69,19 @@ describe('consumeRunnerEvents — fail reason normalization', () => {
   });
 });
 
+it('keeps raw shared repair results out of public activity until the lane accepts them', async () => {
+  const eventsStore = new InMemoryRetainedRunEventStore();
+  const rawResult = { dispositions: [{ feedbackId: 'repair-step-id', disposition: 'fixed', summary: 'Repaired.' }] };
+  const out = await consumeRunnerEvents({
+    runId, tenant, eventsStore, sharedRepair: true,
+    events: (async function* () { yield makeTerminalEvent('advance', { result: rawResult }); })()
+  });
+  expect(out.workResult).toEqual({ directive: 'advance', result: rawResult });
+  const replay = await eventsStore.replayAfter({ runId, tenant, replay: 'retained' });
+  expect(replay).toMatchObject({ status: 'ok', events: [{ result: { directive: 'advance' } }] });
+  expect(JSON.stringify(replay)).not.toContain('repair-step-id');
+});
+
 it('exposes content-free spec activity without publishing private scratch content or result bytes', async () => {
   const store = new InMemoryRetainedRunEventStore();
   const scope = { runId, tenant };

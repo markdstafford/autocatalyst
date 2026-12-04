@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { JsonValue } from '@autocatalyst/api-contract';
 import type { ExecutionRunUnitOfWork, RunWorkInput, RunWorkResult } from '@autocatalyst/core';
 import type { RunRoleWorkInput } from '@autocatalyst/core';
-import { ClassifiedProviderFailureError } from '@autocatalyst/execution';
+import { ClassifiedProviderFailureError, RunnerProtocolError } from '@autocatalyst/execution';
 
 import { createReviewedExecutionDispatcher } from './reviewed-execution-dispatcher.js';
 
@@ -57,6 +57,17 @@ function makeMockUnitOfWork(
 // ---------------------------------------------------------------------------
 
 describe('createReviewedExecutionDispatcher', () => {
+  it('does not turn an unconfirmed shared repair writer into an ordinary fail result', async () => {
+    const error = new RunnerProtocolError('runner_close_failed', 'Runner did not close.');
+    const uow = { ...makeMockUnitOfWork(), runWithCheckpoint: vi.fn().mockRejectedValue(error) };
+    const dispatcher = createReviewedExecutionDispatcher({ unitOfWork: uow });
+    await expect(dispatcher.runRole(makeRoleInput('implementer', 1, {
+      repair: { occurrenceId: 'step-1', candidateSha: 'a'.repeat(40), evidence: {
+        cause: { kind: 'pr_conflict', targetSha: 'b'.repeat(40) }
+      } }
+    }))).rejects.toBe(error);
+  });
+
   describe('implementer dispatch', () => {
     it('calls runWithCheckpoint on the underlying unit of work', async () => {
       const uow = makeMockUnitOfWork({ directive: 'advance' });

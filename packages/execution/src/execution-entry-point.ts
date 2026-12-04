@@ -250,10 +250,13 @@ async function* executeAttempt(
     try {
       await abortable(signal, close);
     } catch {
-      if (streamError === undefined && rawTerminal !== undefined) {
+      // Repair may discard edits and retry after a failed turn. Do not present
+      // a stream failure as a drained writer if closing that runner also failed.
+      const repair = input.context.run.currentStep === 'repair';
+      if (repair || (streamError === undefined && rawTerminal !== undefined)) {
         closeProtocolError = new RunnerProtocolError(
           'runner_close_failed',
-          'Runner close failed after successful stream completion.'
+          repair ? 'Runner close failed.' : 'Runner close failed after successful stream completion.'
         );
       }
     }

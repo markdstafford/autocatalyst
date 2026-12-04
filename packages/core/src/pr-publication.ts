@@ -36,7 +36,10 @@ export interface PublicationGitPort {
   completeRepairMerge?(input: PublicationWorkspace, owner: string, protectedPaths?: readonly string[]): Promise<string | null>;
   commitRepairEdits?(input: PublicationWorkspace, sourceSha: string, round: number,
     protectedPaths: readonly string[], allowedPaths?: readonly string[]): Promise<import('./run-workspace-git.js').RunWorkspaceCommitResult>;
-  abortRepairMerge?(input: PublicationWorkspace, owner: string): Promise<boolean>;
+  /** Capture a clean round baseline. The returned cleanup may run only after the writer drains. */
+  prepareRepairCleanup?(input: PublicationWorkspace, sourceSha: string):
+    Promise<((authorize: () => Promise<boolean>) => Promise<boolean>) | null>;
+  abortRepairMerge?(input: PublicationWorkspace, owner: string, authorize?: () => Promise<boolean>): Promise<boolean>;
   workspaceHeld?(input: PublicationWorkspace): Promise<boolean>;
   validateResolution?(input: PublicationWorkspace, source: string, target: string): Promise<string | null>;
   isAncestor?(input: PublicationWorkspace, ancestor: string, candidate: string): Promise<boolean>;
