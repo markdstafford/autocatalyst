@@ -2,7 +2,6 @@ import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 
 import { expect, it, vi } from 'vitest';
 
@@ -10,19 +9,21 @@ import { claudeAgentAdapterId, claudeProviderKind, createClaudeAgentAdapter } fr
 import { codexAgentAdapterId, codexProviderKind, createCodexAgentAdapter } from '@autocatalyst/codex-agent-adapter';
 import { buildProviderAdapterKey, hardcodedDevelopmentPrincipal, type ControlPlaneService } from '@autocatalyst/core';
 import type { AgentProviderSessionInput } from '@autocatalyst/execution';
-import { createDrizzleDomainRepositories, createSqliteDatabase, DrizzleConversationIngressRepository, migrateSqliteDatabase } from '@autocatalyst/persistence';
+import { asInternalSqliteDatabase, createDrizzleDomainRepositories, createSqliteDatabase,
+  DrizzleConfigurationRecordRepository, DrizzleConversationIngressRepository, migrateSqliteDatabase, SqliteSecretStore } from '@autocatalyst/persistence';
 
 import { createControlPlaneServer } from './server.js';
 
 const principal = hardcodedDevelopmentPrincipal;
 const tenant = principal.tenantId;
 const bearerToken = 'sandbox-dispatch-token';
+const masterSecret = 'sandbox-dispatch-master';
 const headers = { authorization: `Bearer ${bearerToken}` };
 const agentSandbox = { network: 'registries', allowLocalBinding: true } as const;
 const noOptIn = { network: 'off', allowLocalBinding: false };
 const sentinel = 'never-log-stored-setting-bytes';
 
-async function seedRun(databasePath: string, corrupt: boolean, upstream: string) {
+async function seedRun(databasePath: string, corrupt: boolean, upstream: string, providerKind: string, adapterId: string) {
   const db = createSqliteDatabase({ path: databasePath });
   try {
     await migrateSqliteDatabase(db);
@@ -34,10 +35,8 @@ async function seedRun(databasePath: string, corrupt: boolean, upstream: string)
       issueTrackerSetting: null, codeHostSetting: null, credentialRefs: [], agentSandbox
     });
     if (corrupt) {
-      const sql = new DatabaseSync(databasePath);
-      try {
-        sql.prepare('UPDATE projects SET agent_sandbox_json = ? WHERE id = ?').run(`{"${sentinel}":`, project.id);
-      } finally { sql.close(); }
+      asInternalSqliteDatabase(db).client.prepare('UPDATE projects SET agent_sandbox_json = ? WHERE id = ?')
+        .run(`{"${sentinel}":`, project.id);
     }
     const { run } = await new DrizzleConversationIngressRepository(db).createConversationTopicMessageAndRun({
       conversation: { owner, tenant, projectId: project.id, identity: 'sandbox-test', activeTopicId: null },
@@ -46,6 +45,21 @@ async function seedRun(databasePath: string, corrupt: boolean, upstream: string)
       runStep: { phase: 'implementation', step: 'implementation.build', role: 'none',
         startedAt: new Date().toISOString(), endedAt: null, durationMs: null }
     });
+    // Provider composition reads persisted settings at boot. Seed them with
+    // the run so we don't boot a second control plane just to arrange the fixture.
+    const secretStore = new SqliteSecretStore(db);
+    await secretStore.unlock(masterSecret);
+    const { handle } = await secretStore.createSecret({ value: sentinel });
+    const config = new DrizzleConfigurationRecordRepository(db);
+    const entries = [];
+    for (const [role, model] of [['implementer', 'implementation-fixture'], ['reviewer', 'review-fixture']] as const) {
+      const { id: profileId } = await config.create({
+        tenant, kind: 'provider_profile', providerKind, adapterId,
+        settings: { profileName: model, credentialSecretHandle: handle, model: { provider: providerKind, model }, endpoint: {} }
+      });
+      entries.push({ id: role, route: { mode: 'agent', step: 'implementation.build', role }, profileId });
+    }
+    await config.create({ tenant, kind: 'model_routing_table', settings: { active: true, entries } });
     return { runId: run.id, projectId: project.id };
   } finally { db.close(); }
 }
@@ -60,7 +74,7 @@ it.each([
   const clone = join(workspaceRoots.reposRoot, 'test', 'demo');
   const upstream = join(root, 'upstream.git');
   const git = (...args: string[]) => execFileSync('git', ['-C', clone, ...args], { stdio: 'pipe' });
-  const options = { databasePath, workspaceRoots, bearerToken, masterSecret: 'sandbox-dispatch-master',
+  const options = { databasePath, workspaceRoots, bearerToken, masterSecret,
     autoDispatch: { enabled: false } };
   try {
     await mkdir(clone, { recursive: true });
@@ -68,34 +82,11 @@ it.each([
     git('init', '--initial-branch=main');
     git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '--allow-empty', '-m', 'fixture');
     git('clone', '--bare', '.', upstream);
-    git('remote', 'add', 'origin', upstream);
-    git('fetch', 'origin');
-    git('remote', 'set-head', 'origin', 'main');
-    const { runId, projectId } = await seedRun(databasePath, corrupt, upstream);
+    git('remote', 'add', '-m', 'main', 'origin', upstream); // The production workspace provisioner fetches it.
     const codex = provider === 'Codex';
     const providerKind = codex ? codexProviderKind : claudeProviderKind;
     const adapterId = codex ? codexAgentAdapterId : claudeAgentAdapterId;
-    const bootstrap = await createControlPlaneServer(options);
-    try {
-      const secret = await bootstrap.inject({ method: 'POST', url: '/v1/secrets', headers, payload: { value: sentinel } });
-      expect(secret.statusCode).toBe(201);
-      const profileIds: string[] = [];
-      for (const model of ['implementation-fixture', 'review-fixture']) {
-        const profile = await bootstrap.inject({ method: 'POST', url: '/v1/configuration-records', headers, payload: {
-          kind: 'provider_profile', providerKind, adapterId, settings: { profileName: model,
-            credentialSecretHandle: secret.json().handle, model: { provider: providerKind, model },
-            endpoint: {} }
-        } });
-        expect(profile.statusCode, profile.body).toBe(201);
-        profileIds.push(profile.json().id);
-      }
-      const routes = await bootstrap.inject({ method: 'POST', url: '/v1/configuration-records', headers, payload: {
-        kind: 'model_routing_table', settings: { active: true, entries: ['implementer', 'reviewer'].map((role, index) => ({
-          id: role, route: { mode: 'agent', step: 'implementation.build', role }, profileId: profileIds[index]
-        })) }
-      } });
-      expect(routes.statusCode, routes.body).toBe(201);
-    } finally { await bootstrap.close(); }
+    const { runId, projectId } = await seedRun(databasePath, corrupt, upstream, providerKind, adapterId);
 
     const logs: Record<string, unknown>[] = [];
     const nativeLaunch = vi.fn(() => { throw new Error('Unplanned native tool submission'); });

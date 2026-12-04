@@ -669,7 +669,10 @@ export class DefaultOrchestrator implements Orchestrator {
 
     let launch: DispatchReservation | undefined;
     const admit = async (result: DispatchSource, force = false) => {
-      if (this.#shuttingDown || (!force && !this.#autoDispatchEnabled) || result.run.terminal || !this.#shouldAutoDispatch(result.run)) return;
+      // The lane is already admitted, even on a server that uses manual ticks
+      // for ordinary workflow steps. Keep driving its marked occurrences.
+      if (this.#shuttingDown || (!force && !this.#autoDispatchEnabled && !repairOccurrence(result.runStep)) ||
+          result.run.terminal || !this.#shouldAutoDispatch(result.run)) return;
       const occupied = this.#dispatchReservations.get(key);
       if (occupied !== undefined) {
         occupied.continuation = result;
@@ -890,7 +893,9 @@ export class DefaultOrchestrator implements Orchestrator {
     const lanes = this.#pullRequestOpenDependencies?.repairLane;
     if (lanes) {
       const active = await lanes.store.active(existing.id);
-      const occurrence = source?.runStep ?? await this.#openRunStep(existing);
+      const canAdmitLocalRepair = input.origin === 'system' && input.directive === 'fail' &&
+        input.expectedStepId !== undefined && this.#verification && verificationSlot(fromStep);
+      const occurrence = source?.runStep ?? (active || canAdmitLocalRepair ? await this.#openRunStep(existing) : null);
       if (active) {
         if (!occurrence || occurrence.id !== active.stepId || (input.expectedStepId && input.expectedStepId !== occurrence.id)) {
           throw new StaleDispatchError();
@@ -931,8 +936,7 @@ export class DefaultOrchestrator implements Orchestrator {
         }
         return this.#settleLane(existing, occurrence, active, input);
       }
-      if (occurrence && input.origin === 'system' && input.directive === 'fail' && this.#verification &&
-          input.expectedStepId === occurrence.id && !repairOccurrence(occurrence)) {
+      if (canAdmitLocalRepair && occurrence && input.expectedStepId === occurrence.id && !repairOccurrence(occurrence)) {
         const handoff = repairHandoff({ ...occurrence, endedAt: this.#repairClock(), checkpointResult: input.checkpointResult ?? null });
         if (handoff && (handoff.trigger === 'verification_failed' || handoff.cleanup === 'restored')) {
           const continuation = repairReturn(handoff);

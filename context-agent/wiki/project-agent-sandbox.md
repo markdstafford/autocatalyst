@@ -140,3 +140,8 @@ and subscription profiles can launch different Claude runtimes; don't transfer p
 The checked-in `drizzle/meta` snapshots predate manual migrations 0005–0018. Generating against them
 proposes unrelated re-creation statements; 0019 follows the recent manual migration pattern
 with one ALTER TABLE and a strictly newer journal timestamp.
+
+The dispatch integration fixture seeds the run, provider routes, and encrypted credential in
+one database setup; it does not boot a server just to arrange those records or fetch the local
+remote before the production provisioner does. Keep the real dispatch and restart assertions
+under the normal test timeout.

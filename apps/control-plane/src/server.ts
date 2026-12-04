@@ -2066,7 +2066,9 @@ export async function createControlPlaneServer(
           ...(accessMode ? { accessMode } : {})
         });
         if (workInput.publicationReview) publicationReviews.set(context, workInput.publicationReview);
-        if (roleInput.reviewedOccurrence && roleInput.route) pinnedReviewedRoutes.set(context, roleInput.route as ModelRoutingResolution);
+        if ((roleInput.reviewedOccurrence || roleInput.repair) && roleInput.route) {
+          pinnedReviewedRoutes.set(context, roleInput.route as ModelRoutingResolution);
+        }
         if (roleInput.reviewedOccurrence) {
           const storedFeedback = await domainRepos.feedback.listByRun(workInput.runId).catch(() => []);
           const open = new Set(storedFeedback.filter(item => item.tenant === workInput.tenant && item.status === 'open').map(item => item.id));
@@ -2591,10 +2593,6 @@ export async function createControlPlaneServer(
     const reconcileRoots = options.workspaceRoots;
     const twoRootWorkKinds = new Set(['feature', 'enhancement', 'bug', 'chore']);
     const buildReconcileProvisionRequest = async (run: Run): Promise<ProvisionWorkspaceRequest | null> => {
-      if (await docsStore.pending({ runId: run.id, tenant: run.tenant })) return null;
-      const repairs = await repairRepository.listByRun(run.id, run.tenant);
-      if (repairs.some(row => row.workspaceHold || row.currentStepId !== null)) return null;
-      if (await repairLaneRepository.active(run.id) || await repairLaneRepository.held(run.id)) return null;
       if (!twoRootWorkKinds.has(run.workKind)) {
         return null;
       }
@@ -2606,6 +2604,11 @@ export async function createControlPlaneServer(
       if (workspaceMetadata === null) {
         return null;
       }
+      // Without a recorded workspace there is nothing to recover or fence.
+      if (await docsStore.pending({ runId: run.id, tenant: run.tenant })) return null;
+      const repairs = await repairRepository.listByRun(run.id, run.tenant);
+      if (repairs.some(row => row.workspaceHold || row.currentStepId !== null)) return null;
+      if (await repairLaneRepository.active(run.id) || await repairLaneRepository.held(run.id)) return null;
       const topic = await domainRepos.topics.findById(run.topicId);
       if (topic === null || topic.tenant !== run.tenant) {
         return null;

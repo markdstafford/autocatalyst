@@ -33,3 +33,10 @@
   steps can dispatch; a dead claimed writer without a verified push receipt must be inspected.
   The Git commit from one repair round is the next round’s candidate, even if verification or
   the runner fails later.
+- Explicit admission drives the whole lane even when ordinary auto-dispatch is disabled.
+  Continuations keep this behavior via the durable repair marker when the dispatch reservation
+  hands off to the next occurrence. Unmarked successors still follow the ordinary dispatch mode.
+- Repair uses the resolved repair-role profile but does not adopt live build conversation custody.
+  It uses fresh session IDs in result filenames so a provider retry cannot reuse a prior file.
+  The composed Codex wire test in `integration.spec.ts` proves separate role results and sessions,
+  an exact verification receipt, and one new confirmed review gate on the same PR.
