@@ -8,7 +8,7 @@ const metadata = { key: z.string().min(1).max(550), timestamp: z.string().dateti
 export const prCiCoverageSchema = z.enum(['enabled', 'ticker_disabled', 'tenant_not_covered']);
 
 export const requiredCheckEvidenceSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('check_run'), id: label, name: label, conclusion: z.enum(['failure', 'timed_out', 'action_required']) }).strict(),
+  z.object({ kind: z.literal('check_run'), id: label, name: label, conclusion: z.enum(['failure', 'timed_out', 'action_required', 'startup_failure']) }).strict(),
   z.object({ kind: z.literal('legacy_status'), id: label, name: label, conclusion: z.enum(['failure', 'error']) }).strict()
 ]);
 
@@ -44,8 +44,26 @@ export const docsActivitySchema = z.object({
 }).strict();
 export type DocsActivity = z.infer<typeof docsActivitySchema>;
 
+export const repairCauseCodeSchema = z.enum(['verification_failed','merge_conflict','ci_failure','pr_conflict','human_feedback']);
+const repairScope = { laneId: z.string().uuid(), attempt: z.number().int().positive(), cap: z.number().int().positive() };
 export const runSystemActivitySchema = z.union([
   docsActivitySchema,
+  z.object({ ...metadata, kind: z.literal('repair_observation_health'),
+    status: z.enum(['unavailable','external_head']) }).strict(),
+  z.object({ ...metadata, kind: z.literal('repair_trigger'), cause: repairCauseCodeSchema,
+    code: z.enum(['repair_queued','repair_disabled','repair_budget_exhausted']),
+    laneId: z.string().uuid().optional(), headSha: sha.optional(), targetSha: sha.optional(),
+    checks: z.array(requiredCheckEvidenceSchema).max(20).optional(),
+    limit: z.number().int().nonnegative().optional(), used: z.number().int().nonnegative().optional()
+  }).strict(),
+  z.object({ ...metadata, kind: z.literal('repair_attempt'), ...repairScope,
+    state: z.enum(['queued','claimed','awaiting_human','publishing','failed','succeeded','stopped','superseded']),
+    reason: label.optional(), lastReason: label.optional(), candidateSha: sha.optional(), workspaceHold: z.boolean(),
+    verificationStepId: z.string().min(1).optional()
+  }).strict(),
+  z.object({ ...metadata, kind: z.literal('repair_round'), ...repairScope, round: z.number().int().positive(),
+    outcome: z.enum(['continue','converged','max_rounds','oscillation']), commitSha: sha.optional()
+  }).strict(),
   verificationActivitySchema,
   z.object({ ...metadata, kind: z.literal('integration'), code: integrationActivityCode, ...integration }).strict(),
   z.object({ ...metadata, kind: z.literal('ci_decision'), code: z.enum(['repair_queued', 'repair_disabled', 'repair_budget_exhausted', 'repair_unverified_provenance']), ...ci }).strict(),

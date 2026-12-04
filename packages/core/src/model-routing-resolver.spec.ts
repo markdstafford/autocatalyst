@@ -1031,3 +1031,22 @@ describe('externally authenticated model routes', () => {
     expect(validate).not.toHaveBeenCalled();
   });
 });
+
+it('selects independent repair role skills before using compatible build model defaults', async () => {
+  const routing = createModelRoutingResolver({
+    ...makeDefaultOptions(),
+    configuration: makeReader([claudeProfile, openaiProfile, {
+      ...routingTable, kind: 'model_routing_table', settings: { active: true, entries: [
+        { id: 'repair-reviewer', route: { mode: 'agent', step: 'repair', role: 'reviewer' },
+          profileId: openaiProfile.id, skillRefs: ['mm:writing-guidelines'] },
+        { id: 'build-implementer', route: { mode: 'agent', step: 'implementation.build', role: 'implementer' },
+          profileId: claudeProfile.id, skillRefs: ['mm:planning'] }
+      ] }
+    }])
+  });
+  const resolved = await routing.resolveDistinctAgentRoutes({ tenant: 'tenant_a', step: 'repair', roles: ['implementer', 'reviewer'] });
+  expect(resolved.step).toBe('repair');
+  expect(resolved.resolutionsByRole['reviewer']).toMatchObject({ routeId: 'repair-reviewer', skillRefs: ['mm:writing-guidelines'] });
+  expect(resolved.resolutionsByRole['implementer']).toMatchObject({ routeId: 'build-implementer' });
+  expect(resolved.resolutionsByRole['implementer']).not.toHaveProperty('skillRefs');
+});

@@ -214,6 +214,9 @@ export interface ConvergenceEngineInput {
   readonly humanGuidance?: string;
   readonly recoveryDiagnostics?: string;
   readonly verificationRework?: { readonly branch: string; readonly sourceSha: string };
+  readonly repair?: import('./reviewed-role-dispatcher.js').RunRoleWorkInput['repair'];
+  readonly readRepairDiff?: (candidateSha: string) => Promise<string>;
+  readonly commitRepairRound?: (round: number) => ReturnType<RunWorkspaceGitPort['commitFiles']>;
   readonly ciRepair?: import('./reviewed-role-dispatcher.js').RepairTurnEvidence;
   readonly priorCheckpoint?: ConvergenceCheckpoint;
   /** Host-derived settlement evidence from answered build escalation pauses, not prompt history. */
@@ -266,7 +269,7 @@ function declinedSignaturesFromDispositions(
   return out;
 }
 
-function findingContextFromFeedback(feedback: Feedback, finding: ReviewerFinding): ReviewerFindingContext {
+function findingContextFromFeedback(feedback: Pick<Feedback, 'id'>, finding: ReviewerFinding): ReviewerFindingContext {
   return {
     feedbackId: feedback.id,
     title: finding.title,
@@ -329,7 +332,12 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
           };
 
     // Load open implementation feedback from human revisions to seed round 1 context.
-    if (feedbackLifecycleDeps !== undefined) {
+    const humanItems = input.repair?.evidence.cause.kind === 'human_feedback' ? input.repair.evidence.cause.items : [];
+    if (input.repair) {
+      lastBlockingFindingContexts = humanItems.map(item => ({
+        feedbackId: item.id, title: item.title, body: item.body, severity: 'blocker'
+      }));
+    } else if (feedbackLifecycleDeps !== undefined) {
       const openHumanFeedback = await options.feedback.listByRun(input.runId);
       const openImpl = openHumanFeedback.filter(
         fb => fb.target === 'implementation' && fb.status === 'open'
@@ -345,6 +353,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
     }
 
     let humanGuidance: string | undefined = input.humanGuidance;
+    let repairEvidence = input.repair;
 
     for (let roundNumber = 1; roundNumber <= maxRounds; roundNumber++) {
       if (await stopConvergenceRound(input, roundNumber > 1, options.readRun)) return cancelledConvergence;
@@ -378,6 +387,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
         role: 'implementer',
         ...(input.signal ? { signal: input.signal } : {}),
         ...(input.ciRepair !== undefined ? { ciRepair: input.ciRepair } : {}),
+        ...(repairEvidence ? { repair: repairEvidence } : {}),
         round: roundNumber,
         reviewContext: implReviewContext,
         toolPolicyMode: 'write',
@@ -451,7 +461,17 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
       }
 
       // In later rounds, require a disposition for every carried-forward blocking finding.
-      if (roundNumber > 1 && lastBlockingFindingContexts.length > 0) {
+      if (input.repair) {
+        const allowed = new Set([...humanItems.map(item => item.id), ...findingsByFeedbackId.keys()]);
+        const ids = new Set(implDispositions.map(disposition => disposition.feedbackId));
+        if (ids.size !== implDispositions.length || implDispositions.some(disposition => !allowed.has(disposition.feedbackId) ||
+            !(disposition.disposition === 'fixed' ? disposition.summary : disposition.reason).trim())) {
+          return { workResult: { directive: 'fail', reason: 'disposition_invalid' },
+            checkpointResult: buildCheckpoint({ step: input.stepDefinition.id, maxRounds, routes, rounds,
+              outcome: 'max_rounds', openFeedbackIds: [], lastImplementerLastPosition, lastReviewerLastPosition }) };
+        }
+      }
+      if ((roundNumber > 1 || input.repair) && lastBlockingFindingContexts.length > 0) {
         const disposedFeedbackIds = new Set(implDispositions.map(d => d.feedbackId));
         const missing = lastBlockingFindingContexts.filter(c => !disposedFeedbackIds.has(c.feedbackId));
         if (missing.length > 0) {
@@ -478,7 +498,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
 
       // 2) Commit implementer's changes BEFORE reviewer runs.
       const commitMessage = `convergence(${input.stepDefinition.id}): round ${roundNumber} implementer`;
-      const commitResult = await commitConvergenceEffect(input.commitResult, () => options.git.commitFiles({
+      const commitResult = await commitConvergenceEffect(input.commitResult, () => input.commitRepairRound ? input.commitRepairRound(roundNumber) : options.git.commitFiles({
         runId: input.runId,
         workspaceRepoRoot: input.workspace?.workspaceRepoRoot ?? '',
         message: commitMessage,
@@ -486,6 +506,12 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
       })) ?? { commitSha: null, changedFileCount: 0, changedFilePaths: [] };
 
       // 3) Reviewer (read-only).
+      if (input.repair && repairEvidence) {
+        const candidateSha = commitResult.commitSha ?? repairEvidence.candidateSha;
+        const diff = await input.readRepairDiff?.(candidateSha).catch(() => undefined);
+        repairEvidence = { ...input.repair, candidateSha, ...(diff ? { diff } : {}),
+          changedPaths: commitResult.changedFilePaths.slice(0, 100) };
+      }
       if (input.stillOwns && !await input.stillOwns()) throw new Error('repair_claim_retired');
       if (input.signal?.aborted) return cancelledConvergence;
       const reviewDispatch: ReviewedRoleDispatchResult = await options.dispatcher.runRole({
@@ -495,6 +521,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
         role: 'reviewer',
         ...(input.signal ? { signal: input.signal } : {}),
         ...(input.ciRepair !== undefined ? { ciRepair: input.ciRepair } : {}),
+        ...(repairEvidence ? { repair: repairEvidence } : {}),
         round: roundNumber,
         reviewContext: {
           previousRounds: [...(input.priorCheckpoint?.rounds ?? []), ...rounds],
@@ -600,7 +627,11 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
       const findings: readonly ReviewerFinding[] = reviewerResult.status === 'findings' ? reviewerResult.findings : [];
 
       // 5) Persist reviewer findings as Feedback BEFORE convergence decision.
-      const persisted = findings.length > 0
+      const scopedIds = findings.map((finding, index) => ({ id: `${input.runStep.id}:r${roundNumber}:f${index + 1}`, finding }));
+      const persisted = input.repair ? {
+        feedback: scopedIds.map(({ id }) => ({ id })),
+        findingsByFeedbackId: Object.fromEntries(scopedIds.map(({ id, finding }) => [id, finding]))
+      } : findings.length > 0
         ? await createReviewerFeedback({
             run: input.run,
             step: input.stepDefinition.id,
@@ -696,7 +727,10 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
           runStepId: input.runStep.id,
           runId: input.runId,
           tenant: input.tenant,
-          checkpointResult: checkpoint as unknown as JsonValue
+          checkpointResult: (input.repair
+            ? { kind: 'repair_edit', convergence: checkpoint, candidateSha: repairEvidence?.candidateSha,
+              repair: (input.runStep.checkpointResult as { repair?: unknown } | null)?.repair }
+            : checkpoint) as unknown as JsonValue
         }));
       } catch (err) {
         options.logger?.warn('convergence checkpoint persistence failed', {
@@ -711,7 +745,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
       // 9) Decide loop continuation
       if (noBlocking) {
         // Address open human-provided implementation feedback now that convergence succeeded.
-        if (feedbackLifecycleDeps !== undefined) {
+        if (!input.repair && feedbackLifecycleDeps !== undefined) {
           await addressOpenFeedbackForRunTarget({
             runId: input.runId,
             target: 'implementation',
@@ -748,7 +782,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
     // Decide directive for escalation: prefer 'needs_input' when the workflow allows it.
     const transitions = input.workflow.transitions as Record<string, Partial<Record<RunDirective, RunStepId>> | undefined>;
     const hasNeedsInputEdge = transitions[input.stepDefinition.id]?.['needs_input'] !== undefined;
-    const workResult: RunWorkResult = hasNeedsInputEdge
+    const workResult: RunWorkResult = input.repair ? { directive: 'fail', reason: 'repair_rounds_exhausted' } : hasNeedsInputEdge
       ? { directive: 'needs_input', question: `Convergence escalated: ${finalOutcome}` }
       : { directive: 'fail', reason: 'workflow_escalation_edge_missing' };
 

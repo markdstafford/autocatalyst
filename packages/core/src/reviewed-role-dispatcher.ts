@@ -59,6 +59,17 @@ export interface RunRoleWorkInput extends RunWorkInput {
   /** Host-only: the spec engine settles live author custody after validating and storing the candidate. */
   readonly deferSpecAuthorConversation?: (settle: (acceptedPath?: string) => Promise<void>) => void;
   readonly ciRepair?: RepairTurnEvidence;
+  readonly repair?: {
+    readonly occurrenceId: string;
+    readonly evidence: import('./repair-lane.js').RepairEvidence;
+    readonly candidateSha: string;
+    readonly diff?: string;
+    readonly changedPaths?: readonly string[];
+    readonly conflicts?: readonly string[];
+    readonly failedPhaseCommand?: string;
+    readonly lastFailure?: import('./repair-lane.js').RepairFailure;
+    readonly lastFailedPhaseCommand?: string;
+  };
   readonly reviewContext?: ReviewContext;
   readonly toolPolicyMode?: ToolPolicyMode;
   readonly routeProfileId?: string;

@@ -2993,7 +2993,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   else if (method === 'account/read') reply({ account: { type: 'chatgpt', planType: 'team', email: 'private@example.test' } });
   else if (method === 'config/read') reply({ config: {} });
   else if (method === 'thread/start') {
-    const expected = !spec && params.model === 'fixture-author' ? 'workspace-write' : 'read-only';
+    const expected = !spec && ['fixture-author', 'fixture-repair-author'].includes(params.model) ? 'workspace-write' : 'read-only';
     if (!params.ephemeral || params.sandbox !== expected) process.exit(13);
     model = params.model;
     if (model === 'fixture-finalizer' && (params.cwd !== process.cwd() ||
@@ -3018,11 +3018,17 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
           params.sandboxPolicy?.type !== 'readOnly' || params.sandboxPolicy?.networkAccess !== false) process.exit(15);
       fs.appendFileSync(publicationTrace, JSON.stringify({ cwd, code }) + '\n');
       result = { directive: 'advance', titleSubject: 'exercise fixture continuity', validationSummary: [], findings: [] };
+    } else if (model === 'fixture-repair-author') {
+      const brief = params.input[0].text;
+      if (!brief.includes('Repair only the reported problem') || !brief.includes('"kind":"ci_failure"') ||
+          !brief.includes('"name":"Tests"') || params.sandboxPolicy?.type !== 'workspaceWrite') process.exit(16);
+      fs.appendFileSync(trace, JSON.stringify({ role: 'implementer', step: 'repair', pid: process.pid }) + '\n');
+      fs.writeFileSync('fixture-code.txt', 'repaired\n');
+      result = { dispositions: [] };
     } else if (author) {
       fs.appendFileSync(trace, JSON.stringify({ role: 'implementer', pid: process.pid }) + '\n');
       if (position === firstAccepted) fs.writeFileSync(authorPid, String(process.pid));
-      if (!spec) fs.writeFileSync('fixture-code.txt',
-        params.input[0].text.includes('Repair only the observed required CI failure') ? 'repaired\n' : 'initial\n');
+      if (!spec) fs.writeFileSync('fixture-code.txt', 'initial\n');
       result = { ...(spec ? { spec: { kind: 'feature_spec', slug: 'wire-reuse', relativePath: 'context-human/specs/feature-wire-reuse.md',
         frontmatter: {}, body: '# Draft\n\nThe fixture explains the selected scope.' } } : {}),
         dispositions: (spec && position === 0 ? ['unrequested'] : ids).map(feedbackId => ({
@@ -3067,6 +3073,12 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
             );
           }
           if (!spec) {
+            const { id: repairProfile } = await configurations.create({
+              tenant: hardcodedDevelopmentPrincipal.tenantId, kind: 'provider_profile',
+              providerKind: 'codex', adapterId: 'codex-app-server-business',
+              settings: { profileName: 'repair-author', model: { provider: 'openai', model: 'fixture-repair-author' } }
+            });
+            entries.push({ id: 'repair-author', profileId: repairProfile, route: { mode: 'agent', step: 'repair', role: 'implementer' } });
             const { id: profileId } = await configurations.create({
               tenant: hardcodedDevelopmentPrincipal.tenantId, kind: 'provider_profile',
               providerKind: 'codex', adapterId: 'codex-app-server-business',
@@ -3083,6 +3095,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
         let reviews = 0;
         let branch: string | undefined;
         let failedHead: string | undefined;
+        let prCreateCalls = 0;
         const prUrl = 'https://github.com/integration/host-repo/pull/1';
         const remoteHead = async () => (await execFileAsync('git', ['rev-parse', `refs/heads/${branch}`], { cwd: source })).stdout.trim();
         const fixtureReviewer = {
@@ -3097,6 +3110,12 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
                 let result: object;
                 if (step === 'implementation.testing_guide') {
                   result = { instructions: 'Check the fixture.', items: [{ text: 'Read the fixture file.' }] };
+                } else if (step === 'repair') {
+                  expect(input.runInput.environment.toolPolicy.allowedTools).toEqual(['Read', 'Glob', 'Grep']);
+                  expect(input.runInput.environment.context.task.prompt).toContain('"kind":"ci_failure"');
+                  expect(await readFile(join(workspace.repoRoot, 'fixture-code.txt'), 'utf8')).toBe('repaired\n');
+                  await appendFile(providerTrace, JSON.stringify({ role: 'reviewer', step, pid: 'fixture-reviewer' }) + '\n');
+                  result = { status: 'satisfied' };
                 } else {
                   expect(step).toBe('implementation.build');
                   const round = ++reviews;
@@ -3128,7 +3147,10 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
               async executeGh({ args }) {
                 let payload: unknown;
                 if (args[0] === 'pr' && args[1] === 'list') payload = [];
-                else if (args[0] === 'pr' && args[1] === 'create') return { stdout: prUrl, truncated: false };
+                else if (args[0] === 'pr' && args[1] === 'create') {
+                  prCreateCalls++;
+                  return { stdout: prUrl, truncated: false };
+                }
                 else if (args[0] === 'pr' && args[1] === 'view') {
                   payload = { number: 1, url: prUrl, state: 'OPEN', headRefName: branch, headRefOid: await remoteHead(),
                     headRepository: { name: 'host-repo' }, headRepositoryOwner: { login: 'integration' }, baseRefName: 'main' };
@@ -3136,7 +3158,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
                 else if (args[0] === 'api' && args[1] === 'graphql') {
                   const oid = args.find(arg => arg.startsWith('oid='))?.slice(4);
                   const nodes = oid === failedHead ? [{ __typename: 'StatusContext', id: 'fixture-check', context: 'Tests',
-                    state: 'FAILURE', createdAt: new Date().toISOString(), isRequired: true }] : [];
+                    state: 'FAILURE', createdAt: new Date().toISOString(), isRequired: false }] : [];
                   payload = { data: { repository: { object: { oid, statusCheckRollup: { contexts: {
                     totalCount: nodes.length, nodes, pageInfo: { endCursor: null, hasNextPage: false }
                   } } } } } };
@@ -3205,13 +3227,47 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
             await service!.tick({ principal: hardcodedDevelopmentPrincipal, tenant: hardcodedDevelopmentPrincipal.tenantId, runId });
             const opened = (await app.inject({ method: 'GET', url: `/v1/runs/${runId}`, headers })).json();
             expect(opened.currentStep, JSON.stringify({ opened, logs })).toBe('pr.human_review');
+            const readSteps = async () => runStepListResponseSchema.parse(
+              (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/steps`, headers })).json()).steps;
+            const originalGate = (await readSteps()).find(row => row.step === 'pr.human_review' && row.endedAt === null);
+            expect(originalGate).toBeDefined();
+            const readPr = async () => (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/pull-request`, headers })).json().pullRequest;
+            const originalPr = await readPr();
             failedHead = await remoteHead();
             expect((await app.inject({ method: 'POST', url: '/v1/pull-requests/reconcile', headers })).statusCode).toBe(200);
-            await vi.waitFor(async () => expect(await remoteHead()).not.toBe(failedHead), { timeout: 12_000, interval: 100 });
-            await pollForStep(opts => app.inject({ ...opts, method: 'GET' }), runId, BEARER_TOKEN, 'pr.human_review', 12_000);
-            const adoption = logs.find(row => row['event'] === 'reviewed_conversation_reuse' &&
-              row['role'] === 'implementer' && row['reason'] === 'repair_adopted' && row['decision'] === 'resume_submitted');
-            expect(adoption).toMatchObject({ conversationId: selected!['conversationId'] });
+            await vi.waitFor(async () => {
+              const steps = await readSteps();
+              const gates = steps.filter(row => row.step === 'pr.human_review');
+              expect(gates, JSON.stringify({ recentSteps: steps.slice(-4),
+                recentEvents: logs.filter(row => row['event']).slice(-8) })).toHaveLength(2);
+              const newHead = await remoteHead();
+              expect(newHead).not.toBe(failedHead);
+              expect(gates[1]).toMatchObject({ endedAt: null, confirmedHeadSha: newHead });
+            }, { timeout: 12_000, interval: 100 });
+            const repairedSteps = await readSteps();
+            const repair = repairedSteps.find(row => row.step === 'repair')!;
+            const finalGate = repairedSteps.find(row => row.step === 'pr.human_review' && row.endedAt === null);
+            const verifier = repairedSteps.find(row => row.id === finalGate?.verificationStepId);
+            expect(verifier?.systemActivity).toContainEqual(expect.objectContaining({
+              kind: 'project_verification', repairPosition: 'verify', outcome: 'skipped', reason: 'verification_not_declared'
+            }));
+            const repairTurns = (await readFile(providerTrace, 'utf8')).trim().split('\n')
+              .map(line => JSON.parse(line)).filter(turn => turn.step === 'repair');
+            expect(repairTurns.map(turn => turn.role)).toEqual(['implementer', 'reviewer']);
+            // Unlike the retired #201 path, an independent repair does not
+            // adopt the build conversation or preload its prior turns.
+            expect(repairTurns[0].pid).not.toBe(secondAuthor!.pid);
+            expect(logs).not.toContainEqual(expect.objectContaining({ event: 'reviewed_conversation_reuse', reason: 'repair_adopted' }));
+            const repairSessions = (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/sessions`, headers }))
+              .json().sessions.filter((session: { step: string }) => session.step === 'repair') as { id: string; role: string }[];
+            expect(repairSessions.map(session => session.role)).toEqual(['implementer', 'reviewer']);
+            for (const [session, result] of [[repairSessions[0]!, { dispositions: [] }], [repairSessions[1]!, { status: 'satisfied' }]] as const) {
+              const file = `repair-${session.role}-${repair.id}-round-1-${session.id}.json`;
+              expect(JSON.parse(await readFile(join(scratchRoot, file), 'utf8'))).toMatchObject(result);
+            }
+            expect(repair.checkpointResult).toMatchObject({ convergence: { outcome: 'converged', rounds: [{
+              implementerSessionId: repairSessions[0]!.id, reviewerSessionId: repairSessions[1]!.id
+            }] } });
             const finalReviews: { cwd: string; code: string }[] = (await readFile(publicationTrace, 'utf8'))
               .trim().split('\n').map(line => JSON.parse(line));
             expect(finalReviews.map(({ code }) => code)).toEqual(['initial\n', 'repaired\n']);
@@ -3227,8 +3283,8 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
             }
             expect((await readdir(scratchRoot)).some(name => name.startsWith('pr-finalize-result-'))).toBe(false);
             expect((await execFileAsync('git', ['show', `refs/heads/${branch}:fixture-code.txt`], { cwd: source })).stdout).toBe('repaired\n');
-            const pr = (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/pull-request`, headers })).json().pullRequest;
-            expect(pr).toMatchObject({ url: prUrl, branch, state: 'open' });
+            expect(await readPr()).toMatchObject({ id: originalPr.id, url: prUrl, branch, state: 'open' });
+            expect(prCreateCalls).toBe(1);
           }
         } finally { await app.close(); }
       } finally {

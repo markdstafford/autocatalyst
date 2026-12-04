@@ -21,6 +21,7 @@ const expectedCatalog = {
   'implementation.integrate': { phase: 'implementation', kind: 'work', waitingOn: 'system', roles: [] },
   'implementation.verify': { phase: 'implementation', kind: 'work', waitingOn: 'system', roles: [] },
   'implementation.build': { phase: 'implementation', kind: 'work', waitingOn: 'ai', roles: ['implementer', 'reviewer'] },
+  repair: { phase: 'implementation', kind: 'work', waitingOn: 'ai', roles: ['implementer', 'reviewer'] },
   'implementation.testing_guide': { phase: 'implementation', kind: 'work', waitingOn: 'ai', roles: ['implementer'] },
   'implementation.awaiting_input': { phase: 'implementation', kind: 'pause', waitingOn: 'human', roles: [] },
   'implementation.human_review': { phase: 'implementation', kind: 'gate', waitingOn: 'human', roles: [] },

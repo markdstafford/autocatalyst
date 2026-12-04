@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { verificationShaSchema } from './verification-activity.js';
 import { prCiCoverageSchema, runSystemActivitySchema } from './run-system-activity.js';
 import { convergenceCheckpointSchema } from './convergence.js';
 import { jsonValueSchema, sessionRoleSchema } from './domain-value-objects.js';
@@ -44,6 +45,7 @@ export const runStepSchema = z.object({
   occurrence: occurrenceSchema,
   checkpointResult: checkpointResultSchema,
   verificationStepId: z.string().min(1).optional(),
+  confirmedHeadSha: verificationShaSchema.optional(),
   systemActivity: z.array(runSystemActivitySchema).optional(),
   prCiCoverage: prCiCoverageSchema.optional()
 }).strict();

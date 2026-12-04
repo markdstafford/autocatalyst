@@ -148,6 +148,7 @@ function deriveRound(input: RunWorkInput): number {
 function derivePhase(input: RunWorkInput): string | null {
   // Use the step's phase prefix (first segment before the dot), or null if not present.
   const step = input.run.currentStep;
+  if (step === 'repair') return 'implementation';
   const dotIndex = step.indexOf('.');
   return dotIndex > 0 ? step.slice(0, dotIndex) : null;
 }
@@ -199,7 +200,8 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
       const privateResult = privateSpecResult || docsUpdate;
       const reviewed = options.reviewedAttempt?.(context);
       const guideAuthor = input.run.currentStep === 'implementation.testing_guide';
-      if (modeResolution.mode === 'direct' && (privateSpecResult || reviewed || guideAuthor || docsUpdate || input.run.currentStep === 'pr.finalize')) {
+      const repair = input.run.currentStep === 'repair';
+      if (modeResolution.mode === 'direct' && (privateSpecResult || reviewed || guideAuthor || docsUpdate || repair || input.run.currentStep === 'pr.finalize')) {
         return { workResult: { directive: 'fail', reason: 'route_mode_mismatch' } };
       }
       if (modeResolution.mode === 'direct') {
@@ -341,7 +343,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
       let fallback = false;
       let fallbackFrom: string | undefined;
       let attemptId: string | undefined;
-      const freshOnly = guideAuthor || docsUpdate || input.run.currentStep === 'pr.finalize';
+      const freshOnly = guideAuthor || docsUpdate || repair || input.run.currentStep === 'pr.finalize';
       let nativeMode: NativeConversationTurn['mode'] | undefined;
       const finish = async (accepted: boolean, checkpoint?: JsonValue, beforeLaunch?: boolean, refusal?: NativeResumeRefusalReason) => {
         if (attemptId && reviewed) await reviewed.finish({ attemptId, accepted: accepted && !signal?.aborted,
@@ -486,7 +488,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
             }
           );
           await finish(outcome === 'succeeded' && consumeResult.workResult.directive === 'advance', consumeResult.checkpointResult);
-          if (privateSpecResult || reviewed) return { ...consumeResult, sessionId: session.id,
+          if (privateSpecResult || reviewed || repair) return { ...consumeResult, sessionId: session.id,
             modelPrincipal: { id: `${meta.model.provider}:${meta.model.model}`, kind: 'model', tenantId: input.tenant } };
         } catch (recordError) {
           if (recordError instanceof ExecutionSessionRecordingError) {

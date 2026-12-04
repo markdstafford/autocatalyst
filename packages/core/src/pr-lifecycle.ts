@@ -66,11 +66,19 @@ export interface PullRequestLifecycleDependencies {
   readonly repair?: {
     readonly repository: RepairRepository;
     readonly limit: number;
+    readonly legacyAdmission?: boolean;
     readonly onDecision: (run: Run, decision: RepairDecision, transition?: OrchestratedRunResult) => Promise<void>;
     /** Called inside the run mutation lock. */
     readonly move: RepairRepository['move'];
     readonly wake: (run: Run) => void;
     readonly diagnostic?: (event: string, data: Record<string, unknown>) => void;
+  };
+  readonly repairLane?: {
+    readonly admit: (run: Run, pr: PullRequest, gate: import('@autocatalyst/api-contract').RunStep, observation: Extract<PullRequestReadOutcome, { kind: 'observed' }>, deadlineMs: number) => Promise<void>;
+    readonly terminal: (run: Run, pr: PullRequest, state: 'merged' | 'closed') => Promise<boolean>;
+    readonly health: (run: Run, gate: import('@autocatalyst/api-contract').RunStep,
+      status: 'unavailable' | 'external_head' | 'observed') => Promise<void>;
+    readonly wakePublication: (run: Run, observation: Extract<PullRequestReadOutcome, { kind: 'observed' }>) => Promise<void>;
   };
   readonly batchCursor?: Map<string, { createdAt: string; id: string }>;
 }
@@ -102,7 +110,7 @@ function resolveCodeHostBinding(project: {
 
 export type PullRequestReadOutcome =
   | { readonly kind: 'observed'; readonly facts: CodeHostPullRequestFacts;
-      readonly repository: string; readonly failures: readonly RequiredCheckEvidence[] | null; readonly requiredPending: boolean }
+      readonly repository: string; readonly failures: readonly RequiredCheckEvidence[] | null; readonly requiredPending: boolean; readonly repairCheckNames?: readonly string[] }
   | { readonly kind: 'read_failed'; readonly reason: PullRequestCheckFailureReason }
   | { readonly kind: 'internal_failure' };
 
@@ -114,7 +122,8 @@ const codeHostReadFactsSchema = z.object({
   branch: z.string().min(1),
   headSha: fullGitSha.optional(),
   headRepository: z.string().max(250).optional(),
-  baseBranch: z.string().max(250).optional()
+  baseBranch: z.string().max(250).optional(),
+  conflictingTargetSha: fullGitSha.optional()
 });
 
 export async function readPullRequest(
@@ -126,6 +135,7 @@ export async function readPullRequest(
   readCi = false
 ): Promise<PullRequestReadOutcome> {
   let binding;
+  let repairCheckNames: readonly string[] | undefined;
   try {
     const topic = await deps.topics.findById(run.topicId);
     if (topic === null || topic.tenant !== run.tenant) return { kind: 'internal_failure' };
@@ -134,6 +144,7 @@ export async function readPullRequest(
     const project = await deps.projects.findById(conversation.projectId);
     if (project === null || project.tenant !== run.tenant) return { kind: 'internal_failure' };
     binding = resolveCodeHostBinding(project);
+    repairCheckNames = project.repairCheckNames;
   } catch {
     return { kind: 'internal_failure' };
   }
@@ -161,7 +172,8 @@ export async function readPullRequest(
   try {
     const input = { target: binding.target, number: pr.number, credential, ...(deadlineMs !== undefined ? { deadlineMs } : {}) };
     const observation = readCi && deadlineMs !== undefined && port.observeCi !== undefined
-      ? await port.observeCi({ ...input, deadlineMs }).catch(async () => ({ facts: await port.read(input), failures: null }))
+      ? await port.observeCi({ ...input, deadlineMs, ...(deps.repairLane ? { allChecks: true as const,
+        ...(repairCheckNames ? { checkNames: repairCheckNames } : {}) } : {}) }).catch(async () => ({ facts: await port.read(input), failures: null }))
       : { facts: await port.read(input), failures: null };
     const raw = observation.facts;
     const facts = codeHostReadFactsSchema.safeParse(raw);
@@ -170,6 +182,7 @@ export async function readPullRequest(
     }
     return {
       kind: 'observed', facts: facts.data, repository: repositorySlug(binding.target), failures: observation.failures,
+      ...(repairCheckNames ? { repairCheckNames } : {}),
       requiredPending: 'requiredPending' in observation && observation.requiredPending === true
     };
   } catch (error) {
@@ -226,13 +239,16 @@ async function reconcileSinglePullRequest(
   const run = await deps.runs.findById(pr.runId);
   if (run === null || run.tenant !== pr.tenant || run.terminal) return { kind: 'internal_failure' };
   const repair = deps.repair;
-  const gate = repair !== undefined && admitCiRepair && run.currentStep === 'pr.human_review'
+  const gate = (deps.repairLane || (repair && repair.legacyAdmission !== false)) && admitCiRepair && run.currentStep === 'pr.human_review'
     ? await deps.runs.findLatestOpenRunStep?.({ runId: run.id, step: 'pr.human_review' }) : undefined;
   // An open observation can only settle the publishing occurrence we saw before provider I/O.
   const publishing = repair !== undefined && run.currentStep === 'pr.finalize'
     ? findCurrentRepair(await repair.repository.listByRun(run.id, run.tenant)) : undefined;
-  const observation = await readPullRequest(run, pr, deps, repair !== undefined, deadlineMs, gate != null);
-  if (observation.kind !== 'observed') return observation;
+  const observation = await readPullRequest(run, pr, deps, repair !== undefined || deps.repairLane !== undefined, deadlineMs, gate != null);
+  if (observation.kind !== 'observed') {
+    if (gate) await deps.repairLane?.health(run, gate, 'unavailable');
+    return observation;
+  }
   const { facts, failures, repository } = observation;
   const { state } = facts;
   if (state === 'open') {
@@ -248,7 +264,19 @@ async function reconcileSinglePullRequest(
       // The new gate must use a later observation and its own exact-head check evidence.
       return { kind: 'open' };
     }
-    if (repair !== undefined && admitCiRepair) {
+    if (deps.repairLane) {
+      if (gate) {
+        const marker = await deps.pullRequests.readPublishedHead?.({ tenant: pr.tenant, runId: pr.runId, pullRequestId: pr.id });
+        const boundHead = facts.headSha && facts.headRepository?.toLowerCase() === repository.toLowerCase() && facts.branch === pr.branch;
+        await deps.repairLane.health(run, gate, boundHead && facts.headSha !== marker ? 'external_head'
+          : !boundHead || failures === null ? 'unavailable' : 'observed');
+      }
+      if (gate && failures === null) repair?.diagnostic?.('repair_ci_unknown', { runId: run.id, pullRequestId: pr.id });
+      if (run.currentStep === 'pr.open') await deps.repairLane.wakePublication(run, observation);
+      if (gate && exactRepairBinding(facts, pr, repository) && facts.headSha && facts.branch === pr.branch &&
+          facts.baseBranch && facts.headRepository?.toLowerCase() === repository.toLowerCase() &&
+          (deps.now ?? Date.now)() < deadlineMs) await deps.repairLane.admit(run, pr, gate, observation, deadlineMs);
+    } else if (repair !== undefined && admitCiRepair && repair.legacyAdmission !== false) {
       if (gate != null && failures === null) repair.diagnostic?.('repair_ci_unknown', { runId: run.id, pullRequestId: pr.id });
       if (gate != null && failures !== null && failures.length > 0 && exactRepairBinding(facts, pr, repository) &&
           facts.headRepository?.toLowerCase() === repository.toLowerCase() && facts.headSha !== undefined &&
@@ -271,6 +299,9 @@ async function reconcileSinglePullRequest(
   }
 
   const commit = async (applyDirective: ApplyDirective): Promise<PerOutcome> => {
+    if (deps.repairLane && exactRepairBinding(facts, pr, repository) && await deps.repairLane.terminal(run, pr, state)) {
+      return { kind: state };
+    }
     if (repair !== undefined) {
       const attempts = await repair.repository.listByRun(run.id, run.tenant);
       const active = attempts.find(row => row.currentStepId !== null);

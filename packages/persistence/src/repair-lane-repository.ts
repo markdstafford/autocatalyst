@@ -1,0 +1,435 @@
+import { randomUUID } from 'node:crypto';
+import { and, eq, isNull } from 'drizzle-orm';
+import { z } from 'zod';
+import { convergenceCheckpointSchema, feedbackThreadSchema, repairCheckNamesSchema, type JsonValue, type Run, type RunStep } from '@autocatalyst/api-contract';
+import { buildEntryRunStep, fullGitSha, getRunStepDefinition, initialPullRequestBase, publicationAttestationSchema, publicationPushReceiptSchema,
+  repairEvidenceSchema, repairFailureSchema, repairHandoff,
+  repairIntegrationStep, repairOccurrence, repairReturnSchema, verificationCheckpoint,
+  type RepairAdmission, type RepairAttempt, type RepairAttemptState, type RepairLaneStore, type RepairPosition } from '@autocatalyst/core';
+import { buildRunStepInsideTransaction, DrizzleRunRepository, insertFeedback } from './domain-repositories.js';
+import { feedback, pullRequests, runs, runSteps, runWorkspaceMetadata } from './schema.js';
+import { asInternalSqliteDatabase, type SqliteDatabase } from './sqlite.js';
+
+type Database = ReturnType<typeof asInternalSqliteDatabase>;
+type Tx = Parameters<Parameters<Database['drizzle']['transaction']>[0]>[0];
+const active = "('queued','claimed','awaiting_human','publishing')";
+const query = `SELECT a.*, l.origin_step_id, l.evidence_json, l.return_step, l.attempt_cap, l.last_failure_json, l.created_at AS lane_created_at
+  FROM repair_attempts a JOIN repair_lanes l ON l.id = a.lane_id`;
+const publicationSchema = z.object({
+  intent: z.object({ expectedHeadSha: fullGitSha, attestation: publicationAttestationSchema }).strict(),
+  receipt: publicationPushReceiptSchema.optional()
+}).strict();
+type Row = {
+  lane_id: string; run_id: string; origin_step_id: string; evidence_json: string; return_step: string;
+  attempt_cap: number; ordinal: number; current_step_id: string; state: RepairAttemptState;
+  lane_created_at: string;
+  owner_epoch: string | null; workspace_hold: number; operator_resume: number; candidate_sha: string | null; last_failure_json: string | null;
+};
+function decode(row: Row): RepairAttempt {
+  return {
+    laneId: row.lane_id, runId: row.run_id, originStepId: row.origin_step_id,
+    evidence: repairEvidenceSchema.parse(JSON.parse(row.evidence_json)), returnStep: repairReturnSchema.parse(row.return_step),
+    cap: row.attempt_cap, ordinal: row.ordinal, createdAt: row.lane_created_at, stepId: row.current_step_id, state: row.state,
+    ownerEpoch: row.owner_epoch, held: row.workspace_hold === 1, operatorResume: row.operator_resume === 1, candidateSha: row.candidate_sha,
+    lastFailure: row.last_failure_json === null ? null : repairFailureSchema.parse(JSON.parse(row.last_failure_json))
+  };
+}
+function open(tx: Tx, runId: string, stepId: string) {
+  const run = tx.select().from(runs).where(eq(runs.id, runId)).get();
+  const step = tx.select().from(runSteps).where(and(eq(runSteps.runId, runId), eq(runSteps.id, stepId), isNull(runSteps.endedAt))).get();
+  return run && !run.terminal && step?.step === run.currentStep ? { run, step } : null;
+}
+function advance(tx: Tx, source: typeof runSteps.$inferSelect, nextId: string, now: string,
+  checkpoint?: JsonValue, initial?: JsonValue, reason?: string) {
+  const next = getRunStepDefinition(nextId);
+  if (!next) throw new Error('Unknown repair continuation.');
+  tx.update(runSteps).set({ endedAt: now, durationMs: Math.max(0, Date.parse(now) - Date.parse(source.startedAt)),
+    ...(checkpoint !== undefined ? { checkpointResultJson: JSON.stringify(checkpoint) } : {})
+  }).where(eq(runSteps.id, source.id)).run();
+  tx.update(runs).set({ currentStep: nextId, terminal: next.waitingOn === 'none', updatedAt: now,
+    failureReason: nextId === 'failed' ? reason ?? 'repair_blocked' : null
+  }).where(eq(runs.id, source.runId)).run();
+  return buildRunStepInsideTransaction(tx, source.runId, buildEntryRunStep(next, now), initial);
+}
+function marker(laneId: string, ordinal: number, position: RepairPosition, initial?: JsonValue): JsonValue {
+  return { ...(initial && typeof initial === 'object' && !Array.isArray(initial) ? initial : {}),
+    repair: { laneId, attempt: ordinal, position } };
+}
+
+export class DrizzleRepairLaneRepository implements RepairLaneStore {
+  readonly #sql;
+  readonly #db;
+  readonly #runs;
+  constructor(database: SqliteDatabase) {
+    const db = asInternalSqliteDatabase(database);
+    this.#db = db.drizzle;
+    this.#sql = db.client;
+    this.#runs = new DrizzleRunRepository(database);
+  }
+  #read(runId: string) {
+    const row = this.#sql.prepare(`${query} WHERE a.run_id=? AND a.state IN ${active}`).get(runId) as Row | undefined;
+    return row ? decode(row) : null;
+  }
+  #held(runId: string) {
+    return !!this.#sql.prepare('SELECT 1 FROM repair_attempts WHERE run_id=? AND workspace_hold=1 LIMIT 1').get(runId);
+  }
+  #publication(attempt: RepairAttempt) {
+    const row = this.#sql.prepare('SELECT publication_json AS json FROM repair_attempts WHERE lane_id=? AND ordinal=?')
+      .get(attempt.laneId, attempt.ordinal) as { json: string | null } | undefined;
+    return row?.json ? publicationSchema.parse(JSON.parse(row.json)) : undefined;
+  }
+  #base(runId: string) {
+    const row = this.#sql.prepare(`SELECT json_extract(checkpoint_result_json,'$.attestation.base') AS base FROM run_steps
+      WHERE run_id=? AND step='pr.finalize' AND ended_at IS NOT NULL AND json_valid(checkpoint_result_json)
+      AND json_extract(checkpoint_result_json,'$.directive')='advance'
+      ORDER BY json_extract(occurrence_json,'$.index') DESC LIMIT 1`).get(runId) as { base: string | null } | undefined;
+    return row?.base ?? initialPullRequestBase;
+  }
+  async activity(run: Run, steps: readonly RunStep[]) {
+    const entries: { stepId: string; entry: unknown }[] = [];
+    const boundRun = this.#sql.prepare('SELECT tenant FROM runs WHERE id=?').get(run.id) as { tenant: string } | undefined;
+    if (boundRun?.tenant !== run.tenant) return entries;
+    const decisions = this.#sql.prepare(`SELECT o.* FROM repair_pr_observations o JOIN pull_requests p ON p.id=o.pull_request_id
+      WHERE p.run_id=? AND p.tenant=? ORDER BY o.observed_at,o.cause,o.target_key`).all(run.id,run.tenant) as {
+        origin_step_id: string; lane_id: string | null; head_sha: string; target_key: string; cause: string;
+        observed_at: string; evidence_json: string; decision: string;
+      }[];
+    for (const row of decisions) {
+      const raw = JSON.parse(row.evidence_json);
+      const parsed = repairEvidenceSchema.safeParse({ cause: raw.cause, pr: raw.pr });
+      if (!parsed.success) continue;
+      entries.push({ stepId: row.origin_step_id, entry: {
+        kind: 'repair_trigger', cause: row.cause, key: `${row.origin_step_id}:${row.cause}:${row.head_sha}:${row.target_key}`,
+        timestamp: row.observed_at, code: row.decision, headSha: row.head_sha,
+        ...(row.target_key ? { targetSha: row.target_key } : {}), ...(row.lane_id ? { laneId: row.lane_id } : {}),
+        ...(parsed.data.cause.kind === 'ci_failure' ? { checks: parsed.data.cause.checks, limit: raw.limit, used: raw.used } : {})
+      } });
+    }
+    const rows = this.#sql.prepare(`${query} WHERE a.run_id=? ORDER BY a.created_at,a.ordinal`).all(run.id) as
+      (Row & { created_at: string; updated_at: string; outcome_json: string | null })[];
+    for (const row of rows) {
+      const item = decode(row);
+      const scope = { laneId: item.laneId, attempt: item.ordinal, cap: item.cap };
+      const cause = item.evidence.cause;
+      if (item.ordinal === 1 && (cause.kind === 'local' || cause.kind === 'human_feedback')) entries.push({
+        stepId: item.originStepId, entry: {
+          kind: 'repair_trigger', key: item.laneId, timestamp: row.created_at, code: 'repair_queued',
+          cause: cause.kind === 'local' ? cause.handoff.trigger : cause.kind, laneId: item.laneId,
+          ...(item.evidence.pr ? { headSha: item.evidence.pr.headSha } : {})
+        }
+      });
+      const outcome = row.outcome_json ? repairFailureSchema.safeParse(JSON.parse(row.outcome_json)) : undefined;
+      const verification = steps.filter(step => {
+        const position = repairOccurrence(step);
+        return step.endedAt !== null && position?.laneId === item.laneId && position.attempt === item.ordinal && position.position === 'verify';
+      }).sort((a, b) => b.occurrence.index - a.occurrence.index)[0];
+      entries.push({ stepId: item.stepId, entry: {
+        ...scope, kind: 'repair_attempt', key: `${item.laneId}:${item.ordinal}`, timestamp: row.updated_at,
+        state: item.state, workspaceHold: item.held, ...(item.candidateSha ? { candidateSha: item.candidateSha } : {}),
+        ...(verification ? { verificationStepId: verification.id } : {}),
+        ...(outcome?.success ? { reason: outcome.data.reason,
+          ...(outcome.data.lastReason ? { lastReason: outcome.data.lastReason } : {}) } : {})
+      } });
+      for (const step of steps) {
+        const marker = repairOccurrence(step);
+        if (marker?.laneId !== item.laneId || marker.attempt !== item.ordinal || marker.position !== 'edit') continue;
+        const payload = (step.checkpointResult as { convergence?: unknown } | null)?.convergence;
+        const parsed = convergenceCheckpointSchema.safeParse(payload);
+        if (!parsed.success) continue;
+        for (const round of parsed.data.rounds) entries.push({ stepId: step.id, entry: {
+          ...scope, kind: 'repair_round', key: `${step.id}:${round.round}`, timestamp: step.endedAt ?? step.startedAt,
+          round: round.round, outcome: round.outcome, ...(round.implementerCommitSha ? { commitSha: round.implementerCommitSha } : {})
+        } });
+      }
+    }
+    return entries;
+  }
+
+  async active(runId: string) { return this.#read(runId); }
+  async held(runId: string) { return this.#held(runId); }
+  async stopped(runId: string) {
+    const row = this.#sql.prepare(`${query} WHERE a.run_id=? AND a.state IN ('stopped','superseded')
+      ORDER BY a.updated_at DESC,a.ordinal DESC LIMIT 1`).get(runId) as Row | undefined;
+    return row ? decode(row) : null;
+  }
+  async clearDrainedHold(attempt: RepairAttempt, now: string) {
+    this.#sql.prepare(`UPDATE repair_attempts SET workspace_hold=0,updated_at=?
+      WHERE lane_id=? AND ordinal=? AND current_step_id=? AND state='superseded' AND workspace_hold=1`)
+      .run(now,attempt.laneId,attempt.ordinal,attempt.stepId);
+  }
+  async resume({ attempt, candidateSha, now }: Parameters<RepairLaneStore['resume']>[0]) {
+    const result = this.#db.transaction(tx => {
+      const run = tx.select().from(runs).where(eq(runs.id,attempt.runId)).get();
+      const stopped = this.#sql.prepare(`${query} WHERE a.lane_id=? AND a.ordinal=?`).get(attempt.laneId,attempt.ordinal) as Row | undefined;
+      if (!run?.terminal || run.currentStep !== 'failed' || run.archivedAt || stopped?.state !== 'stopped' ||
+          stopped.current_step_id !== attempt.stepId || this.#read(run.id)) return null;
+      const source = tx.select().from(runSteps).where(and(eq(runSteps.id,attempt.stepId),eq(runSteps.runId,run.id),isNull(runSteps.endedAt))).get();
+      if (source?.step !== 'failed') return null;
+      const pr = attempt.evidence.pr;
+      if (pr && !this.#sql.prepare("SELECT 1 FROM pull_requests WHERE id=? AND run_id=? AND state='open' AND autocatalyst_head_sha=?").get(pr.id,run.id,pr.headSha)) return null;
+      const hasConverged = !!this.#sql.prepare(`SELECT 1 FROM run_steps WHERE run_id=? AND step='repair'
+        AND ended_at IS NOT NULL AND json_valid(checkpoint_result_json)
+        AND json_extract(checkpoint_result_json,'$.repair.laneId')=? AND json_extract(checkpoint_result_json,'$.repair.attempt')=?
+        AND json_extract(checkpoint_result_json,'$.convergence.outcome')='converged'`).get(attempt.runId,attempt.laneId,attempt.ordinal);
+      const step = advance(tx,source,repairIntegrationStep(attempt),now,undefined,
+        marker(attempt.laneId,attempt.ordinal,hasConverged || attempt.lastFailure?.reason === 'repair_exhausted' ? 'after' : 'before'));
+      this.#sql.prepare(`UPDATE repair_attempts SET state='queued',operator_resume=1,workspace_hold=0,owner_epoch=NULL,candidate_sha=?,current_step_id=?,updated_at=?
+        WHERE lane_id=? AND ordinal=?`).run(candidateSha,step.id,now,attempt.laneId,attempt.ordinal);
+      this.#sql.prepare("UPDATE repair_lanes SET state='queued',updated_at=? WHERE id=?").run(now,attempt.laneId);
+      return step;
+    }, { behavior: 'immediate' });
+    return result ? this.#result(result) : null;
+  }
+  async recoverable() {
+    return (this.#sql.prepare(`${query} WHERE a.state IN ${active}`).all() as Row[]).map(decode);
+  }
+  async #result(runStep: ReturnType<typeof advance>) {
+    const run = await this.#runs.findById(runStep.runId);
+    if (!run) throw new Error('Repair run disappeared.');
+    return { run, runStep };
+  }
+  #queue(lane: string, ordinal: number, run: string, pr: string | null, step: string, candidate: string | null, now: string) {
+    this.#sql.prepare(`INSERT INTO repair_attempts
+      (lane_id,ordinal,run_id,pull_request_id,current_step_id,state,candidate_sha,created_at,updated_at)
+      VALUES (?,?,?,?,?,'queued',?,?,?)`).run(lane, ordinal, run, pr, step, candidate, now, now);
+  }
+  async saveComment({ run, gate, pr, comment }: Parameters<RepairLaneStore['saveComment']>[0]) {
+    return this.#db.transaction(tx => {
+      const current = open(tx,run.id,gate.id);
+      if (current?.run.tenant !== run.tenant || current.step.step !== 'pr.human_review' || this.#read(run.id) ||
+          this.#held(run.id) || comment.runId !== run.id || comment.tenant !== run.tenant ||
+          comment.prReviewStepId !== gate.id || comment.target !== 'implementation' || comment.status !== 'open' ||
+          comment.thread[0]?.author.kind !== 'human') return null;
+      const bound = tx.select().from(pullRequests).where(eq(pullRequests.id,pr.id)).get();
+      if (!bound || bound.runId !== run.id || bound.tenant !== run.tenant || bound.state !== 'open' ||
+          bound.autocatalystHeadSha !== pr.headSha || bound.branch !== pr.branch || pr.base !== this.#base(run.id) ||
+          bound.url.toLowerCase() !== `https://github.com/${pr.repository}/pull/${bound.number}`.toLowerCase() ||
+          tx.select().from(runWorkspaceMetadata).where(eq(runWorkspaceMetadata.runId, run.id)).get()?.workspaceHandle !== pr.branch) return null;
+      return insertFeedback(tx,comment,'fb_' + randomUUID());
+    }, { behavior: 'immediate' });
+  }
+  async admit(input: RepairAdmission): ReturnType<RepairLaneStore['admit']> {
+    const { run, evidence, origin, returnStep, now, cap } = input;
+    repairEvidenceSchema.parse(evidence);
+    repairReturnSchema.parse(returnStep);
+    if (!Number.isSafeInteger(cap) || cap <= 0 || !['feature','enhancement','bug','chore'].includes(run.workKind)) return null;
+    const saved = this.#db.transaction(tx => {
+      if (input.deadlineMs !== undefined && Date.now() >= input.deadlineMs) return null;
+      const current = open(tx, run.id, origin.id);
+      if (!current || current.run.tenant !== run.tenant || this.#read(run.id) || this.#held(run.id)) return null;
+      const bound = evidence.pr;
+      const cause = evidence.cause;
+      const remote = cause.kind === 'ci_failure' || cause.kind === 'pr_conflict';
+      const pr = tx.select().from(pullRequests).where(eq(pullRequests.runId, run.id)).get();
+      if (pr && this.#sql.prepare(`SELECT 1 FROM pr_ci_repair_heads WHERE pull_request_id=? AND
+        (workspace_hold=1 OR state IN ('queued','running','awaiting_human','publishing')) LIMIT 1`).get(pr.id)) return null;
+      if (bound && (bound.base !== this.#base(run.id) || !pr || pr.id !== bound.id || pr.state !== 'open' || pr.tenant !== run.tenant ||
+          pr.autocatalystHeadSha !== bound.headSha || pr.branch !== bound.branch ||
+          pr.url.toLowerCase() !== `https://github.com/${bound.repository}/pull/${pr.number}`.toLowerCase() ||
+          (input.observedPr && (input.observedPr.id !== pr.id || input.observedPr.provider !== pr.provider ||
+            input.observedPr.number !== pr.number || input.observedPr.url !== pr.url)) ||
+          tx.select().from(runWorkspaceMetadata).where(eq(runWorkspaceMetadata.runId, run.id)).get()?.workspaceHandle !== pr.branch)) return null;
+      if (cause.kind === 'local') {
+        if (pr && !bound) return null;
+        const closed = { ...origin, endedAt: now, checkpointResult: input.checkpoint ?? null };
+        if (JSON.stringify(repairHandoff(closed)) !== JSON.stringify(cause.handoff) || verificationCheckpoint(closed)?.workspaceHold ||
+            (cause.handoff.trigger === 'merge_conflict' && (cause.handoff.cleanup !== 'restored' || cause.handoff.paths.length === 0))) return null;
+      } else if (!bound || current.step.step !== 'pr.human_review' || returnStep !== 'pr.finalize') return null;
+      const target = cause.kind === 'pr_conflict' ? cause.targetSha : '';
+      const key = remote && bound ? JSON.stringify([bound.id,bound.headSha,cause.kind,target]) : origin.id;
+      if (this.#sql.prepare('SELECT 1 FROM repair_lanes WHERE trigger_key=?').get(key)) return { code: 'repair_deduplicated' as const };
+      let code: 'repair_queued' | 'repair_disabled' | 'repair_budget_exhausted' = 'repair_queued';
+      let ordinal: number | null = null;
+      let used = 0;
+      if (remote && bound) {
+        const project = this.#sql.prepare(`SELECT p.repair_check_names_json AS names,p.host_repository_json AS repo,
+          p.code_host_setting_json AS setting FROM projects p JOIN conversations c ON c.project_id=p.id
+          JOIN topics t ON t.conversation_id=c.id WHERE t.id=? AND t.tenant=? AND c.tenant=? AND p.tenant=?`)
+          .get(current.run.topicId,run.tenant,run.tenant,run.tenant) as { names: string | null; repo: string; setting: string | null } | undefined;
+        if (!project?.setting) return null;
+        const repo = JSON.parse(project.repo) as { provider: string; owner: string; name: string };
+        const setting = JSON.parse(project.setting) as { provider: string; credentialRef?: unknown };
+        const names = project.names === null ? null : repairCheckNamesSchema.parse(JSON.parse(project.names));
+        if (repo.provider !== pr?.provider || setting.provider !== repo.provider || setting.credentialRef === undefined ||
+            `${repo.owner}/${repo.name}`.toLowerCase() !== bound.repository.toLowerCase() ||
+            JSON.stringify(names) !== JSON.stringify(input.checkNames ?? null)) return null;
+        if (this.#sql.prepare('SELECT 1 FROM repair_pr_observations WHERE pull_request_id=? AND head_sha=? AND cause=? AND target_key=?')
+            .get(bound.id,bound.headSha,cause.kind,target)) return { code: 'repair_deduplicated' as const };
+        if (cause.kind === 'ci_failure') {
+          if (this.#sql.prepare('SELECT 1 FROM pr_ci_repair_heads WHERE pull_request_id=? AND head_sha=?').get(bound.id,bound.headSha)) {
+            return { code: 'repair_deduplicated' as const };
+          }
+          const count = this.#sql.prepare(`SELECT count(*) AS used, coalesce(max(ordinal),0) AS latest FROM (
+            SELECT ordinal FROM pr_ci_repair_heads WHERE pull_request_id=? AND ordinal IS NOT NULL UNION ALL
+            SELECT ci_lifetime_ordinal FROM repair_pr_observations WHERE pull_request_id=? AND ci_lifetime_ordinal IS NOT NULL
+          )`).get(bound.id,bound.id) as { used: number; latest: number };
+          used = count.used;
+          const limit = input.ciLimit;
+          if (limit === undefined || !Number.isSafeInteger(limit) || limit < 0) return null;
+          if (limit === 0) code = 'repair_disabled';
+          else if (used >= limit) code = 'repair_budget_exhausted';
+          else ordinal = count.latest + 1;
+        }
+      }
+      if (cause.kind === 'human_feedback') {
+        if (input.createFeedback) {
+          const { id, input: comment } = input.createFeedback;
+          if (comment.prReviewStepId !== origin.id || comment.runId !== run.id || comment.tenant !== run.tenant ||
+              comment.target !== 'implementation' || comment.status !== 'open' || comment.thread[0]?.author.kind !== 'human') return null;
+          insertFeedback(tx,comment,id);
+        }
+        if (input.reopenFeedback) {
+          const { id, actor, body } = input.reopenFeedback;
+          const row = tx.select().from(feedback).where(eq(feedback.id,id)).get();
+          const thread = row && feedbackThreadSchema.parse(JSON.parse(row.threadJson));
+          if (!row?.prReviewStepId || row.runId !== run.id || row.tenant !== run.tenant || row.target !== 'implementation' ||
+              !['wont_fix','addressed'].includes(row.status) || thread?.[0]?.author.id !== actor.id || !body.trim()) return null;
+          tx.update(feedback).set({ status: 'open', updatedAt: now, threadJson: JSON.stringify([
+            ...thread, { id: randomUUID(), author: actor, body, createdAt: now }
+          ]) }).where(eq(feedback.id,id)).run();
+        }
+        for (const item of cause.items) {
+          const row = tx.select().from(feedback).where(eq(feedback.id,item.id)).get();
+          if (!row?.prReviewStepId || row.runId !== run.id || row.tenant !== run.tenant || row.target !== 'implementation' ||
+              row.status !== 'open' || row.title !== item.title || row.body !== item.body) {
+            // Roll back an immediate feedback write rather than recording a partial action.
+            if (input.createFeedback || input.reopenFeedback) tx.rollback();
+            return null;
+          }
+        }
+      }
+      const lane = code === 'repair_queued' ? randomUUID() : null;
+      if (lane) this.#sql.prepare(`INSERT INTO repair_lanes
+        (id,run_id,pull_request_id,origin_step_id,cause,trigger_key,return_step,attempt_cap,state,evidence_json,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,'queued',?,?,?)`).run(lane,run.id,bound?.id ?? null,origin.id,
+        cause.kind === 'local' ? cause.handoff.trigger : cause.kind,key,returnStep,cap,JSON.stringify(evidence),now,now);
+      if (remote && bound) this.#sql.prepare(`INSERT INTO repair_pr_observations
+        (pull_request_id,head_sha,cause,target_key,lane_id,origin_step_id,decision,observed_at,ci_lifetime_ordinal,evidence_json)
+        VALUES (?,?,?,?,?,?,?,?,?,?)`).run(bound.id,bound.headSha,cause.kind,target,lane,origin.id,
+        code,now,ordinal,JSON.stringify({ ...evidence, limit: input.ciLimit, used }));
+      if (!lane) return { code };
+      const candidate = cause.kind === 'local' ? (cause.handoff.trigger === 'verification_failed'
+        ? cause.handoff.candidateSha : cause.handoff.sourceSha) : bound?.headSha;
+      const step = advance(tx,current.step,repairIntegrationStep({ returnStep }),now,input.checkpoint,marker(lane,1,'before'));
+      this.#queue(lane,1,run.id,bound?.id ?? null,step.id,candidate ?? null,now);
+      return { code, step };
+    }, { behavior: 'immediate' });
+    return saved && 'step' in saved && saved.step ? { code: saved.code, transition: await this.#result(saved.step) } : saved;
+  }
+
+  async preparePublication(expected: RepairAttempt, intent: Parameters<RepairLaneStore['preparePublication']>[1], now: string) {
+    const pr = expected.evidence.pr;
+    return this.#db.transaction(tx => {
+      if (!pr || intent.expectedHeadSha !== pr.headSha || intent.attestation.repository !== pr.repository ||
+          intent.attestation.branch !== pr.branch || intent.attestation.base !== pr.base ||
+          open(tx,expected.runId,expected.stepId)?.step.step !== 'pr.open' ||
+          !this.#sql.prepare("SELECT 1 FROM pull_requests WHERE id=? AND state='open' AND autocatalyst_head_sha=?").get(pr.id,pr.headSha)) return false;
+      return this.#sql.prepare(`UPDATE repair_attempts SET publication_json=?,updated_at=?
+        WHERE lane_id=? AND ordinal=? AND current_step_id=? AND state='claimed' AND owner_epoch=?`)
+        .run(JSON.stringify({ intent }),now,expected.laneId,expected.ordinal,expected.stepId,expected.ownerEpoch).changes === 1;
+    }, { behavior: 'immediate' });
+  }
+
+  async publishing(expected: RepairAttempt, receipt: import('@autocatalyst/core').PublicationPushReceipt, now: string, checkpoint?: JsonValue) {
+    return this.#db.transaction(tx => {
+      if (open(tx,expected.runId,expected.stepId)?.step.step !== 'pr.open' || !publicationPushReceiptSchema.safeParse(receipt).success ||
+          receipt.runId !== expected.runId ||
+          receipt.branch !== expected.evidence.pr?.branch || receipt.repository !== expected.evidence.pr.repository) return false;
+      const current = this.#read(expected.runId);
+      if (!current || current.laneId !== expected.laneId || current.ordinal !== expected.ordinal ||
+          current.stepId !== expected.stepId || current.ownerEpoch !== expected.ownerEpoch) return false;
+      const publication = this.#publication(current);
+      if (current.state === 'publishing') return publication?.receipt?.headSha === receipt.headSha;
+      if (current.state !== 'claimed') return false;
+      const intent = publication?.intent;
+      if (!intent || intent.expectedHeadSha !== current.evidence.pr?.headSha || intent.attestation?.publishSha !== receipt.headSha) return false;
+      this.#sql.prepare("UPDATE repair_attempts SET state='publishing',publication_json=?,updated_at=? WHERE lane_id=? AND ordinal=?")
+        .run(JSON.stringify({ intent, receipt }),now,current.laneId,current.ordinal);
+      if (checkpoint) tx.update(runSteps).set({ checkpointResultJson: JSON.stringify(checkpoint) })
+        .where(eq(runSteps.id,current.stepId)).run();
+      this.#sql.prepare("UPDATE repair_lanes SET state='publishing',updated_at=? WHERE id=?").run(now,current.laneId);
+      return true;
+    }, { behavior: 'immediate' });
+  }
+
+  async claim(expected: RepairAttempt, epoch: string, now: string) {
+    return this.#db.transaction(tx => {
+      if (this.#held(expected.runId) || !open(tx,expected.runId,expected.stepId)) return null;
+      const changed = this.#sql.prepare(`UPDATE repair_attempts SET state='claimed',owner_epoch=?,updated_at=?
+        WHERE lane_id=? AND ordinal=? AND current_step_id=? AND state='queued' AND (owner_epoch IS NULL OR owner_epoch=?)`)
+        .run(epoch,now,expected.laneId,expected.ordinal,expected.stepId,epoch).changes;
+      if (!changed) return null;
+      this.#sql.prepare("UPDATE repair_lanes SET state='claimed',updated_at=? WHERE id=?").run(now,expected.laneId);
+      return this.#read(expected.runId);
+    }, { behavior: 'immediate' });
+  }
+
+  async move(input: Parameters<RepairLaneStore['move']>[0]) {
+    const { attempt: expected, now } = input;
+    const step = this.#db.transaction(tx => {
+      const current = this.#read(expected.runId);
+      const source = open(tx,expected.runId,expected.stepId);
+      if (!source || !current || current.laneId !== expected.laneId || current.ordinal !== expected.ordinal ||
+          current.stepId !== expected.stepId || current.state !== expected.state || current.ownerEpoch !== expected.ownerEpoch) return null;
+      if (input.retry && (!input.failure || current.state !== 'claimed' || current.ordinal >= current.cap ||
+          (current.evidence.cause.kind === 'ci_failure' && !this.#sql.prepare(
+            'SELECT 1 FROM repair_pr_observations WHERE lane_id=? AND ci_lifetime_ordinal IS NOT NULL').get(current.laneId)))) return null;
+      const pr = current.evidence.pr;
+      if (input.terminalPr) {
+        if (!pr || input.state !== 'superseded') return null;
+        if (tx.update(pullRequests).set({ state: input.terminalPr, updatedAt: now })
+          .where(and(eq(pullRequests.id,pr.id),eq(pullRequests.state,'open'))).run().changes !== 1) return null;
+      }
+      if (input.publication) {
+        if ((pr && (pr.id !== input.publication.pullRequestId || pr.headSha !== input.publication.expectedHeadSha)) ||
+            input.state !== 'succeeded') return null;
+        if (pr) {
+          const noChange = input.publication.headSha === pr.headSha;
+          if (source.step.step !== 'pr.open' || input.nextStep !== 'pr.human_review' || (noChange
+            ? current.state !== 'claimed' || current.candidateSha !== pr.headSha ||
+              (input.checkpoint as { verifiedNoChange?: boolean } | null)?.verifiedNoChange !== true
+            : current.state !== 'publishing' || this.#publication(current)?.receipt?.headSha !== input.publication.headSha)) return null;
+        }
+        const marker = pr ? eq(pullRequests.autocatalystHeadSha,pr.headSha) : isNull(pullRequests.autocatalystHeadSha);
+        if (tx.update(pullRequests).set({ autocatalystHeadSha: input.publication.headSha, updatedAt: now })
+            .where(and(eq(pullRequests.id,input.publication.pullRequestId),eq(pullRequests.state,'open'),
+              eq(pullRequests.runId,current.runId),eq(pullRequests.tenant,source.run.tenant),marker)).run().changes !== 1) return null;
+      }
+      if (input.state === 'succeeded' && input.publication && current.evidence.cause.kind === 'human_feedback') {
+        const rows = this.#sql.prepare(`SELECT checkpoint_result_json AS checkpoint FROM run_steps
+          WHERE run_id=? AND step='repair' AND ended_at IS NOT NULL AND json_valid(checkpoint_result_json)
+          AND json_extract(checkpoint_result_json,'$.repair.laneId')=? AND json_extract(checkpoint_result_json,'$.repair.attempt')=?
+          ORDER BY json_extract(occurrence_json,'$.index') DESC LIMIT 1`).get(current.runId,current.laneId,current.ordinal) as { checkpoint: string } | undefined;
+        const raw = rows && JSON.parse(rows.checkpoint);
+        const parsed = convergenceCheckpointSchema.safeParse(raw?.convergence);
+        if (!parsed.success || parsed.data.outcome !== 'converged') tx.rollback();
+        const dispositions = new Map(parsed.data?.rounds.flatMap(round => round.dispositions.map(item => [item.feedbackId, item] as const)) ?? []);
+        for (const item of current.evidence.cause.items) {
+          const disposition = dispositions.get(item.id);
+          const row = tx.select().from(feedback).where(eq(feedback.id,item.id)).get();
+          const body = disposition && (disposition.disposition === 'fixed' ? disposition.summary : disposition.reason);
+          if (!disposition || !body?.trim() || !row?.prReviewStepId || row.runId !== current.runId ||
+              row.tenant !== source.run.tenant || row.status !== 'open') { tx.rollback(); return null; }
+          const thread = feedbackThreadSchema.parse(JSON.parse(row.threadJson));
+          tx.update(feedback).set({ status: disposition.disposition === 'fixed' ? 'addressed' : 'wont_fix', updatedAt: now,
+            threadJson: JSON.stringify([...thread, { id: randomUUID(), author: { kind: 'system', id: 'repair', tenantId: row.tenant },
+              body, createdAt: now }]) }).where(and(eq(feedback.id,row.id),eq(feedback.status,'open'))).run();
+        }
+      }
+      const candidate = input.candidateSha ?? current.candidateSha;
+      const state = input.retry ? 'failed' : input.state;
+      const next = advance(tx,source.step,input.nextStep,now,input.checkpoint,
+        input.position ? marker(current.laneId,current.ordinal+(input.retry ? 1 : 0),input.position,input.initial) : input.initial,
+        input.failure?.reason);
+      this.#sql.prepare(`UPDATE repair_attempts SET state=?,owner_epoch=?,workspace_hold=?,candidate_sha=?,
+        current_step_id=?,outcome_json=?,updated_at=? WHERE lane_id=? AND ordinal=?`).run(state,
+        input.retainWriter ? current.ownerEpoch : null, input.hold ? 1 : 0,candidate,input.retry ? current.stepId : next.id,input.failure ? JSON.stringify(input.failure) : null,
+        now,current.laneId,current.ordinal);
+      this.#sql.prepare(`UPDATE repair_lanes SET state=?,last_failure_json=coalesce(?,last_failure_json),updated_at=? WHERE id=?`)
+        .run(input.retry ? 'queued' : state,input.failure ? JSON.stringify(input.failure) : null,now,current.laneId);
+      if (input.retry) this.#queue(current.laneId,current.ordinal+1,current.runId,pr?.id ?? null,next.id,candidate,now);
+      return next;
+    }, { behavior: 'immediate' });
+    return step ? this.#result(step) : null;
+  }
+}

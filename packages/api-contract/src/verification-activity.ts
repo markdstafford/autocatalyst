@@ -29,6 +29,7 @@ export const verificationActivitySchema = z.object({
   placement: verificationPlacementSchema,
   outcome: z.enum(['running', 'integrated', 'conflict', 'passed', 'failed', 'blocked', 'canceled', 'skipped', 'reused']),
   reason: z.string().optional(),
+  repairPosition: z.enum(['before', 'after', 'verify']).optional(),
   repository: z.string().optional(),
   branch: z.string().optional(),
   base: z.string().optional(),

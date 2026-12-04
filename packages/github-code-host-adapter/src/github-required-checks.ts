@@ -41,6 +41,12 @@ function safeName(value: string): string {
     ? '(redacted check name)' : value.slice(0, 160);
 }
 
+function checkName(value: unknown): string {
+  const name = boundedString(value).trim();
+  if (!name) throw new Error('ci_field_invalid');
+  return name;
+}
+
 interface Check {
   id: string;
   name: string;
@@ -63,14 +69,14 @@ function parseCheck(raw: unknown): Check {
   const required = node['isRequired'];
   if (typeof required !== 'boolean') throw new Error('ci_requiredness_unavailable');
   if (node['__typename'] === 'StatusContext') {
-    const name = boundedString(node['context']);
+    const name = checkName(node['context']);
     const time = Date.parse(boundedString(node['createdAt']));
     const value = boundedString(node['state']);
     if (!Number.isFinite(time) || !statusStates.has(value)) throw new Error('ci_status_invalid');
     return { id, name, required, value, time, key: JSON.stringify(['legacy_status', name]), kind: 'legacy_status' };
   }
   if (node['__typename'] !== 'CheckRun') throw new Error('ci_result_unsupported');
-  const name = boundedString(node['name']);
+  const name = checkName(node['name']);
   const status = boundedString(node['status']);
   if (!checkStatuses.has(status)) throw new Error('ci_status_invalid');
   const suite = object(node['checkSuite']);
@@ -92,8 +98,11 @@ function parseCheck(raw: unknown): Check {
 
 export async function readGitHubRequiredChecks(input: {
   owner: string; name: string; oid: string; number: number;
+  allChecks?: true; checkNames?: readonly string[];
   read: (args: readonly string[]) => Promise<string>;
 }): Promise<{ failures: readonly RequiredCheckEvidence[]; requiredPending: boolean }> {
+  const filter = input.checkNames && new Set(input.checkNames);
+  const included = (check: Check) => (input.allChecks || check.required) && (!filter || filter.has(check.name));
   const effective = new Map<string, Check>();
   const seen = new Set<string>();
   const uncertainScopes = new Map<string, string>();
@@ -123,7 +132,7 @@ export async function readGitHubRequiredChecks(input: {
       const check = parseCheck(raw);
       if (seen.has(check.id)) throw new Error('ci_page_changed');
       seen.add(check.id);
-      if (check.incompleteGrouping !== undefined && check.required) {
+      if (check.incompleteGrouping !== undefined && included(check)) {
         const known = uncertainScopes.get(check.incompleteGrouping);
         if (known !== undefined && known !== check.key) throw new Error('ci_rerun_ambiguous');
         uncertainScopes.set(check.incompleteGrouping, check.key);
@@ -139,8 +148,9 @@ export async function readGitHubRequiredChecks(input: {
       const failures: RequiredCheckEvidence[] = [];
       for (const check of effective.values()) {
         const conclusion = check.value.toLowerCase();
-        if (!check.required) continue;
-        if (check.kind === 'check_run' && (conclusion === 'failure' || conclusion === 'timed_out' || conclusion === 'action_required')) {
+        if (!included(check)) continue;
+        if (check.kind === 'check_run' && (conclusion === 'failure' || conclusion === 'timed_out' || conclusion === 'action_required' ||
+            (input.allChecks === true && conclusion === 'startup_failure'))) {
           failures.push({ kind: 'check_run', id: check.id, name: safeName(check.name), conclusion });
         } else if (check.kind === 'legacy_status' && (conclusion === 'failure' || conclusion === 'error')) {
           failures.push({ kind: 'legacy_status', id: check.id, name: safeName(check.name), conclusion });

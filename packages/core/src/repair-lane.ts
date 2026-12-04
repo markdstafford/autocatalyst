@@ -1,0 +1,124 @@
+import { z } from 'zod';
+import { requiredCheckEvidenceSchema, verificationShaSchema, type JsonValue, type PullRequest, type Run, type RunStep } from '@autocatalyst/api-contract';
+import { repairHandoffSchema, repairOccurrenceSchema, repairPositionSchema, type VerificationRepairHandoff } from './run-verification.js';
+import type { OrchestratedRunResult } from './orchestrator.js';
+
+export const repairCauseSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('local'), handoff: repairHandoffSchema }).strict(),
+  z.object({ kind: z.literal('ci_failure'), checks: z.array(requiredCheckEvidenceSchema).min(1).max(20) }).strict(),
+  z.object({ kind: z.literal('pr_conflict'), targetSha: verificationShaSchema }).strict(),
+  z.object({ kind: z.literal('human_feedback'), items: z.array(z.object({
+    id: z.string().min(1), title: z.string().trim().min(1), body: z.string().trim().min(1),
+    followUp: z.string().trim().min(1).optional()
+  }).strict()).min(1) }).strict()
+]);
+
+export const repairPrBindingSchema = z.object({
+  id: z.string().min(1), headSha: verificationShaSchema, branch: z.string().min(1),
+  base: z.string().min(1), repository: z.string().min(1)
+}).strict();
+
+export const repairEvidenceSchema = z.object({
+  cause: repairCauseSchema, pr: repairPrBindingSchema.optional()
+}).strict();
+
+export const repairReturnSchema = z.enum(['implementation.build', 'implementation.testing_guide', 'pr.finalize']);
+export const repairFailureSchema = z.object({
+  reason: z.string().min(1), lastReason: z.string().min(1).optional(), evidence: repairHandoffSchema.optional()
+}).strict();
+
+export type RepairEvidence = z.infer<typeof repairEvidenceSchema>;
+export type RepairPosition = z.infer<typeof repairPositionSchema>;
+export type RepairReturn = z.infer<typeof repairReturnSchema>;
+export type RepairFailure = z.infer<typeof repairFailureSchema>;
+export type RepairAttemptState = 'queued' | 'claimed' | 'awaiting_human' | 'publishing' | 'failed' | 'succeeded' | 'stopped' | 'superseded';
+
+export interface RepairAttempt {
+  readonly laneId: string;
+  readonly runId: string;
+  readonly originStepId: string;
+  readonly evidence: RepairEvidence;
+  readonly returnStep: RepairReturn;
+  readonly cap: number;
+  readonly ordinal: number;
+  readonly createdAt: string;
+  readonly stepId: string;
+  readonly state: RepairAttemptState;
+  readonly ownerEpoch: string | null;
+  readonly held: boolean;
+  readonly operatorResume: boolean;
+  readonly candidateSha: string | null;
+  readonly lastFailure: RepairFailure | null;
+}
+
+export interface RepairAdmission {
+  readonly run: Run;
+  readonly origin: RunStep;
+  readonly evidence: RepairEvidence;
+  readonly returnStep: RepairReturn;
+  readonly cap: number;
+  readonly now: string;
+  readonly checkpoint?: JsonValue;
+  readonly observedPr?: PullRequest;
+  readonly checkNames?: readonly string[];
+  readonly ciLimit?: number;
+  readonly deadlineMs?: number;
+  readonly createFeedback?: { id: string; input: import('@autocatalyst/api-contract').CreateFeedbackInput };
+  readonly reopenFeedback?: { id: string; actor: import('@autocatalyst/api-contract').NonModelPrincipal; body: string };
+}
+
+export interface RepairLaneStore {
+  saveComment(input: {
+    readonly run: Run; readonly gate: RunStep; readonly pr: NonNullable<RepairEvidence['pr']>;
+    readonly comment: import('@autocatalyst/api-contract').CreateFeedbackInput;
+  }): Promise<import('@autocatalyst/api-contract').Feedback | null>;
+  admit(input: RepairAdmission): Promise<{
+    readonly code: 'repair_queued' | 'repair_disabled' | 'repair_budget_exhausted' | 'repair_deduplicated';
+    readonly transition?: OrchestratedRunResult;
+  } | null>;
+  active(runId: string): Promise<RepairAttempt | null>;
+  held(runId: string): Promise<boolean>;
+  stopped(runId: string): Promise<RepairAttempt | null>;
+  clearDrainedHold(attempt: RepairAttempt, now: string): Promise<void>;
+  resume(input: { readonly attempt: RepairAttempt; readonly candidateSha: string; readonly now: string }): Promise<OrchestratedRunResult | null>;
+  recoverable(): Promise<readonly RepairAttempt[]>;
+  preparePublication(attempt: RepairAttempt, intent: {
+    readonly expectedHeadSha: string;
+    readonly attestation: NonNullable<ReturnType<typeof import('./pr-publication.js').publicationAttestation>>;
+  }, now: string): Promise<boolean>;
+  publishing(attempt: RepairAttempt, receipt: import('./pr-publication.js').PublicationPushReceipt, now: string, checkpoint?: JsonValue): Promise<boolean>;
+  claim(attempt: RepairAttempt, epoch: string, now: string): Promise<RepairAttempt | null>;
+  move(input: {
+    readonly attempt: RepairAttempt;
+    readonly state: RepairAttemptState;
+    readonly now: string;
+    readonly nextStep: string;
+    readonly position?: RepairPosition;
+    readonly checkpoint?: JsonValue;
+    readonly initial?: JsonValue;
+    readonly failure?: RepairFailure;
+    readonly retry?: true;
+    readonly hold?: true;
+    readonly retainWriter?: true;
+    readonly candidateSha?: string;
+    readonly publication?: { readonly pullRequestId: string; readonly headSha: string; readonly expectedHeadSha?: string };
+    readonly terminalPr?: 'merged' | 'closed';
+  }): Promise<OrchestratedRunResult | null>;
+}
+
+export function repairReturn(handoff: VerificationRepairHandoff): RepairReturn {
+  switch (handoff.placement) {
+    case 'before_build': return 'implementation.build';
+    case 'after_build': return 'implementation.testing_guide';
+    case 'pr_finalization': return 'pr.finalize';
+  }
+}
+
+export function repairIntegrationStep(attempt: Pick<RepairAttempt, 'returnStep'>) {
+  return attempt.returnStep === 'pr.finalize' ? 'pr.integrate' : 'implementation.integrate';
+}
+
+export function repairOccurrence(step: RunStep | null | undefined) {
+  const parsed = repairOccurrenceSchema.safeParse((step?.checkpointResult as { repair?: unknown } | null)?.repair);
+  return parsed.success ? parsed.data : undefined;
+}

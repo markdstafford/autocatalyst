@@ -53,7 +53,11 @@ export function VerificationEvidence({ step, readLog }: { step: RunStep; readLog
   const [downloadError, setDownloadError] = useState('');
   const evidence = verificationEvidence(step);
   if (!evidence) return null;
+  const scheduled = step.systemActivity?.some(item => item.kind === 'repair_trigger' && item.code === 'repair_queued');
+  const placement = evidence.repairPosition === 'before' ? 'Pre-repair integration' :
+    evidence.repairPosition === 'after' ? 'Post-repair integration' : evidence.repairPosition === 'verify' ? 'Repair verification' : undefined;
   return <section className="space-y-1 border-l border-border pl-3 text-sm break-words" aria-label="Verification evidence">
+    {placement ? <p className="text-subtext">{placement}</p> : null}
     <p className="font-medium">{evidence.reason === 'verification_no_workspace_backend' ? 'Not run — no repository workspace configured' : outcomes[evidence.outcome]}</p>
     {evidence.outcome !== 'reused' ? <time dateTime={evidence.timestamp}>{evidence.timestamp}</time> : null}
     {evidence.executionMode === 'native_unsandboxed' ? <p>Native host execution (unsandboxed)</p> : null}
@@ -63,14 +67,14 @@ export function VerificationEvidence({ step, readLog }: { step: RunStep; readLog
     {evidence.candidateSha ? <p>Candidate <code>{evidence.candidateSha}</code></p> : null}
     {evidence.testedSha ? <p>Tested <code>{evidence.testedSha}</code></p> : null}
     {evidence.reusedFromStepId ? <p><a className="text-primary underline" href={'#verification-' + evidence.reusedFromStepId}>Original verification in Activity</a></p> : null}
-    {evidence.outcome === 'conflict' ? <p>
+    {evidence.outcome === 'conflict' && !scheduled && !placement ? <p>
       An authorized host operator must commit the merge resolution for the recorded source and target on the retained run branch before Resume.
       {' '}<a className="text-primary underline" href={hostProcedure + '#resolve-a-pinned-merge-conflict'}>Host procedure</a>
     </p> : null}
     {evidence.cleanup ? <p>{evidence.cleanup === 'restored' ? 'The original clean source was restored.' : 'Cleanup could not be proved. The workspace is held for host inspection.'}</p> : null}
     {evidence.paths?.length ? <ul className="list-inside list-disc">{evidence.paths.map(path => <li key={path}>{path}</li>)}</ul> : null}
     {evidence.pathsTruncated ? <p>More conflicting paths were retained in the handoff.</p> : null}
-    {evidence.outcome === 'failed' && evidence.cleanup !== 'inspection_required' ? <p>Resume sends the candidate back to build with the failure evidence.</p> : null}
+    {evidence.outcome === 'failed' && !scheduled && !placement && evidence.cleanup !== 'inspection_required' ? <p>Resume sends the candidate back to build with the failure evidence.</p> : null}
     {evidence.outcome === 'blocked' && evidence.reason ? <p>
       {prerequisites[evidence.reason] ?? 'Correct the reported prerequisite before resuming: ' + evidence.reason}
       {evidence.cleanup === 'inspection_required' || evidence.reason === 'verification_workspace_held' ?

@@ -167,7 +167,7 @@ export class AcceptanceController {
 
   private decision(failed: number, untried: number): ImplementationDecision | undefined {
     return this.atGate && this.ready() ? {
-      failed, untried, open: this.feedback.filter(item => item.status === 'open').length
+      failed, untried, open: this.feedback.filter(item => !item.prReviewStepId && item.status === 'open').length
     } : undefined;
   }
 

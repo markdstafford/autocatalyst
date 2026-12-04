@@ -229,9 +229,91 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
 
   const integrationLeasePath = async (input: PublicationWorkspace) => resolve(input.workspaceRepoRoot,
     (await git(input, ['rev-parse', '--git-path', integrationLeaseName])).trim());
+  const retained = new Map<string, {
+    lease: VerificationLease; source: string; target: string; paths: ReadonlySet<string>; index: string;
+  }>();
+  const retainedKey = (input: PublicationWorkspace, owner: string) => JSON.stringify([input.workspaceRepoRoot, owner]);
+  const mergeMatches = async (input: PublicationWorkspace, merge: { source: string; target: string }) =>
+    (await git(input, ['symbolic-ref', '-q', 'HEAD'])).trim() === ref(input.branch) &&
+    sha(await git(input, ['rev-parse', '--verify', 'HEAD'])) === merge.source &&
+    sha(await git(input, ['rev-parse', '--verify', 'MERGE_HEAD'])) === merge.target;
+
+  const protectedPath = (path: string, protectedPaths: readonly string[]) =>
+    !safePath(path) || path === 'context-human' || path.startsWith('context-human/') || protectedPaths.includes(path);
   const readCandidate: PublicationGitPort['readCandidate'] = async input => candidate(input).catch(() => null);
   return {
     readCandidate,
+    async repairReviewDiff(input, sourceSha, candidateSha) {
+      if (await readCandidate(input) !== candidateSha) return '';
+      return (await git(input, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames',
+        fullGitSha.parse(sourceSha), fullGitSha.parse(candidateSha), '--'])).slice(0, 12_000);
+    },
+    async commitRepairEdits(input, sourceSha, round, protectedPaths, allowedPaths) {
+      const lease = VerificationLease.acquire(await integrationLeasePath(input));
+      if (!lease) throw new Error('repair_workspace_held');
+      let held = false;
+      try {
+        if (await candidate(input, true) !== sourceSha ||
+            await git(input, ['diff', '--cached', '--name-only', '-z']) !== '') throw new Error('repair_candidate_changed');
+        const tracked = await git(input, ['diff', '--name-only', '--no-renames', '-z']);
+        const untracked = await git(input, ['ls-files', '--others', '--exclude-standard', '-z']);
+        const paths = [...new Set((tracked + untracked).split('\0').filter(Boolean))];
+        if (paths.some(path => protectedPath(path, protectedPaths) || (allowedPaths && !allowedPaths.includes(path)))) throw new Error('repair_protected_path');
+        if (!paths.length) return { commitSha: null, changedFileCount: 0, changedFilePaths: [] };
+        await git(input, ['--literal-pathspecs', 'add', '-A', '--', ...paths], false, undefined, false, lease);
+        if (await candidate(input, true) !== sourceSha) throw new Error('repair_candidate_changed');
+        await git(input, ['commit', '--no-verify', '-m', 'repair: convergence round ' + round], false, undefined, false, lease);
+        const commitSha = await readCandidate(input);
+        if (!commitSha || (await git(input, ['rev-list', '--parents', '-n', '1', commitSha])).trim() !== commitSha + ' ' + sourceSha) {
+          held = true;
+          throw new Error('repair_candidate_changed');
+        }
+        return { commitSha, changedFileCount: paths.length, changedFilePaths: paths };
+      } finally { lease.release(held || lease.groupIsLive()); }
+    },
+    async completeRepairMerge(input, owner, protectedPaths = []) {
+      const key = retainedKey(input, owner);
+      const merge = retained.get(key);
+      if (!merge) return null;
+      try {
+        if ([...merge.paths].some(path => protectedPath(path, protectedPaths)) || !await mergeMatches(input, merge) || await git(input, ['ls-files', '--stage', '-z']) !== merge.index) return null;
+        const changed = await git(input, ['diff', '--name-only', '--no-renames', '-z']);
+        const untracked = await git(input, ['ls-files', '--others', '--exclude-standard', '-z']);
+        if ([...changed.split('\0'), ...untracked.split('\0')].some(path => path && !merge.paths.has(path))) return null;
+        await git(input, ['--literal-pathspecs', 'add', '-A', '--', ...merge.paths], false, undefined, false, merge.lease);
+        if (await git(input, ['ls-files', '-u', '-z']) !== '' || !await mergeMatches(input, merge)) return null;
+        try {
+          await git(input, ['--literal-pathspecs', 'diff', '--cached', '--check', '--', ...merge.paths]);
+        } catch (error) {
+          const failure = error as { code?: unknown; stdout?: unknown };
+          if (typeof failure.code !== 'number' || typeof failure.stdout !== 'string' ||
+              !failure.stdout || failure.stdout.includes('leftover conflict marker')) return null;
+          // Git also reports whitespace warnings. Those are not unresolved
+          // conflicts and are assessed separately by project verification.
+        }
+        await git(input, ['commit', '--no-edit', '--no-verify'], false, undefined, false, merge.lease);
+        const head = await readCandidate(input);
+        if (!head || (await git(input, ['rev-list', '--parents', '-n', '1', head])).trim() !==
+            [head, merge.source, merge.target].join(' ')) return null;
+        retained.delete(key);
+        merge.lease.release(false);
+        return head;
+      } catch { return null; }
+    },
+    async abortRepairMerge(input, owner) {
+      const key = retainedKey(input, owner);
+      const merge = retained.get(key);
+      if (!merge) return false;
+      let restored = false;
+      try {
+        if (!merge.lease.groupIsLive() && await mergeMatches(input, merge)) {
+          await git(input, ['merge', '--abort'], false, undefined, false, merge.lease);
+          restored = await readCandidate(input) === merge.source;
+        }
+        return restored;
+      } catch { return false; }
+      finally { retained.delete(key); merge.lease.release(!restored); }
+    },
     readIdleHead: input => candidate(input, true).catch(() => null),
     async workspaceHeld(input) {
       try {
@@ -267,22 +349,35 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
       catch { return { kind: 'workspace_unavailable' }; }
       if (!lease) return { kind: 'workspace_unavailable', hold: true };
       let inspectionRequired = false;
+      let keepLease = false;
       try {
         const sourceSha = await readCandidate(input);
         if (sourceSha === null || (expectedSource !== undefined && sourceSha !== expectedSource)) return { kind: 'workspace_unavailable' };
-        const pin = `refs/autocatalyst/integration/${randomUUID()}`;
         let targetSha: string;
-        try {
-          await git(input, ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--refmap=', '--', input.remote, `${ref(input.base)}:${pin}`], true, undefined, false, lease, options?.signal);
-          targetSha = sha(await git(input, ['rev-parse', '--verify', `${pin}^{commit}`]));
-        } catch {
-          if (lease.groupIsLive()) {
-            inspectionRequired = true;
-            return { kind: 'workspace_unavailable', sourceSha, hold: true };
+        if (options?.pinnedTarget) {
+          // Only a repair of an already observed conflict can use the recorded
+          // commit. Post-repair integration still fetches the live target.
+          if (!options.retainConflictFor || !expectedSource) return { kind: 'target_unverified', sourceSha };
+          try {
+            targetSha = fullGitSha.parse(options.pinnedTarget);
+            if (sha(await git(input, ['rev-parse', '--verify', `${targetSha}^{commit}`])) !== targetSha) {
+              return { kind: 'target_unverified', sourceSha };
+            }
+          } catch { return { kind: 'target_unverified', sourceSha }; }
+        } else {
+          const pin = `refs/autocatalyst/integration/${randomUUID()}`;
+          try {
+            await git(input, ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--refmap=', '--', input.remote, `${ref(input.base)}:${pin}`], true, undefined, false, lease, options?.signal);
+            targetSha = sha(await git(input, ['rev-parse', '--verify', `${pin}^{commit}`]));
+          } catch {
+            if (lease.groupIsLive()) {
+              inspectionRequired = true;
+              return { kind: 'workspace_unavailable', sourceSha, hold: true };
+            }
+            return { kind: 'target_unverified', sourceSha };
+          } finally {
+            if (!lease.groupIsLive()) await git(input, ['update-ref', '-d', pin]).catch(() => undefined);
           }
-          return { kind: 'target_unverified', sourceSha };
-        } finally {
-          if (!lease.groupIsLive()) await git(input, ['update-ref', '-d', pin]).catch(() => undefined);
         }
         if (options?.pin && !await options.pin(sourceSha, targetSha)) return { kind: 'workspace_unavailable', sourceSha, targetSha };
         if (await readCandidate(input) !== sourceSha) return { kind: 'workspace_unavailable', sourceSha, targetSha };
@@ -326,6 +421,16 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
             const mergeHead = sha(await git(input, ['rev-parse', '--verify', 'MERGE_HEAD']));
             const head = sha(await git(input, ['rev-parse', '--verify', 'HEAD']));
             if (mergeHead === targetSha && head === sourceSha) {
+              const rawPaths = unmerged.split('\0').filter(Boolean);
+              if (options?.retainConflictFor && !options.signal?.aborted && paths.length > 0 && paths.length <= 100 &&
+                  rawPaths.every(safePath)) {
+                const index = await git(input, ['ls-files', '--stage', '-z']);
+                retained.set(retainedKey(input, options.retainConflictFor), {
+                  source: sourceSha, target: targetSha, paths: new Set(paths), index, lease
+                });
+                keepLease = true;
+                return { kind: 'conflict', sourceSha, targetSha, paths, cleanup: 'inspection_required', retained: true };
+              }
               await git(input, ['merge', '--abort'], false, undefined, false, lease);
               if (await readCandidate(input) === sourceSha) cleanup = 'restored';
             }
@@ -333,7 +438,7 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
           inspectionRequired = cleanup === 'inspection_required';
           return { kind: 'conflict', sourceSha, targetSha, paths, cleanup };
         }
-      } finally { lease.release(inspectionRequired); }
+      } finally { if (!keepLease) lease.release(inspectionRequired); }
     },
     async verifyFreeze(input, reviewedSha, freeze) {
       const publishSha = await readCandidate(input);

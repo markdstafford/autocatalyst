@@ -24,3 +24,6 @@ The control plane borrows an existing trusted host supervisor through an executa
 **Constraints:** Fresh final review, unchanged tool policy, verified workspace/generation and occurrence ownership, no retry after possible prompt submission, no durable native handle or provider identity in operational logs.
 
 **Rejected:** Hashing PR identity into the stable key (prevents first adoption); binding a user/model path without core acceptance; recording cumulative Claude totals for a reused query; deleting native transcripts based on an in-process lease. This does not qualify disk-backed continuity.
+
+The build-to-repair adoption applies only to pre-cutover #201 work. The shared #231 lane starts
+fresh with repair-scoped evidence, independent role routing, and no build conversation handle.

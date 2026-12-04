@@ -413,3 +413,5 @@ export { deriveTestResultOutcome, loadLatestFinalTestingPass, testingNotesForPas
 export type { WriteTestingGuidePassInput, FinalizeTestingGuidePassInput, TestingGuidePassDecision } from './domain-repositories.js';
 export { TestingGuidePassConflictError } from './domain-repositories.js';
 export * from './docs-review.js';
+
+export * from './repair-lane.js';

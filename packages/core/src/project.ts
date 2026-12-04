@@ -201,6 +201,7 @@ export async function createProject(
     issueTrackerSetting: request.issueTrackerSetting ?? null,
     codeHostSetting: request.codeHostSetting ?? null,
     credentialRefs: request.credentialRefs ?? [],
+    ...(request.repairCheckNames !== undefined ? { repairCheckNames: request.repairCheckNames } : {}),
     ...(request.verification !== undefined ? { verification: request.verification } : {}),
     ...(request.allowUnsandboxedHostVerification !== undefined ? { allowUnsandboxedHostVerification: request.allowUnsandboxedHostVerification } : {}),
     ...(request.agentSandbox !== undefined ? { agentSandbox: request.agentSandbox } : {})
@@ -254,6 +255,7 @@ export async function updateProject(
   await assertCredentialReferencesExist(secretExistence, collectUpdateCredentialReferences(request));
 
   const update: UpdateProjectInput = {
+    ...(request.repairCheckNames !== undefined ? { repairCheckNames: request.repairCheckNames } : {}),
     ...(request.verification !== undefined ? { verification: request.verification === null ? null : projectVerificationSchema.parse(request.verification) } : {}),
     ...(request.allowUnsandboxedHostVerification !== undefined ? { allowUnsandboxedHostVerification: request.allowUnsandboxedHostVerification } : {}),
     ...(request.displayName !== undefined ? { displayName: request.displayName } : {}),

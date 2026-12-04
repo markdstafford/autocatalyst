@@ -73,6 +73,7 @@ import {
   principalSchema,
   projectAgentSandboxSchema,
   projectVerificationSchema,
+  repairCheckNamesSchema,
   projectSchema,
   publicationSchema,
   pullRequestSchema,
@@ -295,6 +296,7 @@ export class DrizzleProjectRepository implements ProjectRepository {
       codeHostSetting: parsed.codeHostSetting,
       credentialRefs: parsed.credentialRefs,
       ...(parsed.verification ? { verification: parsed.verification } : {}),
+      ...(parsed.repairCheckNames ? { repairCheckNames: parsed.repairCheckNames } : {}),
       allowUnsandboxedHostVerification: parsed.allowUnsandboxedHostVerification ?? false,
       ...(parsed.agentSandbox !== undefined ? { agentSandbox: parsed.agentSandbox } : {}),
       createdAt: now,
@@ -312,6 +314,7 @@ export class DrizzleProjectRepository implements ProjectRepository {
       issueTrackerSettingJson: nullableJsonForRow(projectSettingReferenceSchema, project.issueTrackerSetting),
       codeHostSettingJson: nullableJsonForRow(projectSettingReferenceSchema, project.codeHostSetting),
       credentialRefsJson: stringifyJsonValue(credentialReferenceArraySchema, project.credentialRefs),
+      repairCheckNamesJson: nullableJsonForRow(repairCheckNamesSchema, project.repairCheckNames ?? null),
       verificationJson: nullableJsonForRow(projectVerificationSchema, project.verification ?? null),
       allowUnsandboxedHostVerification: project.allowUnsandboxedHostVerification ? 1 : 0,
       agentSandboxJson: project.agentSandbox === undefined ? null : stringifyJsonValue(projectAgentSandboxSchema, project.agentSandbox),
@@ -375,6 +378,9 @@ export class DrizzleProjectRepository implements ProjectRepository {
     if (input.verification !== undefined) {
       changes.verificationJson = nullableJsonForRow(projectVerificationSchema, input.verification);
     }
+    if (input.repairCheckNames !== undefined) {
+      changes.repairCheckNamesJson = nullableJsonForRow(repairCheckNamesSchema, input.repairCheckNames);
+    }
     if (input.allowUnsandboxedHostVerification !== undefined) {
       changes.allowUnsandboxedHostVerification = input.allowUnsandboxedHostVerification ? 1 : 0;
     }
@@ -425,6 +431,7 @@ export class DrizzleProjectRepository implements ProjectRepository {
       codeHostSetting: parseNullableJsonValue(projectSettingReferenceSchema, row.codeHostSettingJson),
       credentialRefs: parseJsonValue(credentialReferenceArraySchema, row.credentialRefsJson),
       ...(verification ? { verification } : {}),
+      ...(row.repairCheckNamesJson !== null ? { repairCheckNames: parseJsonValue(repairCheckNamesSchema, row.repairCheckNamesJson) } : {}),
       allowUnsandboxedHostVerification: row.allowUnsandboxedHostVerification === 1,
       ...(agentSandboxState.kind === 'valid' ? { agentSandbox: agentSandboxState.value } : {}),
       createdAt: row.createdAt,
@@ -1217,7 +1224,7 @@ export class DrizzleArtifactRepository implements ArtifactRepository {
 // Feedback
 // ---------------------------------------------------------------------------
 
-function insertFeedback(db: DrizzleDb | DrizzleTx, input: CreateFeedbackInput, id: string, retryable = false): Feedback {
+export function insertFeedback(db: DrizzleDb | DrizzleTx, input: CreateFeedbackInput, id: string, retryable = false): Feedback {
   const parsed = createFeedbackInputSchema.parse(input);
   const parentRows = db.select({ id: runs.id }).from(runs).where(eq(runs.id, parsed.runId)).limit(1).all();
   requireParent(parentRows, parsed.runId, 'Run');
@@ -1228,6 +1235,7 @@ function insertFeedback(db: DrizzleDb | DrizzleTx, input: CreateFeedbackInput, i
     owner: parsed.owner,
     tenant: parsed.tenant,
     target: parsed.target,
+    ...(parsed.prReviewStepId ? { prReviewStepId: parsed.prReviewStepId } : {}),
     status: parsed.status,
     title: parsed.title,
     body: parsed.body,
@@ -1243,6 +1251,7 @@ function insertFeedback(db: DrizzleDb | DrizzleTx, input: CreateFeedbackInput, i
     ownerJson: stringifyJsonValue(nonModelPrincipalSchema, entity.owner),
     tenant: entity.tenant,
     target: entity.target,
+    prReviewStepId: entity.prReviewStepId ?? null,
     status: entity.status,
     title: entity.title,
     body: entity.body,
@@ -1407,6 +1416,7 @@ export class DrizzleFeedbackRepository implements FeedbackRepository {
       owner: parseJsonValue(nonModelPrincipalSchema, row.ownerJson),
       tenant: row.tenant,
       target: row.target,
+      ...(row.prReviewStepId ? { prReviewStepId: row.prReviewStepId } : {}),
       status: row.status,
       title: row.title,
       body: row.body,

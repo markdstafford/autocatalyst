@@ -48,6 +48,8 @@ interface GitHubPullRequestResponse {
   readonly headRefName: string;
   readonly mergedAt?: string | null;
   readonly headRefOid?: unknown;
+  readonly baseRefOid?: unknown;
+  readonly mergeable?: unknown;
   readonly headRepository?: { name?: unknown } | null;
   readonly headRepositoryOwner?: { login?: unknown } | null;
   readonly baseRefName?: unknown;
@@ -111,7 +113,7 @@ class GitHubCodeHostAdapter implements CodeHostPort {
     return this.readWithDeadline(input, input.deadlineMs);
   }
 
-  async observeCi(input: ReadCodeHostPullRequestInput & { readonly deadlineMs: number }) {
+  async observeCi(input: ReadCodeHostPullRequestInput & { readonly deadlineMs: number; readonly allChecks?: true; readonly checkNames?: readonly string[] }) {
     const repo = repositorySlug(input.target);
     if (input.target.provider !== 'github' || !/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/iu.test(repo) ||
         !Number.isSafeInteger(input.number) || input.number <= 0) {
@@ -122,18 +124,23 @@ class GitHubCodeHostAdapter implements CodeHostPort {
         throw new CodeHostError('unsafe_provider_error', 'GitHub pull request identity changed.');
       }
     };
-    const first = await this.readWithDeadline(input, input.deadlineMs);
+    const first = await this.readWithDeadline(input, input.deadlineMs, input.allChecks);
     validateIdentity(first);
     if (first.state !== 'open' || first.headSha === undefined || first.baseBranch === undefined ||
         first.headRepository?.toLowerCase() !== repo.toLowerCase()) return { facts: first, failures: null };
     const checks = await readGitHubRequiredChecks({
       owner: input.target.owner, name: input.target.name, oid: first.headSha, number: input.number,
+      ...(input.allChecks ? { allChecks: input.allChecks } : {}),
+      ...(input.checkNames ? { checkNames: input.checkNames } : {}),
       read: args => this.runGh(args, input.credential.token, { provider: 'github', repository: repo, number: input.number }, input.deadlineMs)
     }).catch(() => null);
     // Obtain terminal evidence even when checks were unreadable. A failed second read
     // cannot certify any CI snapshot, but a verified terminal read never requires CI.
-    const last = await this.readWithDeadline(input, input.deadlineMs).catch(() => null);
-    if (last === null) return { facts: first, failures: null };
+    const last = await this.readWithDeadline(input, input.deadlineMs, input.allChecks).catch(() => null);
+    if (last === null) {
+      const { conflictingTargetSha: _unconfirmed, ...facts } = first;
+      return { facts, failures: null };
+    }
     validateIdentity(last);
     const unchanged = last.state === 'open' && first.headSha === last.headSha && first.branch === last.branch &&
       first.headRepository === last.headRepository && first.baseBranch === last.baseBranch;
@@ -141,12 +148,12 @@ class GitHubCodeHostAdapter implements CodeHostPort {
       : { facts: last, failures: null };
   }
 
-  private async readWithDeadline(input: ReadCodeHostPullRequestInput, deadlineMs?: number): Promise<CodeHostPullRequestFacts> {
+  private async readWithDeadline(input: ReadCodeHostPullRequestInput, deadlineMs?: number, observeConflict?: true): Promise<CodeHostPullRequestFacts> {
     const repo = repositorySlug(input.target);
     const args = [
       'pr', 'view', String(input.number),
       '--repo', repo,
-      '--json', PR_JSON_FIELDS
+      '--json', observeConflict ? `${PR_JSON_FIELDS},baseRefOid,mergeable` : PR_JSON_FIELDS
     ];
 
     const stdout = await this.runGh(args, input.credential.token, {
@@ -354,6 +361,9 @@ class GitHubCodeHostAdapter implements CodeHostPort {
       ...(typeof response.headRefOid === 'string' && /^[a-f0-9]{40}$/u.test(response.headRefOid) ? { headSha: response.headRefOid } : {}),
       ...(typeof response.headRepository?.name === 'string' && typeof response.headRepositoryOwner?.login === 'string'
         ? { headRepository: `${response.headRepositoryOwner.login}/${response.headRepository.name}` } : {}),
+      ...(state === 'open' && response.mergeable === 'CONFLICTING' &&
+          typeof response.baseRefOid === 'string' && /^[a-f0-9]{40}$/u.test(response.baseRefOid)
+        ? { conflictingTargetSha: response.baseRefOid } : {}),
       ...(typeof response.baseRefName === 'string' ? { baseBranch: response.baseRefName } : {})
     };
   }

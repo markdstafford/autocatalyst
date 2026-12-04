@@ -47,6 +47,8 @@ export interface CodeHostPullRequestFacts {
   readonly headSha?: string | undefined;
   readonly headRepository?: string | undefined;
   readonly baseBranch?: string | undefined;
+  /** Only set for affirmative provider content conflicts on an open exact-head PR. */
+  readonly conflictingTargetSha?: string | undefined;
 }
 
 export interface CreateCodeHostPullRequestInput {
@@ -97,7 +99,7 @@ export type RequiredCheckEvidence = Readonly<{
   summary?: string;
   excerpts?: readonly { sequence: number; text: string }[];
 } & (
-  | { kind: 'check_run'; conclusion: 'failure' | 'timed_out' | 'action_required' }
+  | { kind: 'check_run'; conclusion: 'failure' | 'timed_out' | 'action_required' | 'startup_failure' }
   | { kind: 'legacy_status'; conclusion: 'failure' | 'error' }
 )>;
 
@@ -109,7 +111,7 @@ export type CodeHostCiObservation = {
 };
 
 export interface CodeHostPort {
-  observeCi?(input: ReadCodeHostPullRequestInput & { readonly deadlineMs: number }): Promise<CodeHostCiObservation>;
+  observeCi?(input: ReadCodeHostPullRequestInput & { readonly deadlineMs: number; readonly allChecks?: true; readonly checkNames?: readonly string[] }): Promise<CodeHostCiObservation>;
   create(input: CreateCodeHostPullRequestInput): Promise<CodeHostPullRequestFacts>;
   read(input: ReadCodeHostPullRequestInput): Promise<CodeHostPullRequestFacts>;
   findByBranch(input: FindCodeHostPullRequestByBranchInput): Promise<CodeHostPullRequestFacts | null>;

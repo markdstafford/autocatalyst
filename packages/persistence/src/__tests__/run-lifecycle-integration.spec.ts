@@ -40,13 +40,16 @@ describe('feature run lifecycle integration', () => {
             runStep: { phase: 'pr', step, role: 'none', startedAt: '2026-01-01T00:00:00.000Z', endedAt: null, durationMs: null }
           });
         }));
-        // Model the database just before 0018. Remove later additive columns
-        // before replaying the workspace variant and Project migrations.
+        // Model the database just before 0018. Dropping the repair tables in
+        // dependency order also drops their indexes.
         const sqlite = asInternalSqliteDatabase(db).client;
         sqlite.exec('ALTER TABLE runs DROP COLUMN workflow_variant');
         sqlite.exec('ALTER TABLE projects DROP COLUMN agent_sandbox_json');
         sqlite.exec('ALTER TABLE projects DROP COLUMN verification_json');
         sqlite.exec('ALTER TABLE projects DROP COLUMN allow_unsandboxed_host_verification');
+        sqlite.exec('DROP TABLE repair_pr_observations; DROP TABLE repair_attempts; DROP TABLE repair_lanes');
+        sqlite.exec('ALTER TABLE feedback DROP COLUMN pr_review_step_id');
+        sqlite.exec('ALTER TABLE projects DROP COLUMN repair_check_names_json');
         const workflowVariantMigrationTime = 1796007600000; // _journal.json: 0018_run_workflow_variant
         sqlite.prepare('DELETE FROM __drizzle_migrations WHERE created_at >= ?').run(workflowVariantMigrationTime);
         await migrateSqliteDatabase(db);

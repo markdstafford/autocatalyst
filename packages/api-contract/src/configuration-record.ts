@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { modelRatePublicationSchema, modelRateSettingsSchema } from './model-rate-table.js';
+import { skillRefSchema } from './execution-context.js';
 import { secretHandleSchema } from './secret.js';
 import { inferenceSettingsSchema, modelIdentitySchema, sessionRoleSchema } from './domain-value-objects.js';
 
@@ -95,6 +96,7 @@ export const modelRoutingEntrySchema = z.object({
   id: z.string().min(1),
   route: modelRouteKeySchema,
   profileId: z.string().min(1),
+  skillRefs: z.array(skillRefSchema).max(20).optional(),
   enabled: z.boolean().optional()
 }).strict();
 

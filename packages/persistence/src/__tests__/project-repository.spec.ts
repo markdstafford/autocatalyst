@@ -71,6 +71,16 @@ describe('DrizzleProjectRepository tenant-scoped operations', () => {
     });
   });
 
+  it('persists named CI repair checks, preserves omission and clears explicit null', async () => {
+    await withRepositories(async repos => {
+      const project = await repos.projects.create({ ...createInput(ownerA, 'tenant_a', 'filtered'), repairCheckNames: [' Tests '] });
+      expect(project.repairCheckNames).toEqual(['Tests']);
+      expect((await repos.projects.update('tenant_a', project.id, { displayName: 'Renamed' }))?.repairCheckNames).toEqual(['Tests']);
+      await expect(repos.projects.update('tenant_a', project.id, { repairCheckNames: ['Tests',' Tests '] })).rejects.toThrow();
+      expect(await repos.projects.update('tenant_a', project.id, { repairCheckNames: null })).not.toHaveProperty('repairCheckNames');
+    });
+  });
+
   it('update changes only allowed fields and always changes updatedAt', async () => {
     await withRepositories(async (repos) => {
       const project = await repos.projects.create(createInput(ownerA, 'tenant_a', 'mutable'));

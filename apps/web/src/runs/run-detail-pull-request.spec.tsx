@@ -1,4 +1,4 @@
-import type { PullRequestCheckFailureReason, Run } from '@autocatalyst/api-contract';
+import type { PullRequestCheckFailureReason, Run, RunStep } from '@autocatalyst/api-contract';
 import { ControlPlaneClientError } from '@autocatalyst/sdk';
 import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -55,6 +55,38 @@ async function expectOpenCheck() {
   expect(screen.getByTestId('pane-summary-pr').textContent).toContain('Open');
   expect(screen.getByRole('button', { name: 'Check now' }).getAttribute('aria-disabled')).not.toBe('true');
 }
+
+it('binds comments and requests to the displayed PR review and explains a stale decision after refreshing', async () => {
+  const user = userEvent.setup();
+  const scripted = setup();
+  const first: RunStep = { id: 'pr-review-1', runId: review.id, phase: 'pr', step: 'pr.human_review',
+    role: 'human', startedAt: review.createdAt, endedAt: null, durationMs: null, occurrence: { index: 1, attempt: 1 },
+    checkpointResult: null, confirmedHeadSha: 'a'.repeat(40) };
+  const second: RunStep = { ...first, id: 'pr-review-2', occurrence: { index: 2, attempt: 2 }, confirmedHeadSha: 'b'.repeat(40) };
+  scripted.setSteps([first]);
+  const create = vi.spyOn(scripted.client, 'createRunFeedback');
+  renderPane(review, scripted);
+  await user.type(await screen.findByRole('textbox', { name: 'General feedback' }), 'Clarify the label');
+  await user.click(screen.getByRole('button', { name: 'Add feedback' }));
+  await screen.findByRole('button', { name: 'Request changes' });
+  expect(create).toHaveBeenCalledExactlyOnceWith(review.id,
+    { target: 'implementation', prReviewStepId: first.id, title: 'Clarify the label', body: 'Clarify the label' });
+  expect(scripted.replyCalls).toEqual([]);
+
+  scripted.setSteps([{ ...first, endedAt: review.updatedAt, durationMs: 0 }, second]);
+  scripted.setReplyError(new ControlPlaneClientError(409, { error: {
+    code: 'conflict', message: 'The pull request review changed. Refresh and try again.', details: { code: 'stale_pr_review' }
+  } }));
+  await user.click(screen.getByRole('button', { name: 'Request changes' }));
+  expect(scripted.replyCalls).toEqual([{ kind: 'request_changes', prReviewStepId: first.id }]);
+  await screen.findByText(second.confirmedHeadSha!);
+  expect(screen.getByRole('alert').textContent).toContain('The pull request review changed.');
+  expect(screen.getAllByText('Clarify the label')).toHaveLength(2);
+
+  scripted.setReplyError(undefined);
+  await user.click(screen.getByRole('button', { name: 'Request changes' }));
+  expect(scripted.replyCalls.at(-1)).toEqual({ kind: 'request_changes', prReviewStepId: second.id });
+});
 
 it.each([
   failed, done,

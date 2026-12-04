@@ -35,3 +35,5 @@ export type { InternalSqliteDatabase, SqliteDatabase } from './sqlite.js';
 
 export { DrizzleRepairRepository } from './pr-ci-repair-repository.js';
 export { DrizzleDocsStore } from './domain-repositories.js';
+
+export { DrizzleRepairLaneRepository } from './repair-lane-repository.js';

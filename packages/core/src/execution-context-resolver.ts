@@ -56,6 +56,7 @@ export interface CreateExecutionContextResolverOptions {
   readonly taskInputs?: Record<string, unknown> | ExecutionContextTaskInputsCallback;
   /** Seam for skill resolution — defaults to the real `resolveSkills` from \`@autocatalyst/execution\`. */
   readonly resolveSkills?: ResolveSkillsFn;
+  readonly skillRefs?: readonly string[];
 }
 
 export interface ExecutionContextResolver {
@@ -198,7 +199,7 @@ async function resolveContext(
 
   // 5. Resolve skills via B1 mapper and seam
   const resolveSkillsFn = options.resolveSkills ?? defaultResolveSkills;
-  const mappedRefs = mapStepSkillRefs(run.workKind, run.currentStep);
+  const mappedRefs = options.skillRefs ?? mapStepSkillRefs(run.workKind, run.currentStep);
   const skills: SkillIntent =
     mappedRefs.length > 0
       ? await resolveSkillsFn(mappedRefs)

@@ -50,6 +50,7 @@ import type {
 export interface UpdateProjectInput {
   readonly verification?: Project['verification'] | null;
   readonly allowUnsandboxedHostVerification?: boolean;
+  readonly repairCheckNames?: readonly string[] | null;
   readonly displayName?: string;
   readonly issueTrackerSetting?: Project['issueTrackerSetting'];
   readonly codeHostSetting?: Project['codeHostSetting'];

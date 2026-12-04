@@ -62,6 +62,7 @@ export const projects = sqliteTable('projects', {
   codeHostSettingJson: text('code_host_setting_json'),
   credentialRefsJson: text('credential_refs_json').notNull(),
   verificationJson: text('verification_json'),
+  repairCheckNamesJson: text('repair_check_names_json'),
   allowUnsandboxedHostVerification: integer('allow_unsandboxed_host_verification').notNull().default(0),
   agentSandboxJson: text('agent_sandbox_json'),
   createdAt: text('created_at').notNull(),
@@ -149,6 +150,7 @@ export const artifacts = sqliteTable('artifacts', {
 ]);
 
 export const feedback = sqliteTable('feedback', {
+  prReviewStepId: text('pr_review_step_id'),
   id: text('id').primaryKey(),
   runId: text('run_id').notNull().references(() => runs.id),
   ownerJson: text('owner_json').notNull(),
