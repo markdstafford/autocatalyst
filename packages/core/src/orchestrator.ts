@@ -16,7 +16,7 @@ import type { StoredTestingGuide, TestingGuideRepository } from './domain-reposi
 import { ArchivedRunRecoveryError, RunTransitionConflictError } from './domain-repositories.js';
 import { workflowOwnedSteps } from './run-transition.js';
 import { StaleDispatchError, type CommitDispatchResult } from './dispatch-result-commits.js';
-import { convergenceCheckpointSchema, projectIssueMetadata } from '@autocatalyst/api-contract';
+import { convergenceCheckpointSchema, projectIssueMetadata, type ConvergenceCheckpoint } from '@autocatalyst/api-contract';
 import { randomUUID } from 'node:crypto';
 import { findCurrentRepair, type RepairDecision, type RepairMove, type RepairRepository } from './pr-ci-repair.js';
 import { repairIntegrationStep, repairOccurrence, repairReturn, type RepairAttempt, type RepairLaneStore,
@@ -1524,12 +1524,24 @@ export class DefaultOrchestrator implements Orchestrator {
         : undefined;
       const reviewerHistory = collectBuildReviewerHistory(runStep, runSteps.filter(step => !repairOutcomes.has(step.id)),
         finalHumanGuideGateRevisions);
+      let priorCheckpoint: { stepId: string; checkpoint: ConvergenceCheckpoint } | undefined;
+      for (const prior of [...runSteps].reverse()) {
+        if (prior.id === runStep.id || prior.step !== 'implementation.build') continue;
+        const parsed = convergenceCheckpointSchema.safeParse(prior.checkpointResult);
+        if (parsed.success) {
+          priorCheckpoint = { stepId: prior.id, checkpoint: parsed.data };
+          break;
+        }
+      }
       let readNormalBuildConversation: import('./convergence-engine.js').ConvergenceEngineInput['readNormalBuildConversation'];
       const repository = this.#runSteps;
       if (source.runStep && repository && runStep.step === 'implementation.build' &&
           !claimed && !repairOccurrence(runStep) && !repairOutcomes.has(runStep.id)) {
-        const earlier = normalBuildHistory(runStep, runSteps, repairs, input.tenant)
-          .flatMap(step => readBuildHandoffOccurrence(step, false) ?? []);
+        const history = normalBuildHistory(runStep, runSteps, repairs, input.tenant);
+        const earlier = history.flatMap(step => readBuildHandoffOccurrence(step, false) ?? []);
+        // The existing reviewer checkpoint can predate the latest plan or belong to repair.
+        const handoffRounds = priorCheckpoint && history.some(step => step.id === priorCheckpoint.stepId)
+          ? priorCheckpoint.checkpoint.rounds : [];
         let forceFresh = hasFreshBuildIntent(runStep.checkpointResult);
         let sawCurrentWork = false;
         readNormalBuildConversation = async () => {
@@ -1538,13 +1550,13 @@ export class DefaultOrchestrator implements Orchestrator {
           if (!snapshot || snapshot.runId !== run.id || snapshot.step !== runStep.step || snapshot.occurrence.index !== index) {
             // An unreadable re-read must not invent earlier work on a first build.
             if (!sawCurrentWork) sawCurrentWork = readBuildHandoffOccurrence(runStep, true) !== undefined;
-            return { forceFresh, occurrences: sawCurrentWork ? [...earlier, { index, unavailable: true }] : earlier };
+            return { forceFresh, handoffRounds, occurrences: sawCurrentWork ? [...earlier, { index, unavailable: true }] : earlier };
           }
           // The successful round checkpoint replaces the initial intent; failed writes do not consume it.
           forceFresh = hasFreshBuildIntent(snapshot.checkpointResult);
           const current = readBuildHandoffOccurrence(snapshot, true);
           sawCurrentWork ||= current !== undefined;
-          return { forceFresh, occurrences: current ? [...earlier, current] : earlier };
+          return { forceFresh, handoffRounds, occurrences: current ? [...earlier, current] : earlier };
         };
       }
       const result = await convergenceEngine.run({
@@ -1561,14 +1573,7 @@ export class DefaultOrchestrator implements Orchestrator {
         revisionReviewerFindings: reviewerHistory.revisionFindings,
         ...(readNormalBuildConversation ? { readNormalBuildConversation } : {}),
         ...(reviewerHistory.settlementCheckpoint ? { retryRevisionSettlement: reviewerHistory.settlementCheckpoint } : {}),
-        ...(() => {
-          for (const prior of [...runSteps].reverse()) {
-            if (prior.id === runStep.id || prior.step !== 'implementation.build') continue;
-            const parsed = convergenceCheckpointSchema.safeParse(prior.checkpointResult);
-            if (parsed.success) return { priorCheckpoint: parsed.data };
-          }
-          return {};
-        })(),
+        ...(priorCheckpoint ? { priorCheckpoint: priorCheckpoint.checkpoint } : {}),
         ...(resolvedWorkspace !== undefined ? { workspace: resolvedWorkspace } : {}),
         ...(humanGuidance ? { humanGuidance } : {}),
         ...(recoveryDiagnostics ? { recoveryDiagnostics } : {}),

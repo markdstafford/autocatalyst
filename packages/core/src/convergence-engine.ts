@@ -391,7 +391,8 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
         run: input.run,
         tenant: input.tenant,
         role: 'implementer',
-        ...(normalBuildConversation ? { normalBuildConversation,
+        ...(normalBuildConversation ? {
+          normalBuildConversation: { ...normalBuildConversation, handoffRounds: [...normalBuildConversation.handoffRounds, ...rounds] },
           reviewedOccurrence: { id: input.runStep.id, workflow: input.workflow,
             ...(input.stillOwns ? { stillOwns: input.stillOwns } : {}) }
         } : {}),

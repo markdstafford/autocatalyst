@@ -2963,12 +2963,13 @@ describe('production reviewed Codex reuse', () => {
   it.each([
     ['spec.author', 'reuse'], ['spec.author', 'refusal'], ['implementation.build', 'reuse'],
     ['implementation.build', 'refusal'], ['implementation.build', 'budget'], ['implementation.build', 'expired'],
-    ['implementation.build', 'evicted'], ['implementation.build', 'restart'], ['implementation.build', 'late_resource']
+    ['implementation.build', 'evicted'], ['implementation.build', 'restart'], ['implementation.build', 'late_resource'],
+    ['implementation.build', 'budget_guidance']
   ] as const)('dispatches %s with %s conversation state', { timeout: 60_000 }, async (step, scenario) => {
     await withTempDatabasePath(async databasePath => {
       const spec = step === 'spec.author';
       const killIdle = scenario === 'refusal';
-      const guidance = scenario === 'restart' || scenario === 'late_resource';
+      const guidance = scenario === 'restart' || scenario === 'late_resource' || scenario === 'budget_guidance';
       const nativeOpen = ReviewedLiveConversations.prototype.open;
       let livePool: ReviewedLiveConversations | undefined;
       let buildScope: Parameters<ReviewedLiveConversations['open']>[0] | undefined;
@@ -3003,7 +3004,18 @@ describe('production reviewed Codex reuse', () => {
                 runStep: { phase: 'implementation', step: to, role: 'none', startedAt: now, endedAt: null, durationMs: null } });
               from = to;
             };
-            await move('implementation.plan', summary('PRE_PLAN_EXCLUSION'));
+            // This is also the most recent shape-valid convergence checkpoint. It may
+            // remain in existing review context, but must not leak into the fresh handoff.
+            await move('implementation.plan', {
+              ...summary('PRE_PLAN_EXCLUSION') as Record<string, JsonValue>,
+              kind: 'convergence_review', step: 'implementation.build', outcome: 'converged', maxRounds: 2,
+              routing: { distinct: true }, openFeedbackIds: [], lastPositions: {},
+              rounds: [{
+                round: 1, changedFileCount: 1, changedFilePaths: ['PRE_PLAN_EXCLUSION.ts'], findings: [],
+                dispositions: [{ feedbackId: 'fb_pre_plan', disposition: 'fixed', summary: 'PRE_PLAN_EXCLUSION disposition' }],
+                outcome: 'converged'
+              }]
+            });
             await move('implementation.build', null);
             await move('implementation.build', summary('OLDEST_ELIGIBLE_BUILD'));
             await move('implementation.build', { ...summary('SHARED_REPAIR_EXCLUSION') as Record<string, JsonValue>,
@@ -3093,7 +3105,8 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
       const turnId = 'turn-' + (++calls);
       const threadId = params.threadId;
       reply({ turn: { id: turnId } });
-      const size = spec ? 200000 : ${scenario === 'budget'} && position === 0 ? 150000 : 149999;
+      const atBudget = (${scenario === 'budget'} && position === 0) || (${scenario === 'budget_guidance'} && position === 2);
+      const size = spec ? 200000 : atBudget ? 150000 : 149999;
       input += size;
       cached += size - 1;
       const counters = (i, c, o) => ({ inputTokens: i, cachedInputTokens: c, outputTokens: o, reasoningOutputTokens: 0 });
@@ -3312,16 +3325,18 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
           expect(routing.statusCode, routing.body).toBe(201);
           await service!.tick({ principal: hardcodedDevelopmentPrincipal, tenant: hardcodedDevelopmentPrincipal.tenantId, runId });
           if (guidance) {
-            // Lose the first service's live slot while retaining SQLite and both Git roots.
             const compatible = buildScope!;
-            await app.close();
-            const inspect = ReviewedLiveConversations.prototype.canCommitFresh;
-            const capture = vi.spyOn(ReviewedLiveConversations.prototype, 'canCommitFresh').mockImplementation(function (this: ReviewedLiveConversations, key) {
-              livePool = this;
-              return inspect.call(this, key);
-            });
-            restoreInspection = () => capture.mockRestore();
-            app = await startServer();
+            if (scenario !== 'budget_guidance') {
+              // Lose the first service's live slot while retaining SQLite and both Git roots.
+              await app.close();
+              const inspect = ReviewedLiveConversations.prototype.canCommitFresh;
+              const capture = vi.spyOn(ReviewedLiveConversations.prototype, 'canCommitFresh').mockImplementation(function (this: ReviewedLiveConversations, key) {
+                livePool = this;
+                return inspect.call(this, key);
+              });
+              restoreInspection = () => capture.mockRestore();
+              app = await startServer();
+            }
             const steps = async () => runStepListResponseSchema.parse(
               (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/steps`, headers })).json()).steps;
             const pause = (await steps()).find(item => item.step === 'implementation.awaiting_input' && item.endedAt === null);
@@ -3346,7 +3361,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
             if (scenario === 'restart') {
               await app.close();
               app = await startServer();
-            } else {
+            } else if (scenario === 'late_resource') {
               const appearing = nativeOpen.call(livePool!, compatible);
               appearing.turn!.ready({ close() { /* fixture for a compatible idle slot */ } });
               appearing.finish!(true);
@@ -3367,8 +3382,9 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
             expect(continued.pid).not.toBe(turns[2]!.pid);
             expect(continued.prompt).toContain('Continue with the fixture guidance.');
             expect(continued.prompt).toContain('Build occurrence');
+            const reason = scenario === 'restart' ? 'no_prior' : scenario === 'budget_guidance' ? 'input_budget' : 'guidance_fresh';
             expect(evidence).toContainEqual(expect.objectContaining({ decision: 'fresh_submitted',
-              reason: scenario === 'restart' ? 'no_prior' : 'guidance_fresh', occurrenceId: expect.any(String) }));
+              reason, ...(scenario === 'budget_guidance' ? { inputEvidence: 'exact' } : {}), occurrenceId: expect.any(String) }));
             const sessions = runSessionListResponseSchema.parse(
               (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/sessions`, headers })).json()).sessions;
             expect(sessions.filter(session => session.step === 'implementation.build')).toHaveLength(turns.length);

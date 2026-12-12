@@ -20,7 +20,9 @@ Last updated: 2026-12-12 (Normal build implementer conversation rotation, #251).
 - `packages/core/src/orchestrator.ts` commits the first-dispatch intent with guidance and selects
   occurrence-indexed build history. The convergence engines pass a dispatch-time snapshot to the
   implementer only; `implementation-summary.ts` folds each durable occurrence independently and
-  `reviewed-handoff.ts` orders its evidence inside the existing cap.
+  `reviewed-handoff.ts` orders its evidence inside the existing cap. The legacy prior checkpoint
+  still feeds review context, but its rounds enter the optional normal build handoff only if the
+  source step belongs to that same build history.
 - `execution-run-unit-of-work.ts` supplies normalized usage only after Session recording.
   `execution-entry-point.ts` appends evidence only on cold dispatch; the reviewed-history-only
   flag also prevents `agent-orchestrator-runner.ts` from loading scratch model memory.

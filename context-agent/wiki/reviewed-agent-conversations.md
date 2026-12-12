@@ -89,8 +89,11 @@ The opt-in `reviewed-live-conversations.live.spec.ts` uses the production review
   and each earlier normal build after the latest plan. Keep legacy CI repair intervals and
   marked shared-lane steps out of this projection. Render findings/dispositions first, then
   newest occurrence summaries, then redundant history. Never treat a prior check or commit
-  as current-tree evidence. OpenAI Responses scratch handles are not a fallback for a missing
-  reviewed lease; the execution runner suppresses that separate memory channel for this role.
+  as current-tree evidence. A legacy prior checkpoint can remain available to reviewers even
+  if it predates the latest plan or belongs to repair; only eligible prior-checkpoint rounds
+  and current rounds feed optional implementer round evidence. OpenAI Responses scratch handles
+  are not a fallback for a missing reviewed lease; the execution runner suppresses that
+  separate memory channel for this role.
 - Re-run both scripted suites after integrating #246. No #246 ref or landed #246 change was
   identified in this checkout; this change leaves retry eligibility, Session write order,
   repair-lane writes, and final-candidate verification unchanged. Provider launch changes
@@ -111,6 +114,22 @@ and prompt-shape diagnostics”); rerun those with writable fixture roots. The E
 boundary did not return when running `NX_DAEMON=false NX_ISOLATE_PLUGINS=false pnpm test:boundaries`;
 stopped it and ran the two GitHub boundary scripts directly. No live provider or production
 cohort was used. Band crossings, convergence and cost remain operator rollout measurements.
+
+The prepared checkout rechecked the lease, reviewed admission and Session persistence suites,
+18 injected production reuse and reply cases, core convergence, repair, accounting and
+handoff, and execution, OpenAPI and filtered SDK reply suites. Set `TMPDIR` to a writable scratch
+directory for package-local Vitest. For the integration file use
+`pnpm exec vitest run src/integration.spec.ts -t 'production reviewed Codex reuse|run replies integration'`
+from `apps/control-plane`; a broader `session` filter also selected a live-network SSE fixture
+and was stopped. The budget and expiry cases seed a valid pre-plan convergence checkpoint
+to verify that its disposition and path evidence cannot leak into the optional handoff.
+The budget guidance case proves that a reply can commit a fresh continuation while the
+marked resource is still idle, before the eventual `input_budget` submission.
+The Codex wire and usage suites, production source type-check, and five publication cases
+selected with `-t 'repair guidance after restart|local verification|before build conflict|non-required CI|later PR conflict'`
+also passed.
+The combined control-plane run with unfiltered `publication-git.spec.ts` did not return
+and was stopped; this did not re-verify the rest of that suite.
 
 ## Run the isolated Claude native fixture
 

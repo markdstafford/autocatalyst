@@ -61,6 +61,8 @@ export interface RunRoleWorkInput extends RunWorkInput {
   readonly normalBuildConversation?: {
     readonly forceFresh: boolean;
     readonly occurrences: readonly BuildHandoffOccurrence[];
+    /** Existing optional round evidence, restricted to this normal build history. */
+    readonly handoffRounds: readonly ConvergenceRoundRecord[];
   };
   /** Host-only: the spec engine settles live author custody after validating and storing the candidate. */
   readonly deferSpecAuthorConversation?: (settle: (acceptedPath?: string) => Promise<void>) => void;

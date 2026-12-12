@@ -2113,7 +2113,7 @@ export async function createControlPlaneServer(
           const altitude = roleInput.reviewContext?.altitudeContext?.altitude;
           const normalBuild = workInput.run.currentStep === 'implementation.build' && roleInput.role === 'implementer' &&
             !roleInput.repair && !roleInput.ciRepair ? roleInput.normalBuildConversation : undefined;
-          const evidence: HandoffEvidence[] = priorRounds.flatMap((round, order) => [
+          const evidence: HandoffEvidence[] = (normalBuild?.handoffRounds ?? priorRounds).flatMap((round, order) => [
             ...round.changedFilePaths.map(path => ({
               kind: 'revision' as const, id: path, current: round.altitude === altitude, order,
               text: `${path} (${normalBuild ? 'historical ' : ''}revision ${round.implementerCommitSha ?? 'unavailable'})`,

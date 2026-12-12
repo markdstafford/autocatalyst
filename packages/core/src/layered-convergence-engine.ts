@@ -450,7 +450,10 @@ export function createLayeredConvergenceEngine(
         run: input.run,
         tenant: input.tenant,
         role: 'implementer',
-        ...(normalBuildConversation ? { normalBuildConversation } : {}),
+        ...(normalBuildConversation ? {
+          normalBuildConversation: { ...normalBuildConversation,
+            handoffRounds: [...normalBuildConversation.handoffRounds, ...state.allRounds] }
+        } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
         reviewedOccurrence: { id: input.runStep.id, workflow: input.workflow,
           ...(input.stillOwns ? { stillOwns: input.stillOwns } : {}) },
