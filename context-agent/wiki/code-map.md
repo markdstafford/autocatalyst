@@ -636,6 +636,8 @@ Provider composition test seams:
 
 Runtime startup applies committed migrations with `migrateSqliteDatabase(database)`. Use the Drizzle Kit command only to generate future migrations from `packages/persistence/src/schema.ts`; do not require migration generation before running tests or the app.
 
+`packages/persistence/src/__tests__/run-lifecycle-integration.spec.ts` seeds runs with current repositories, then rewinds the schema and journal to pre-0018 to test legacy workflow enrollment. Keep the fixture's schema rewind in sync with new migrations (including the 0022 session evidence column) so the upgrade can replay them.
+
 ## Package generation path
 
 Use the built-in Nx JavaScript library generator. This concrete example creates an adapter-scoped package named `example-provider`; use the same command shape for each future package and change only the two shell variable values before running it:
