@@ -70,8 +70,12 @@ it('looks up and starts from tracked issues through the production server', asyn
     printf '%s\n' '${JSON.stringify({ number, title, body, labels: labels.map(name => ({ name })), state: state.toUpperCase(), url: urlFor(number) })}'
     ;;`).join('\n');
     await writeFile(executablePath, `#!/bin/sh
-[ "$1 $2 $4 $5" = 'issue view --repo acme/demo' ] || exit 1
 [ "$GH_TOKEN" = '${SENTINEL_TOKEN}' ] || exit 1
+if [ "$1" = api ]; then
+  printf 'HTTP/2 200 OK\n\n[]'
+  exit 0
+fi
+[ "$1 $2 $4 $5" = 'issue view --repo acme/demo' ] || exit 1
 case "$3" in
 ${cases}
   *) exit 1 ;;
@@ -166,6 +170,10 @@ async function createSuccessFakeGh(dir: string): Promise<string> {
   const scriptPath = join(dir, 'fake-gh-success');
   const script = `#!/bin/sh
 case "$*" in
+  api*)
+    printf 'HTTP/2 200 OK\n\n[]'
+    exit 0
+    ;;
   *"issue view"*)
     cat <<'JSON'
 ${realisticGhOutput}
@@ -321,7 +329,11 @@ describe('issue-reference create integration (realistic fake gh)', () => {
         body: 'Canonical issue body',
         labels: ['feature', 'backend']
       });
-      expect(authoring.request.text).toContain('Canonical issue body');
+      expect(authoring.request.text).toBe('Work on issue 71\n\nplease work on issue 71');
+      expect(authoring.linkedIssue?.commentSnapshot).toMatchObject({
+        comments: [], botsOmitted: 0, commentsOmitted: 0, scanLimited: false
+      });
+      expect(authoring.issueCommentSource).toBe('intake');
 
       expect(response.run.workKind).toBe('feature');
       expect(response.run.currentStep).toBe('intake');

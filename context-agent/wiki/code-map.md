@@ -296,6 +296,16 @@ Last updated: 2026-12-12 (Served OpenAPI and offline reference, #256).
 - Verify with `pnpm nx test web`, the control-plane fake-mode `activity-stream.integration.spec.ts`, and `pnpm nx e2e web` (served build: `apps/web/e2e/progress-and-activity.spec.ts`, plus min/max progress geometry in `run-detail.spec.ts`).
 - Component coverage in `run-activity.spec.tsx` checks marker glyphs, color tokens, and labels against explicit occurrences and placeholders, plus all expanded session fields. `run-progress.spec.tsx` covers three-phase fills and full labels, arbitrary four-phase order, and seven-phase compact labels. Run them from `apps/web` with `pnpm exec vitest run src/runs/run-activity.spec.tsx src/runs/run-progress.spec.tsx`; point `TMPDIR` at writable scratch if the sandbox denies the OS temp directory.
 
+## Issue comment evidence (#248)
+
+- `packages/core/src/issue-reference-intake.ts`: explicit/free-form reference intake opts in to comments; lookup stays issue-only. Refresh shares its project-target and credential resolution and checks the canonical intake URL.
+- `packages/github-issue-tracker-adapter/src/github-issue-comments.ts`: sequential GitHub REST pages through `gh-exec.ts`, 30 s across 16 two-record pages; validate before dedup/filter/sort and keep one byte/count-bounded prefix. A failed page invalidates the whole read.
+- `packages/api-contract/src/domain-value-objects.ts`: run-only `TrackedIssue.commentSnapshot`, shared tagged-block JSON encoding and byte budgets, and `projectIssueMetadata`. Both artifact writers, docs compaction, and both testing-guide paths explicitly project metadata. Caller-provided issue metadata cannot set the snapshot.
+- `apps/control-plane/src/spec-authoring-context-loader.ts` and `server.ts`: production refresh after tenant checks, never for a legacy/caller-provided issue. A host-only scope from `spec-convergence.ts` pins the read across result correction; each new role dispatch can refresh separately. No gate reads.
+- `packages/core/src/spec-authoring-context.ts`: one renderer for bare/reviewed author and reviewer; issue text goes in the escaped evidence block, not request text. It derives ordered IDs and omission counts from that same selection.
+- `execution-run-unit-of-work.ts` passes host-derived evidence to `execution-session-recorder.ts` with launch metadata. Migration `0022_session_issue_comment_context.sql` adds optional session evidence; the existing attempt binding makes inserts idempotent. `GET /v1/runs/:id/sessions` retains tenant scope and returns IDs, not text.
+- Focused verification after build: in `packages/github-issue-tracker-adapter`, `pnpm exec vitest run src/github-issue-tracker.spec.ts` (including a real child output-cap check); in `apps/control-plane`, `pnpm exec vitest run src/integration.spec.ts -t 'dispatches a tracker-backed issue'` (intake → refreshed dispatch → durable readback).
+
 ## Cache-aware session pricing (#194)
 
 See [session pricing](session-pricing.md) for capture and debugging. Contracts live in
@@ -625,6 +635,8 @@ Provider composition test seams:
 - Control-plane startup composition is inspected through `ControlPlaneServerOptions.onProviderComposition`; production startup logs sanitized summaries through `logProviderCompositionDiagnostics`.
 
 Runtime startup applies committed migrations with `migrateSqliteDatabase(database)`. Use the Drizzle Kit command only to generate future migrations from `packages/persistence/src/schema.ts`; do not require migration generation before running tests or the app.
+
+`packages/persistence/src/__tests__/run-lifecycle-integration.spec.ts` seeds runs with current repositories, then rewinds the schema and journal to pre-0018 to test legacy workflow enrollment. Keep the fixture's schema rewind in sync with new migrations (including the 0022 session evidence column) so the upgrade can replay them.
 
 ## Package generation path
 

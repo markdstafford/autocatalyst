@@ -250,6 +250,21 @@ describe('createConversationWithFirstRunRequestSchema submissions', () => {
     }).submission).toEqual({ kind: 'question', body: 'What is the plan?', workKind: 'question' });
   });
 
+  it('accepts only metadata in a caller-supplied tracked issue', () => {
+    const trackedIssue = {
+      number: 71, title: 'Caller-provided metadata', state: 'open', url: 'https://github.com/acme/demo/issues/71'
+    };
+    const request = { ...baseRequest, submission: { kind: 'free_form', body: 'Work on this', workKind: 'feature', trackedIssue } };
+    expect(createConversationWithFirstRunRequestSchema.parse(request).submission).toMatchObject({
+      trackedIssue: { ...trackedIssue, body: '', labels: [] }
+    });
+    expect(createConversationWithFirstRunRequestSchema.safeParse({
+      ...request, submission: { ...request.submission, trackedIssue: { ...trackedIssue, commentSnapshot: {
+        readAt: '2026-12-12T00:00:00.000Z', comments: [], botsOmitted: 0, commentsOmitted: 0, scanLimited: false
+      } } }
+    }).success).toBe(false);
+  });
+
   it('rejects missing issue numbers and extra branch properties', () => {
     expect(() => createConversationWithFirstRunRequestSchema.parse({
       ...baseRequest,

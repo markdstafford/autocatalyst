@@ -5,6 +5,7 @@ import { transientHttpStatuses } from './request-alteration.js';
 export const knownFailureReasonCodes = [
   'provider_auth_failed',
   'spec_authoring_failed',
+  'issue_read_failed',
   'testing_guide_failed',
   'docs_result_missing',
   'docs_result_invalid',

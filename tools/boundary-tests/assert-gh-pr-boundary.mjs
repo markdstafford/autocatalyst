@@ -19,6 +19,8 @@ const FULLY_ALLOWED_PATHS = [
 
 // Files allowed to reference executeGh/GhExec* symbols (injectable seam) but NOT direct gh pr commands.
 const EXEC_SYMBOL_ALLOWED_PATHS = [
+  // The GitHub issue adapter passes its authenticated issue-comment page reader this result shape.
+  'packages/github-issue-tracker-adapter/src/github-issue-comments.ts',
   // server.ts passes executeGh as an injectable test seam to the code-host adapter — not a direct gh invocation
   'apps/control-plane/src/server.ts',
 ];

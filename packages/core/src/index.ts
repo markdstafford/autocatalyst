@@ -336,6 +336,7 @@ export {
   SpecAuthorContextError,
   assertSupportedSpecAuthorWorkKind,
   buildSpecAuthorContext,
+  hasActionableSpecRequest,
   buildReviewedSpecAuthorContext,
   buildSpecAuthorPrompt,
   buildSpecAuthorTaskInputs,

@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import { DrizzleSessionRepository } from '../domain-repositories.js';
 import { describe, expect, it } from 'vitest';
 
 import { asInternalSqliteDatabase, createSqliteDatabase, migrateSqliteDatabase, withTempDatabasePath } from '../sqlite.js';
@@ -178,8 +179,9 @@ describe('domain schema migrations', () => {
         expect(internal.client.prepare('SELECT generation, enrollment_proof FROM run_workspace_metadata WHERE run_id = ?').get('run_seq'))
           .toEqual({ generation: expect.stringMatching(/^[a-f0-9]{32}$/u), enrollment_proof: null });
         expect(internal.client.prepare('SELECT count(*) AS n FROM agent_conversation_slots').get()).toEqual({ n: 0 });
-        expect(internal.client.prepare('SELECT tokens_json, cost_json, usage_json FROM sessions WHERE id = ?').get('sess_a'))
-          .toEqual({ tokens_json: tokens, cost_json: costJson, usage_json: null });
+        expect(internal.client.prepare('SELECT tokens_json, cost_json, usage_json, issue_comment_context_json FROM sessions WHERE id = ?').get('sess_a'))
+          .toEqual({ tokens_json: tokens, cost_json: costJson, usage_json: null, issue_comment_context_json: null });
+        expect(await new DrizzleSessionRepository(database).findById('sess_a')).not.toHaveProperty('issueCommentContext');
       } finally {
         database.close();
       }

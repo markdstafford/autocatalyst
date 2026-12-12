@@ -1,5 +1,5 @@
 import { isAbsolute, posix, relative } from 'node:path';
-import { convergenceCheckpointSchema, type ArtifactKind, type Project, type RunStep } from '@autocatalyst/api-contract';
+import { convergenceCheckpointSchema, projectIssueMetadata, type ArtifactKind, type Project, type RunStep } from '@autocatalyst/api-contract';
 import {
   buildTestingGuidePrompt,
   isCumulativeImplementationSummary,
@@ -24,9 +24,13 @@ export async function loadTestingGuidePrompt(input: {
   if (run.id !== runId || run.tenant !== tenant || (input.project && input.project.tenant !== tenant)) {
     throw new Error('Invalid testing guide context scope.');
   }
-  const linkedIssue = input.project
-    ? await loadLinkedIssueContext(run, input.project, tenant, input.issues)
-    : run.trackedIssue;
+  const issue = input.project && await loadLinkedIssueContext(run, input.project, tenant, input.issues);
+  const linkedIssue = issue ? {
+    number: issue.number,
+    ...(issue.title === undefined ? {} : { title: issue.title }),
+    ...(issue.body === undefined ? {} : { body: issue.body }),
+    ...(issue.labels === undefined ? {} : { labels: issue.labels })
+  } : run.trackedIssue && projectIssueMetadata(run.trackedIssue);
   const history = (await repositories.runSteps.listByRun(runId)).filter(step => step.runId === runId)
     .sort((left, right) => left.occurrence.index - right.occurrence.index);
   const builds = history.filter((step, index) =>

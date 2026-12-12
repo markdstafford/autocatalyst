@@ -1,4 +1,4 @@
-import { DOCS_UPDATE_SCHEMA_ID, docsUpdateResultSchema, type Feedback, type Run } from '@autocatalyst/api-contract';
+import { DOCS_UPDATE_SCHEMA_ID, docsUpdateResultSchema, projectIssueMetadata, type Feedback, type Run } from '@autocatalyst/api-contract';
 import { validateStepResult } from '@autocatalyst/execution';
 
 import { docsDispositions, InvalidDocsResult, type DocsBasis, type DocsGitPort, type DocsWorkspace } from './docs-review.js';
@@ -32,7 +32,7 @@ export async function authorDocsCompaction(input: {
         'Agent edits: Markdown under context-agent/. Human edits: context-human/spec.md and Markdown under context-human/concepts/ or context-human/adrs/. Do not delete the central overview or edit frozen specs.',
         'For each open docs item return exactly one disposition with feedbackId, status fixed and summary, or status declined and reason.',
         ...(attempt > 1 ? ['Correct the previous missing or invalid result. Return a complete envelope.'] : []),
-        JSON.stringify({ basis, ...evidence, issue: run.trackedIssue, docsFeedback: items })
+        JSON.stringify({ basis, ...evidence, issue: run.trackedIssue && projectIssueMetadata(run.trackedIssue), docsFeedback: items })
       ].join('\n\n'));
       signal.throwIfAborted();
       if (result.directive === 'fail') {

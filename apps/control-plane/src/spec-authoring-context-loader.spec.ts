@@ -25,6 +25,7 @@ const run: Run = {
   terminal: false,
   trackedIssue: {
     number: 46,
+    body: '', labels: [],
     title: 'Add real spec authoring',
     state: 'open',
     url: 'https://github.com/example/repo/issues/46'
@@ -318,8 +319,8 @@ describe('loadSpecAuthorPromptInput — happy path', () => {
     const request = makeRequest({ issues: undefined });
     const result = await loadSpecAuthorPromptInput(request);
 
-    expect(result.linkedIssue).toEqual({ number: 46, title: 'Add real spec authoring' });
-    expect(result.request.text).toContain('Add real spec authoring');
+    expect(result.linkedIssue).toEqual({ number: 46, title: 'Add real spec authoring', body: '', labels: [] });
+    expect(result.request.text).not.toContain('Add real spec authoring');
   });
 
   // TEMP validation: reproduce the production path without an optional reader.
@@ -328,7 +329,7 @@ describe('loadSpecAuthorPromptInput — happy path', () => {
     const request = makeRequest({ issues: undefined, repositories: makeRepos({ run: { ...run, trackedIssue: issue } }) });
     const result = await loadSpecAuthorPromptInput(request);
     expect(result.linkedIssue).toMatchObject({ number: issue.number, title: issue.title, body: issue.body, labels: issue.labels });
-    expect(result.request.text).toContain(issue.body);
+    expect(result.request.text).not.toContain(issue.body);
   });
 
   it('returns no linkedIssue when run has no trackedIssue', async () => {
@@ -344,6 +345,12 @@ describe('loadSpecAuthorPromptInput — happy path', () => {
 // Tests: issue context reader
 // ---------------------------------------------------------------------------
 
+const emptySnapshot = {
+  readAt: '2026-06-13T00:00:00.000Z', comments: [],
+  botsOmitted: 0, commentsOmitted: 0, scanLimited: false
+};
+const trustedRun = { ...run, trackedIssue: { ...run.trackedIssue!, commentSnapshot: emptySnapshot } };
+
 describe('loadSpecAuthorPromptInput — issue context reader', () => {
   it('enriches linkedIssue with title, body, and labels from the reader', async () => {
     const issues: IssueContextReader = {
@@ -351,27 +358,28 @@ describe('loadSpecAuthorPromptInput — issue context reader', () => {
         number: 46,
         title: 'Rich issue title',
         body: 'Detailed issue body',
-        labels: ['feature', 'spec']
+        labels: ['feature', 'spec'], commentSnapshot: emptySnapshot
       })
     };
-    const request = makeRequest({ issues });
+    const request = makeRequest({ issues, repositories: makeRepos({ run: trustedRun }) });
     const result = await loadSpecAuthorPromptInput(request);
 
+    expect(result.issueCommentSource).toBe('refresh');
     expect(result.linkedIssue).toEqual({
       number: 46,
       title: 'Rich issue title',
       body: 'Detailed issue body',
-      labels: ['feature', 'spec']
+      labels: ['feature', 'spec'], commentSnapshot: emptySnapshot
     });
   });
 
   it('uses trackedIssue.number as fallback when reader omits number', async () => {
     const issues: IssueContextReader = {
       read: vi.fn().mockResolvedValue({
-        title: 'Issue title without number'
+        title: 'Issue title without number', commentSnapshot: emptySnapshot
       })
     };
-    const request = makeRequest({ issues });
+    const request = makeRequest({ issues, repositories: makeRepos({ run: trustedRun }) });
     const result = await loadSpecAuthorPromptInput(request);
 
     expect(result.linkedIssue?.number).toBe(46);
@@ -381,11 +389,42 @@ describe('loadSpecAuthorPromptInput — issue context reader', () => {
     const issues: IssueContextReader = {
       read: vi.fn().mockRejectedValue(new Error('GitHub API unavailable'))
     };
-    const request = makeRequest({ issues });
+    const request = makeRequest({ issues, repositories: makeRepos({ run: trustedRun }) });
 
     await expect(loadSpecAuthorPromptInput(request)).rejects.toMatchObject({
       code: 'issue_read_failed'
     });
+  });
+
+  it('keeps legacy issue-only request text empty and does not refresh', async () => {
+    const issues = { read: vi.fn() };
+    const result = await loadSpecAuthorPromptInput(makeRequest({
+      repositories: makeRepos({ topic: { ...topic, title: ' ' }, messages: [], run }),
+      issues
+    }));
+    expect(issues.read).not.toHaveBeenCalled();
+    expect(result.request.text).toBe('');
+    expect(result.linkedIssue?.title).toBe(run.trackedIssue?.title);
+  });
+
+  it('rejects a blank request even if the issue has labels and comments', async () => {
+    const blank = { ...trustedRun, trackedIssue: {
+      ...trustedRun.trackedIssue, title: ' ', body: ' ', labels: ['feature'],
+      commentSnapshot: { ...emptySnapshot, comments: [
+        { id: '1', author: null, createdAt: emptySnapshot.readAt, body: 'A comment', bodyTruncated: false }
+      ] }
+    } };
+    await expect(loadSpecAuthorPromptInput(makeRequest({
+      repositories: makeRepos({ topic: { ...topic, title: ' ' }, messages: [], run: blank })
+    }))).rejects.toMatchObject({ code: 'missing_request_context' });
+  });
+
+  it('checks project tenancy before reading a trusted snapshot', async () => {
+    const issues = { read: vi.fn() };
+    await expect(loadSpecAuthorPromptInput(makeRequest({
+      repositories: makeRepos({ run: trustedRun, project: { ...project, tenant: 'other' } }), issues
+    }))).rejects.toMatchObject({ code: 'tenant_mismatch' });
+    expect(issues.read).not.toHaveBeenCalled();
   });
 
   it('does not call the issue reader when run has no trackedIssue', async () => {
@@ -405,6 +444,7 @@ describe('loadSpecAuthorPromptInput — issue context reader', () => {
     const request = makeRequest({
       tenantId: undefined,
       repositoriesEnforceTenantIsolation: true,
+      repositories: makeRepos({ run: trustedRun }),
       issues
     });
     await loadSpecAuthorPromptInput(request);
@@ -414,14 +454,14 @@ describe('loadSpecAuthorPromptInput — issue context reader', () => {
   });
 
   it('passes correct arguments to the issue reader', async () => {
-    const readFn = vi.fn().mockResolvedValue({ title: 'Issue' });
+    const readFn = vi.fn().mockResolvedValue({ title: 'Issue', commentSnapshot: emptySnapshot });
     const issues: IssueContextReader = { read: readFn };
-    const request = makeRequest({ issues });
+    const request = makeRequest({ issues, repositories: makeRepos({ run: trustedRun }) });
     await loadSpecAuthorPromptInput(request);
 
     expect(readFn).toHaveBeenCalledWith({
       tenantId: 'tenant_dev',
-      run,
+      run: trustedRun,
       project,
       issueNumber: 46
     });

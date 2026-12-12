@@ -11,7 +11,8 @@ export type ExecutionContextResolutionErrorCode =
   | 'missing_project'
   | 'missing_workspace_settings'
   | 'invalid_secret_declaration'
-  | 'resolver_unavailable';
+  | 'resolver_unavailable'
+  | 'issue_read_failed';
 
 export class ExecutionContextResolutionError extends Error {
   readonly code: ExecutionContextResolutionErrorCode;

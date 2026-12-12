@@ -194,6 +194,10 @@ function makeInput(overrides: Record<string, unknown> = {}): CompleteSpecAuthori
 
 describe('completeSpecAuthoring side effects', () => {
   it('writes, reads, validates, commits, and creates the Artifact in order', async () => {
+    const issueMetadata = {
+      number: 39, title: 'Tracker issue', body: 'Issue body', labels: ['feature'],
+      state: 'open', url: 'https://example.test/39'
+    };
     const calls: string[] = [];
     const renderedMarkdown = '---\ncreated: 2026-06-11\nlast_updated: 2026-06-11\nstatus: draft\nissue: 39\nspecced_by: autocatalyst\n---\n# Feature spec\n\nBody content.\n';
     const artifact = {
@@ -205,7 +209,7 @@ describe('completeSpecAuthoring side effects', () => {
       canonicalRecord: 'file',
       location: 'context-human/specs/feature-artifact-feedback-gate.md',
       cachedStatus: 'draft',
-      linkedIssue: { provider: 'github', number: 39, url: 'https://example.test/39' },
+      linkedIssue: issueMetadata,
       publicationRefs: [],
       createdAt: '2026-06-11T00:00:00.000Z',
       updatedAt: '2026-06-11T00:00:00.000Z'
@@ -228,7 +232,10 @@ describe('completeSpecAuthoring side effects', () => {
     });
 
     const output = await completeSpecAuthoring({
-      run: makeRun({ trackedIssue: { provider: 'github', number: 39, url: 'https://example.test/39' } }),
+      run: makeRun({ trackedIssue: { ...issueMetadata, commentSnapshot: {
+        readAt: '2026-06-11T00:00:00.000Z', botsOmitted: 0, commentsOmitted: 0, scanLimited: false,
+        comments: [{ id: '2', author: null, createdAt: '2026-06-11T00:00:00.000Z', body: 'ARTIFACT_COMMENT_SENTINEL', bodyTruncated: false }]
+      } } }),
       result: makeResult(),
       workspaceRepoRoot: '/tmp/repo',
       workspaceHandle: 'workspace_run_1'
@@ -245,6 +252,8 @@ describe('completeSpecAuthoring side effects', () => {
       committedPath: 'context-human/specs/feature-artifact-feedback-gate.md',
       workspaceHandle: 'workspace_run_1'
     });
+    expect(deps.artifacts.create).toHaveBeenCalledWith(expect.objectContaining({ linkedIssue: issueMetadata }));
+    expect(output.artifact.linkedIssue).toEqual(issueMetadata);
     expect(output.artifactCreated).toBe('created');
     expect(output.committedPath).toBe('context-human/specs/feature-artifact-feedback-gate.md');
   });

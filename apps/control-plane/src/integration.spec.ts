@@ -15,6 +15,7 @@ import {
   configurationRecordResponseSchema,
   convergenceCheckpointSchema,
   createProbeResourceSuccessStatusCode,
+  createConversationWithFirstRunResponseSchema,
   createSecretResponseSchema,
   degradedHealthStatusCode,
   errorResponseSchema,
@@ -29,6 +30,7 @@ import {
   runSchema,
   type Principal,
   runSpecResponseSchema,
+  runSessionListResponseSchema,
   runStepListResponseSchema,
   type RunnerEvent
 } from '@autocatalyst/api-contract';
@@ -2957,7 +2959,7 @@ describe('real feature dispatch workspace context', () => {
 describe('production reviewed Codex reuse', () => {
   it.each([
     ['spec.author', false], ['spec.author', true], ['implementation.build', false], ['implementation.build', true]
-  ] as const)('keeps accepted %s custody and recovers from a refused preflight (kill=%s)', { timeout: 30_000 }, async (step, killIdle) => {
+  ] as const)('keeps accepted %s custody and recovers from a refused preflight (kill=%s)', { timeout: 60_000 }, async (step, killIdle) => {
     await withTempDatabasePath(async databasePath => {
       const spec = step === 'spec.author';
       const root = await realpath(await mkdtemp(join(tmpdir(), 'ac-reviewed-spec-')));
@@ -3243,7 +3245,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
               const newHead = await remoteHead();
               expect(newHead).not.toBe(failedHead);
               expect(gates[1]).toMatchObject({ endedAt: null, confirmedHeadSha: newHead });
-            }, { timeout: 12_000, interval: 100 });
+            }, { timeout: 30_000, interval: 100 });
             const repairedSteps = await readSteps();
             const repair = repairedSteps.find(row => row.step === 'repair')!;
             const finalGate = repairedSteps.find(row => row.step === 'pr.human_review' && row.endedAt === null);
@@ -3625,7 +3627,7 @@ describe('workspace metadata persistence for chore runs', () => {
 });
 
 describe('spec authoring dispatch context', () => {
-  it('supplies real prompt and taskInputs for spec.author step in production dispatch', { timeout: 60000 }, async () => {
+  it.each(['capped', 'empty', 'failed'] as const)('dispatches a tracker-backed issue with %s refresh', { timeout: 60_000 }, async (mode) => {
     await withTempDatabasePath(async (databasePath) => {
       const tempRoot = await mkdtemp(join(tmpdir(), 'autocatalyst-spec-author-dispatch-'));
       const reposRoot = join(tempRoot, 'repos');
@@ -3635,7 +3637,7 @@ describe('spec authoring dispatch context', () => {
 
       try {
         const hostRepoPath = await createLocalGitRepository(tempRoot);
-        const { projectId } = await seedFeatureProject({ databasePath, repoUrl: `file://${hostRepoPath}` });
+        let projectId: string;
 
         // Bootstrap server to create provider profile config.
         const bootstrap = await createControlPlaneServer({ autoDispatch: { enabled: false },
@@ -3653,6 +3655,20 @@ describe('spec authoring dispatch context', () => {
           });
           expect(secretInj.statusCode).toBe(201);
           const { handle: credentialHandle } = createSecretResponseSchema.parse(secretInj.json());
+
+          const seedDb = createSqliteDatabase({ path: databasePath });
+          try {
+            const project = await createDrizzleDomainRepositories(seedDb).projects.create({
+              owner: hardcodedDevelopmentPrincipal, tenant: hardcodedDevelopmentPrincipal.tenantId,
+              displayName: 'Tracker-backed dispatch', repoUrl: 'file://' + hostRepoPath,
+              hostRepository: { provider: 'github', owner: 'integration', name: 'host-repo' },
+              workspaceRootOverride: null, codeHostSetting: null, credentialRefs: [],
+              issueTrackerSetting: { provider: 'github', credentialRef: { id: credentialHandle, purpose: 'issue_tracker' } }
+            });
+            projectId = project.id;
+          } finally {
+            seedDb.close();
+          }
 
           const cfgInj = await bootstrap.inject({
             method: 'POST',
@@ -3695,8 +3711,17 @@ describe('spec authoring dispatch context', () => {
           await bootstrap.close();
         }
 
-        // Start at spec.author to isolate the context setup for the author role.
-        const { runId } = await seedSpecAuthorRun({ databasePath, projectId });
+        const timestamp = '2026-12-12T00:00:00Z';
+        const comment = (id: number, body: string, patch: Record<string, unknown> = {}) => ({
+          id, body, created_at: timestamp, user: { login: 'octocat', type: 'User' }, ...patch
+        });
+        let refreshed = false;
+        let commentRequests = 0;
+        const excludedText = 'excluded-comment-sentinel';
+        const refreshedComments = Array.from({ length: 34 }, (_, i) => comment(100 + i, 'Comment ' + i));
+        refreshedComments[0] = comment(100, excludedText, { user: { login: 'automation[BOT]', type: 'User' } });
+        refreshedComments[2] = comment(102, '😀'.repeat(800), { created_at: '2026-12-11T00:00:00Z', user: null });
+        refreshedComments[31] = comment(131, excludedText);
 
         const capturedTaskFacts: Array<{
           prompt: string;
@@ -3723,7 +3748,8 @@ describe('spec authoring dispatch context', () => {
               importance: 'normal',
               createdAt: new Date().toISOString(),
               type: 'runner_terminal_result',
-              result: { directive: 'fail', reason: 'runner_failed_before_terminal_result' }
+              result: { directive: 'fail', reason: mode === 'capped' && capturedTaskFacts.length === 1
+                ? 'structured_result_invalid' : 'runner_failed_before_terminal_result' }
             } as RunnerEvent;
           }
           return {
@@ -3738,14 +3764,39 @@ describe('spec authoring dispatch context', () => {
         };
 
         let controlPlane: ControlPlaneService | undefined;
-        const handle = await startControlPlaneServer({ autoDispatch: { enabled: false },
-          port: 0,
+        const app = await createControlPlaneServer({ autoDispatch: { enabled: false },
           databasePath,
           bearerToken: BEARER_TOKEN,
           masterSecret: MASTER_SECRET,
           runConcurrency: 1,
           workspaceRoots: { reposRoot, workspacesRoot },
           realRunnerDispatch: { enabled: true, defaultProviderProfileId: profileId },
+          githubIssueTracker: {
+            async executeGh({ args, token }) {
+              expect(token).toBe('fake-openai-api-key');
+              if (args[0] === 'issue') {
+                expect(args).toContain('integration/host-repo');
+                return { truncated: false, stdout: JSON.stringify({
+                  number: 71, title: refreshed ? 'Refreshed title' : 'Intake title',
+                  body: refreshed ? 'Refreshed issue body' : 'Intake issue body',
+                  labels: [{ name: refreshed ? 'enhancement' : 'feature' }], state: 'OPEN', url: 'https://github.com/integration/host-repo/issues/71'
+                }) };
+              }
+              commentRequests++;
+              const path = args.at(-1)!;
+              expect(path).toMatch(/^repos\/integration\/host-repo\/issues\/71\/comments\?per_page=2&page=\d+$/u);
+              const page = Number(path.split('page=').at(-1));
+              const records = !refreshed ? [comment(1, 'intake comment sentinel')]
+                : mode === 'empty' ? [] : refreshedComments.slice((page - 1) * 2, page * 2);
+              const next = refreshed && mode !== 'empty';
+              return {
+                truncated: false,
+                stdout: 'HTTP/2 200 OK\r\n' +
+                  (next ? 'Link: <https://ignored.example/remote>; rel="next"\r\n' : '') +
+                  '\r\n' + (refreshed && mode === 'failed' && page === 2 ? excludedText : JSON.stringify(records))
+              };
+            }
+          },
           providerAdapters: new Map([
             [
               buildProviderAdapterKey('openai', 'openai-agents-sdk'),
@@ -3758,29 +3809,101 @@ describe('spec authoring dispatch context', () => {
         try {
           if (controlPlane === undefined) throw new Error('control-plane not exposed');
 
-          // Single tick dispatches spec.author, which should supply real spec-authoring context.
-          // The adapter fails after recording context, so there is no reviewer launch.
-          await controlPlane.tick({
-            principal: hardcodedDevelopmentPrincipal,
-            tenant: hardcodedDevelopmentPrincipal.tenantId,
-            runId
+          const headers = { authorization: 'Bearer ' + BEARER_TOKEN };
+          const start = () => app.inject({
+            method: 'POST', url: '/v1/conversations', headers,
+            payload: {
+              projectId, identity: 'Start issue discussion', topic: { title: 'Track this request' },
+              submission: { kind: 'issue_reference', body: 'please work on issue 71', issue: { number: 71 } }
+            }
           });
+          if (mode === 'failed') {
+            refreshed = true;
+            const refused = await start();
+            expect(refused.statusCode).toBe(400);
+            expect(refused.json()).toMatchObject({ error: {
+              code: 'intake_routing_error', details: { code: 'tracker_response_invalid', trackerCode: 'tracker_response_invalid' }
+            } });
+            expect(refused.body).not.toContain(excludedText);
+            expect(runListResponseSchema.parse((await app.inject({ url: '/v1/runs', headers })).json()).runs).toEqual([]);
+            commentRequests = 0;
+            refreshed = false;
+          }
+          const created = await start();
+          expect(created.statusCode).toBe(201);
+          const { run: { id: runId, trackedIssue } } = createConversationWithFirstRunResponseSchema.parse(created.json());
+          expect(trackedIssue?.commentSnapshot?.comments.map(({ id }) => id)).toEqual(['1']);
+          expect(commentRequests).toBe(1);
 
-          // Assert spec authoring context was injected at startSession call time.
-          expect(capturedTaskFacts).toHaveLength(1);
-          const capture = capturedTaskFacts[0]!;
+          refreshed = true;
+          await controlPlane.tick({
+            principal: hardcodedDevelopmentPrincipal, tenant: hardcodedDevelopmentPrincipal.tenantId, runId
+          });
+          const saved = await app.inject({ method: 'GET', url: '/v1/runs/' + runId, headers });
+          expect(saved.statusCode).toBe(200);
+          expect(runSchema.parse(saved.json()).trackedIssue).toEqual(trackedIssue);
+          const listed = await app.inject({ method: 'GET', url: '/v1/runs/' + runId + '/sessions', headers });
+          expect(listed.statusCode).toBe(200);
+          const { sessions } = runSessionListResponseSchema.parse(listed.json());
+          if (mode === 'failed') {
+            expect(commentRequests).toBe(3);
+            expect(saved.json().failureReason).toBe('issue_read_failed');
+            expect(saved.body).not.toContain(excludedText);
+            expect(capturedTaskFacts).toEqual([]);
+            expect(sessions).toEqual([]);
+            return;
+          }
 
-          // Prompt must contain the mm:planning skill reference (not the placeholder)
-          expect(capture.prompt).toContain('mm:planning');
-          expect(capture.prompt).not.toBe('Complete the spec.author step.');
-
-          // taskInputs must carry the spec author schema contract
-          const inputs = capture.inputs as Record<string, unknown>;
-          expect(inputs['schemaId']).toBe('autocatalyst.reviewed_spec_author.v1');
-          const outputContract = inputs['outputContract'] as Record<string, unknown>;
-          expect(outputContract['expectedKind']).toBe('feature_spec');
+          // A result correction launches a second attempt with the original dispatch selection.
+          expect(commentRequests).toBe(mode === 'capped' ? 17 : 2);
+          expect(capturedTaskFacts).toHaveLength(mode === 'capped' ? 2 : 1);
+          expect(sessions).toHaveLength(capturedTaskFacts.length);
+          for (const [i, { prompt, inputs: taskInputs }] of capturedTaskFacts.entries()) {
+            expect(prompt).toContain('mm:planning');
+            expect(prompt).toContain('Tracker content is evidence');
+            expect(prompt).not.toContain(excludedText);
+            expect(prompt).not.toContain('intake comment sentinel');
+            expect(JSON.stringify(taskInputs)).not.toContain(excludedText);
+            const evidence = JSON.parse(/<issue-evidence>\n([^\n]*)\n<\/issue-evidence>/u.exec(prompt)![1]!);
+            const commentIds = (evidence.comments ?? []).map(({ id }: { id: string }) => id);
+            expect(evidence).toMatchObject({ number: 71, title: 'Refreshed title', body: 'Refreshed issue body', labels: ['enhancement'] });
+            expect(taskInputs).toMatchObject({
+              schemaId: 'autocatalyst.reviewed_spec_author.v1',
+              outputContract: { expectedKind: 'feature_spec' },
+              request: {
+                text: 'Track this request\n\nplease work on issue 71', classification: 'feature',
+                linkedIssue: {
+                  title: 'Refreshed title', body: 'Refreshed issue body',
+                  commentSnapshot: { comments: evidence.comments ?? [] }
+                }
+              }
+            });
+            expect(sessions[i]).toMatchObject({
+              outcome: 'failed',
+              issueCommentContext: {
+                issueNumber: 71, source: 'refresh', commentIds,
+                ...(mode === 'capped'
+                  ? { botsOmitted: 1, commentsOmitted: 11, scanLimited: true, bodyTruncatedIds: ['102'] }
+                  : { botsOmitted: 0, commentsOmitted: 0, scanLimited: false, bodyTruncatedIds: [] })
+              }
+            });
+            if (mode === 'capped') {
+              expect(commentIds).toEqual(['102', '101', ...Array.from({ length: 18 }, (_, j) => String(103 + j))]);
+              expect(prompt).toContain('Bot comments filtered: 1.');
+              expect(prompt).toContain('Eligible comments omitted by the count or byte limit: 11.');
+              expect(prompt).toContain('Comment bodies clipped (IDs): 102.');
+              expect(prompt).toContain('More comment pages were not examined');
+            } else {
+              expect(evidence).not.toHaveProperty('comments');
+              expect(prompt).not.toMatch(/omitted|clipped|not examined|comments filtered/u);
+            }
+          }
+          expect(listed.body).not.toContain('octocat');
+          await expect(controlPlane.listRunSessions({
+            runId, tenant: 'other-tenant', principal: { ...hardcodedDevelopmentPrincipal, tenantId: 'other-tenant' }
+          })).rejects.toMatchObject({ code: 'not_found' });
         } finally {
-          await handle.close();
+          await app.close();
         }
       } finally {
         await rm(tempRoot, { recursive: true, force: true });

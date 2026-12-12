@@ -24,7 +24,7 @@ import Fastify, { type FastifyBaseLogger, type FastifyInstance, type FastifyServ
 import { z } from 'zod';
 
 import { generateOpenApiDocument, sessionRoleSchema, TESTING_GUIDE_RESULT_FILE, TESTING_GUIDE_SCHEMA_ID } from '@autocatalyst/api-contract';
-import type { ConfigurationRecord, Conversation, ExecutionContext, NonModelPrincipal, Principal, ProviderProfileSettings, Run, Topic } from '@autocatalyst/api-contract';
+import type { ConfigurationRecord, Conversation, ExecutionContext, IssueCommentContext, NonModelPrincipal, Principal, ProviderProfileSettings, Run, Topic } from '@autocatalyst/api-contract';
 import {
   buildProviderAdapterKey,
   buildImplementationBuildContext,
@@ -41,6 +41,7 @@ import {
   recordExecutionSession,
   type PublicationReviewSnapshot,
   buildSpecAuthorContext,
+  type SpecAuthorPromptInput,
   buildReviewedSpecAuthorContext,
   isCumulativeImplementationSummary,
   type CumulativeImplementationSummary,
@@ -1368,6 +1369,16 @@ export async function createControlPlaneServer(
   }
 
   const domainRepos = createDrizzleDomainRepositories(database);
+  const effectiveIssueTrackerExecuteGh = options.githubIssueTracker?.executeGh ?? scriptedIssueTrackerExecuteGh;
+  const githubTracker = new GitHubIssueTracker({
+    secretResolver: secretStore,
+    ...(effectiveIssueTrackerExecuteGh !== undefined ? { executeGhFn: effectiveIssueTrackerExecuteGh } : {}),
+    ...(options.githubIssueTracker?.executablePath !== undefined ? { executablePath: options.githubIssueTracker.executablePath } : {}),
+    ...(options.githubIssueTracker?.timeoutMs !== undefined ? { timeoutMs: options.githubIssueTracker.timeoutMs } : {})
+  });
+  const trackerRegistry = new StaticIssueTrackerRegistry({ github: githubTracker });
+  const issueReferenceIntakeResolver = new DefaultIssueReferenceIntakeResolver({ registry: trackerRegistry });
+
   const agentConversations = new DrizzleAgentConversationRepository(database);
   const unrecordedLaunches = (() => {
     try { return agentConversations.unrecordedLaunches(); }
@@ -1719,6 +1730,8 @@ export async function createControlPlaneServer(
     });
     const pinnedReviewedRoutes = new WeakMap<ExecutionContext, ModelRoutingResolution>();
     const reviewedAttempts = new WeakMap<ExecutionContext, ReviewedAttemptPort>();
+    const issueCommentContexts = new WeakMap<ExecutionContext, IssueCommentContext>();
+    const specDispatchInputs = new WeakMap<object, SpecAuthorPromptInput>();
     const publicationReviews = new WeakMap<ExecutionContext, PublicationReviewSnapshot>();
     // Adapter routing may fall back to a task role. Sandbox permissions must use
     // the explicit role/access from the work dispatcher, not this routing hint.
@@ -1795,6 +1808,7 @@ export async function createControlPlaneServer(
       execute: entryPoint,
       sessions: domainRepos.sessions,
       reviewedAttempt: context => reviewedAttempts.get(context),
+      issueCommentContext: context => issueCommentContexts.get(context),
       logger: safeSessionLogger,
       resolveContext: async (workInput) => {
         if (workInput.docsUpdate &&
@@ -1814,12 +1828,20 @@ export async function createControlPlaneServer(
           (workInput.run.workKind === 'feature' || workInput.run.workKind === 'enhancement')
         ) {
           try {
-            const promptInput = await loadSpecAuthorPromptInput({
-              runId: workInput.runId,
-              tenantId: workInput.tenant,
-              repositories: domainRepos,
-              loadRevisionFeedback: roleInput.specReview === undefined
-            });
+            const scope = roleInput.specReview?.dispatchScope;
+            let promptInput = scope && specDispatchInputs.get(scope);
+            if (promptInput === undefined) {
+              promptInput = await loadSpecAuthorPromptInput({
+                runId: workInput.runId,
+                tenantId: workInput.tenant,
+                repositories: domainRepos,
+                loadRevisionFeedback: roleInput.specReview === undefined,
+                issues: {
+                  read: ({ project, run }) => issueReferenceIntakeResolver.refresh(project, run.trackedIssue!)
+                }
+              });
+              if (scope) specDispatchInputs.set(scope, promptInput);
+            }
             const authorInput = {
               ...promptInput,
               ...(options.specAuthorIdentity !== undefined ? { specAuthorIdentity: options.specAuthorIdentity } : {})
@@ -1830,7 +1852,7 @@ export async function createControlPlaneServer(
           } catch (error) {
             if (error instanceof SpecAuthoringContextLoadError) {
               throw new ExecutionContextResolutionError(
-                'resolver_unavailable',
+                error.code === 'issue_read_failed' ? 'issue_read_failed' : 'resolver_unavailable',
                 'Cannot resolve spec authoring context.',
                 { reason: error.code, runId: workInput.runId, step: workInput.run.currentStep, workKind: workInput.run.workKind }
               );
@@ -2150,6 +2172,9 @@ export async function createControlPlaneServer(
           });
           if (port) reviewedAttempts.set(context, port);
         }
+        if (specAuthorContext?.issueCommentContext) {
+          issueCommentContexts.set(context, specAuthorContext.issueCommentContext);
+        }
         return context;
       },
       ...(options.resolveExecutionMode !== undefined && { resolveExecutionMode: options.resolveExecutionMode }),
@@ -2237,7 +2262,6 @@ export async function createControlPlaneServer(
   // `codeHost.executablePath`, or inject a full fake via `codeHost.executeGh`.
   // Fake mode injects scripted gh executors; explicit options always win.
   const effectiveCodeHostExecuteGh = options.codeHost?.executeGh ?? scriptedCodeHostExecuteGh;
-  const effectiveIssueTrackerExecuteGh = options.githubIssueTracker?.executeGh ?? scriptedIssueTrackerExecuteGh;
 
   const githubCodeHostAdapter = createGitHubCodeHostAdapter({
     git: safeGitExecutorForCodeHost,
@@ -2403,15 +2427,6 @@ export async function createControlPlaneServer(
     }
   });
   const policy = options.policy ?? permissivePolicyDecisionPoint;
-  const githubTracker = new GitHubIssueTracker({
-    secretResolver: secretStore,
-    ...(effectiveIssueTrackerExecuteGh !== undefined ? { executeGhFn: effectiveIssueTrackerExecuteGh } : {}),
-    ...(options.githubIssueTracker?.executablePath !== undefined ? { executablePath: options.githubIssueTracker.executablePath } : {}),
-    ...(options.githubIssueTracker?.timeoutMs !== undefined ? { timeoutMs: options.githubIssueTracker.timeoutMs } : {})
-  });
-  const trackerRegistry = new StaticIssueTrackerRegistry({ github: githubTracker });
-  const issueReferenceIntakeResolver = new DefaultIssueReferenceIntakeResolver({ registry: trackerRegistry });
-
   // Recovery workspace seam: wires the control-plane service's recovery concerns to the
   // execution workspace provisioner and the run workspace git port. Only available when a
   // workspace-backed deployment is configured (repos/workspaces roots + git port).

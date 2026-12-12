@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   generateOpenApiDocument,
+  issueCommentContextSchema,
   getRunPullRequestSuccessStatusCode,
   listRunSessionsSuccessStatusCode,
   runPullRequestPath,
@@ -82,4 +83,19 @@ describe('run observability route contracts', () => {
     expect(document.paths['/v1/runs/{id}/pull-request']).toBeDefined();
     expect(document.paths['/v1/runs/{id}/sessions']).toBeDefined();
   });
+});
+
+it('validates bounded, text-free issue delivery evidence in the session list', () => {
+  const evidence = {
+    source: 'refresh', issueNumber: 71, readAt: '2026-12-12T00:00:00.000Z',
+    commentIds: ['2', '1', '3'], bodyTruncatedIds: ['2', '3'], botsOmitted: 2, commentsOmitted: 4, scanLimited: true
+  };
+  expect(runSessionListResponseSchema.parse({ sessions: [{ ...session, issueCommentContext: evidence }] })
+    .sessions[0]?.issueCommentContext).toEqual(evidence);
+  for (const invalid of [
+    { commentIds: ['2', '2', '3'] }, { commentIds: ['2', '01', '3'] }, { commentIds: ['2', '9007199254740992', '3'] },
+    { bodyTruncatedIds: ['3', '2'] }, { bodyTruncatedIds: ['2', '2'] }, { bodyTruncatedIds: ['5'] },
+    { commentsOmitted: 28 }, { botsOmitted: -1 }, { comments: [{ body: 'text should not be stored' }] }
+  ]) expect(issueCommentContextSchema.safeParse({ ...evidence, ...invalid }).success).toBe(false);
+  expect(issueCommentContextSchema.safeParse({ issueNumber: 71, source: 'not_captured' }).success).toBe(true);
 });

@@ -682,6 +682,17 @@ describe('DrizzleDomainRepositories round-trip', () => {
         } as Parameters<typeof repos.sessions.create>[0])).rejects.toThrow();
       }
 
+      const captured = { issueNumber: 71, source: 'intake' as const, readAt: '2026-06-08T00:00:00.000Z',
+        commentIds: [], bodyTruncatedIds: [], botsOmitted: 0, commentsOmitted: 0, scanLimited: false };
+      const attempt = {
+        ...validCreate, step: 'spec.author', issueCommentContext: captured,
+        cost: { model: storedCost.model, tokens: storedCost.tokens }
+      };
+      await repos.sessions.create(attempt, 'sess_issue_attempt');
+      await expect(repos.sessions.create({ ...attempt, issueCommentContext: { issueNumber: 71, source: 'not_captured' } },
+        'sess_issue_attempt')).resolves.toMatchObject({ issueCommentContext: captured });
+      expect((await repos.sessions.findById('sess_issue_attempt'))?.issueCommentContext).toEqual(captured);
+
       const testResult = await repos.testResults.create({
         runId: run.id,
         tester: owner,

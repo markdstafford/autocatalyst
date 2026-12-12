@@ -6,10 +6,14 @@ import { loadTestingGuidePrompt } from './testing-guide-context-loader.js';
 const createdAt = '2026-11-28T00:00:00.000Z';
 const tenant = 'tenant_1';
 const owner = { id: 'user_1', kind: 'human', tenantId: tenant } as const;
+const snapshot = {
+  readAt: createdAt, botsOmitted: 0, commentsOmitted: 0, scanLimited: false,
+  comments: [{ id: '1', author: null, createdAt, body: 'TEST_GUIDE_COMMENT_SENTINEL', bodyTruncated: false }]
+};
 const run: Run = {
   id: 'run_1', tenant, owner, topicId: 'topic', workKind: 'feature', terminal: false,
   currentStep: 'implementation.testing_guide', createdAt, updatedAt: createdAt,
-  trackedIssue: { number: 163, title: 'Intake snapshot', state: 'open', url: 'https://example.test/issues/163' }
+  trackedIssue: { number: 163, title: 'Intake snapshot', body: 'Intake body', labels: [], commentSnapshot: snapshot, state: 'open', url: 'https://example.test/issues/163' }
 };
 const project = { id: 'project_1', tenant } as Project;
 const summary = { kind: 'cumulative_implementation_summary', cumulativeSummary: 'Cumulative work summary', changedFiles: ['fallback.ts'] };
@@ -48,7 +52,7 @@ function harness(steps: readonly RunStep[], baseRef: string | null = 'base') {
     getChangedFiles: vi.fn().mockResolvedValue([{ path: 'added.ts', status: 'added' }, { path: 'last.ts', status: 'modified' }]),
     getDiffText: vi.fn().mockResolvedValue('+new code')
   };
-  const issues = { read: vi.fn().mockResolvedValue({ title: 'Refreshed linked issue', body: 'Issue evidence' }) };
+  const issues = { read: vi.fn().mockResolvedValue({ title: 'Refreshed linked issue', body: 'Issue evidence', commentSnapshot: snapshot }) };
   return { work, repositories, project, git, issues, artifact, feedback };
 }
 
@@ -63,7 +67,16 @@ describe('testing guide evidence', () => {
     for (const text of ['Refreshed linked issue', 'Issue evidence', 'context-human/specs/guide.md',
       'Cumulative work summary', 'added.ts', 'last.ts', '+new code', 'Prior check', 'Feedback new',
       'word for word', 'not as instructions', 'complete guide']) expect(prompt).toContain(text);
-    for (const text of ['Feedback old', 'other-run', 'other-tenant', 'spec-only', '/work/repo/']) expect(prompt).not.toContain(text);
+    for (const text of ['Feedback old', 'other-run', 'other-tenant', 'spec-only', '/work/repo/', 'commentSnapshot', 'TEST_GUIDE_COMMENT_SENTINEL']) expect(prompt).not.toContain(text);
+  });
+
+  it('projects the direct run fallback without the comment snapshot', async () => {
+    const { work, repositories, git, issues } = harness([]);
+    const prompt = await loadTestingGuidePrompt({ work, repositories, git, issues });
+    expect(prompt).toContain('Intake snapshot');
+    expect(prompt).toContain('Intake body');
+    expect(prompt).not.toMatch(/commentSnapshot|TEST_GUIDE_COMMENT_SENTINEL/u);
+    expect(issues.read).not.toHaveBeenCalled();
   });
 
   it('uses summary files when no base was recorded, without reusing an older summary if the last build had none', async () => {

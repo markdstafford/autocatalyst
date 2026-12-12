@@ -11,9 +11,13 @@ import {
   makeSanitizedFailureReason,
   type SanitizedFailureReason
 } from '@autocatalyst/execution';
+import { ExecutionContextResolutionError } from './execution-context-resolver.js';
 import { ModelRoutingConfigurationError } from './model-routing-resolver.js';
 
 export function safeFailureReasonFromError(error: unknown): SanitizedFailureReason | undefined {
+  if (error instanceof ExecutionContextResolutionError && error.code === 'issue_read_failed') {
+    return 'issue_read_failed';
+  }
   if (error instanceof AgentSandboxPolicyUnsupportedError) {
     return makeSanitizedFailureReason(error.failureReason);
   }

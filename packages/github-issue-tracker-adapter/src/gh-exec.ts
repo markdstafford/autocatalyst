@@ -23,7 +23,7 @@ export interface GhExecResult {
   readonly truncated: boolean;
 }
 
-const MAX_STDOUT_BYTES = 1_048_576; // 1 MB
+export const MAX_STDOUT_BYTES = 1_048_576; // 1 MB
 
 export class GhExecError extends Error {
   readonly code: GhExecErrorCode;
@@ -53,6 +53,7 @@ export async function executeGh(input: GhExecInput): Promise<GhExecResult> {
     const { stdout } = await execFileAsync(executablePath, [...args], {
       env: childEnv,
       timeout: timeoutMs,
+      killSignal: 'SIGKILL',
       maxBuffer: MAX_STDOUT_BYTES + 1,
       shell: false
     });

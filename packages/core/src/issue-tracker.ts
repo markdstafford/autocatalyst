@@ -16,6 +16,7 @@ export interface IssueTrackerTarget {
 export interface ReadTrackedIssueInput {
   readonly target: IssueTrackerTarget;
   readonly issueNumber: number;
+  readonly includeComments?: boolean;
 }
 
 export interface IssueTrackerPort {

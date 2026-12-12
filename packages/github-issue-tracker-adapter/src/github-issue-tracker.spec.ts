@@ -1,3 +1,11 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { issueEvidenceBytes } from '@autocatalyst/api-contract';
+import type { ReadTrackedIssueInput } from '@autocatalyst/core';
+import type { GhExecInput } from './gh-exec.js';
+import { GhExecError } from './gh-exec.js';
 import { describe, expect, it, vi } from 'vitest';
 import { SecretResolutionError } from '@autocatalyst/core';
 import { GitHubIssueTracker } from './github-issue-tracker.js';
@@ -242,5 +250,119 @@ describe('GitHubIssueTracker', () => {
     const repoIdx = capturedArgs.indexOf('--repo');
     expect(capturedArgs[repoIdx + 1]).toBe('testowner/testrepo');
     expect(capturedArgs).toContain('42');
+  });
+});
+
+const enrichedInput: ReadTrackedIssueInput = {
+  target: {
+    provider: 'github', repository: { owner: 'markdstafford', name: 'autocatalyst' },
+    credentialRef: { id: 'cred_1', purpose: 'issue_tracker' }
+  },
+  issueNumber: 71,
+  includeComments: true
+};
+const comment = (id: number, overrides: Record<string, unknown> = {}) => ({
+  id, body: 'Comment ' + id, created_at: '2026-12-12T01:00:00+01:00', user: null, ...overrides
+});
+const page = (rows: unknown, next = false) => ({
+  stdout: 'HTTP/2 200 OK\r\n' +
+    (next ? 'lInK: <https://ignored.example/x,a>; rel="next", <https://ignored.example/y>; rel="last"\r\n' : '') +
+    '\r\n' + JSON.stringify(rows), truncated: false
+});
+const view = { stdout: realisticGhOutput, truncated: false };
+
+describe('GitHub issue comment enrichment', () => {
+  it('uses explicit authenticated next pages, deduplicates first, filters both bot forms and sorts numeric ties', async () => {
+    const executor = vi.fn<(input: GhExecInput) => Promise<typeof view>>()
+      .mockResolvedValueOnce(view)
+      .mockResolvedValueOnce(page([comment(10), comment(1, { user: { type: 'Bot', login: 'build' } })], true))
+      .mockResolvedValueOnce(page([comment(10, { body: 'later duplicate', user: { login: 'revised' } }),
+        comment(2, { user: { login: ' Octocat ', type: 'User' } })], true))
+      .mockResolvedValueOnce(page([comment(11, { user: { login: 'automation[BOT]' } }),
+        comment(15, { created_at: '2026-12-11T00:00:00Z' })]));
+    const options = makeOptions();
+    const tracker = new GitHubIssueTracker({ ...options, timeoutMs: 400, executeGhFn: executor });
+    const data = (await tracker.read(enrichedInput)).commentSnapshot;
+    expect(data).toMatchObject({ botsOmitted: 2, commentsOmitted: 0, scanLimited: false });
+    expect(data?.comments.map(c => [c.id, c.author, c.createdAt, c.body])).toEqual([
+      ['15', null, '2026-12-11T00:00:00.000Z', 'Comment 15'],
+      ['2', 'Octocat', '2026-12-12T00:00:00.000Z', 'Comment 2'],
+      ['10', null, '2026-12-12T00:00:00.000Z', 'Comment 10']
+    ]);
+    expect(executor.mock.calls.slice(1).map(([input]) => input)).toEqual([1, 2, 3].map(n => ({
+      token: SENTINEL_TOKEN, timeoutMs: 400, args: ['api', '--hostname', 'github.com', '--method', 'GET', '--include',
+        'repos/markdstafford/autocatalyst/issues/71/comments?per_page=2&page=' + n]
+    })));
+    expect(options.secretResolver.resolveSecret).toHaveBeenCalledExactlyOnceWith('cred_1');
+  });
+
+  it('accepts two maximally escaped bodies, clips safely and stops at the first entry over the array budget', async () => {
+    const heavy = '\x01'.repeat(65_536);
+    const first = 'a'.repeat(2043) + '😀' + 'tail'; // the next code point would cross the JSON budget
+    const executor = vi.fn(async ({ args }: GhExecInput) => {
+      if (args[0] === 'issue') return view;
+      const n = Number(args.at(-1)!.split('page=').at(-1));
+      if (n === 1) return page([comment(1, { body: heavy }), comment(2, { body: heavy })], true);
+      return page([comment(2 * n - 1, { body: first }), comment(2 * n, { body: n < 7 ? first : 'small tail' })], n < 7);
+    });
+    const snapshot = (await new GitHubIssueTracker({ ...makeOptions(), executeGhFn: executor }).read(enrichedInput)).commentSnapshot!;
+    expect(snapshot.comments.map(c => c.id)).toEqual(Array.from({ length: 11 }, (_, i) => String(i + 1)));
+    expect(snapshot.commentsOmitted).toBe(3);
+    expect(snapshot.comments.every(c => c.bodyTruncated && issueEvidenceBytes(c.body) <= 2048)).toBe(true);
+    expect(snapshot.comments[0]?.body).toBe('\x01'.repeat(341));
+    expect(snapshot.comments[2]?.body).toBe('a'.repeat(2043));
+    expect(issueEvidenceBytes(snapshot.comments)).toBeLessThanOrEqual(24_576);
+    expect(issueEvidenceBytes([...snapshot.comments, { ...snapshot.comments.at(-1), id: '12' }])).toBeGreaterThan(24_576);
+    expect(issueEvidenceBytes([...snapshot.comments, { ...snapshot.comments.at(-1), id: '14', body: 'small tail' }])).toBeLessThan(24_576);
+  });
+
+  it.each([
+    ['malformed JSON', { stdout: 'HTTP/2 200 OK\n\nraw-sensitive-stderr', truncated: false }],
+    ['too many records', page([comment(1), comment(2), comment(3)])],
+    ['invalid comment', page([comment(Number.MAX_SAFE_INTEGER + 1)])],
+    ['invalid datetime on a duplicate', page([comment(1, { created_at: 'bad' })])],
+    ['truncated flag', { ...page([]), truncated: true }]
+  ])('discards a valid earlier page when a later page has %s', async (_name, badPage) => {
+    const executor = vi.fn().mockResolvedValueOnce(view).mockResolvedValueOnce(page([comment(1)], true))
+      .mockResolvedValueOnce(badPage);
+    await expect(new GitHubIssueTracker({ ...makeOptions(), executeGhFn: executor }).read(enrichedInput))
+      .rejects.toMatchObject({ code: 'tracker_response_invalid', message: 'GitHub issue comments could not be read.' });
+  });
+
+  it('caps the second page by the remaining deadline and rejects a failed command', async () => {
+    const now = vi.spyOn(performance, 'now').mockReturnValue(10);
+    try {
+      const executor = vi.fn(async ({ args }: GhExecInput) => {
+        if (args[0] === 'issue') return view;
+        if (args.at(-1)?.endsWith('page=1')) {
+          now.mockReturnValue(25_010);
+          return page([comment(1)], true);
+        }
+        throw new GhExecError('gh_timeout', 'sensitive timeout text');
+      });
+      await expect(new GitHubIssueTracker({ ...makeOptions(), executeGhFn: executor }).read(enrichedInput))
+        .rejects.toMatchObject({ code: 'tracker_provider_unavailable' });
+      expect(executor.mock.calls[2]?.[0].timeoutMs).toBe(5_000);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('fails the read at the actual executeGh subprocess output cap', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'issue-comment-cap-'));
+    const binary = join(dir, 'fixture-gh');
+    try {
+      await writeFile(binary, '#!' + process.execPath + '\n' +
+        'if (process.argv[2] === "issue") process.stdout.write(' + JSON.stringify(realisticGhOutput) + ');\n' +
+        'else if (process.argv.at(-1).endsWith("page=1")) process.stdout.write(' + JSON.stringify(page([comment(1)], true).stdout) + ');\n' +
+        'else process.stdout.write("HTTP/2 200 OK\\n\\n" + "x".repeat(1048577));\n',
+      { mode: 0o755 });
+      const tracker = new GitHubIssueTracker({ ...makeOptions(), executablePath: binary });
+      await expect(tracker.read(enrichedInput)).rejects.toMatchObject({
+        code: 'tracker_provider_unavailable', message: 'GitHub issue comments could not be read.'
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

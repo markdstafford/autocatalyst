@@ -32,6 +32,7 @@ import {
 } from '@autocatalyst/core';
 import {
   DrizzleConversationIngressRepository,
+  asInternalSqliteDatabase,
   createDrizzleDomainRepositories,
   createSqliteDatabase,
   migrateSqliteDatabase
@@ -167,6 +168,22 @@ describe('production workflow reads with scripted sessions', () => {
       expect(bugWorkflow.steps.some(({ id }) => id === 'spec.human_review')).toBe(false);
       expect(bugWorkflow.phases[0]).toMatchObject({ id: 'spec', label: 'Triage' });
 
+      const issueMetadata = {
+        number: 4242, title: 'Linked bug', body: 'Issue body', labels: ['bug'],
+        state: 'open', url: 'https://github.com/acme/demo/issues/4242'
+      };
+      const db = createSqliteDatabase({ path: harness.databasePath });
+      try {
+        const createdAt = '2026-12-12T00:00:00.000Z';
+        asInternalSqliteDatabase(db).client.prepare('UPDATE runs SET tracked_issue_json = ? WHERE id = ?').run(
+          JSON.stringify({ ...issueMetadata, commentSnapshot: {
+            readAt: createdAt, botsOmitted: 0, commentsOmitted: 0, scanLimited: false,
+            comments: [{ id: '1', author: null, createdAt, body: 'TRIAGE_COMMENT_SENTINEL', bodyTruncated: false }]
+          } }), bug.id);
+      } finally {
+        db.close();
+      }
+
       await harness.tick(feature.id);
       expect((await harness.run(feature.id)).currentStep).toBe('spec.human_review');
       await harness.tick(bug.id);
@@ -179,8 +196,11 @@ describe('production workflow reads with scripted sessions', () => {
       const database = createSqliteDatabase({ path: harness.databasePath });
       try {
         const { artifacts } = createDrizzleDomainRepositories(database);
-        expect(await artifacts.findByRunAndKind({ runId: bug.id, kind: 'bug_triage' }))
-          .toMatchObject({ canonicalRecord: 'issue' });
+        const artifact = await artifacts.findByRunAndKind({ runId: bug.id, kind: 'bug_triage' });
+        expect(artifact).toMatchObject({ canonicalRecord: 'issue' });
+        expect(artifact?.linkedIssue).toEqual(issueMetadata);
+        expect(asInternalSqliteDatabase(database).client.prepare('SELECT linked_issue_json FROM artifacts WHERE id = ?')
+          .get(artifact?.id)).toEqual({ linked_issue_json: JSON.stringify(issueMetadata) });
       } finally {
         database.close();
       }

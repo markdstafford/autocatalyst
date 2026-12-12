@@ -672,26 +672,34 @@ describe('execution-run-unit-of-work bounded session retry', () => {
   it('retries a transient pre-terminal failure and succeeds in the same workspace', async () => {
     const sessions = makeSessions();
     const sleeps: number[] = [];
+    const issueCommentContext = {
+      issueNumber: 71, source: 'refresh' as const, readAt: '2026-12-12T00:00:00.000Z',
+      commentIds: ['2', '1'], bodyTruncatedIds: ['1'], botsOmitted: 1, commentsOmitted: 0, scanLimited: true
+    };
+    const resolveContext = vi.fn(async () => makeContext());
     const { entry, calls } = makeSequencedEntryPoint([
       { throw: makeTransientPreTerminal() },
       { events: [makeTerminalEvent('advance')] }
     ]);
     const unitOfWork = createExecutionRunUnitOfWork({
       execute: entry,
-      resolveContext: async () => makeContext(),
+      resolveContext,
+      issueCommentContext: () => issueCommentContext,
       eventsStore: newStore(),
       sessions,
       sleep: async (ms) => { sleeps.push(ms); }
     });
 
-    const result = await unitOfWork.run(makeRoleInput('implementer', 1));
+    const input = makeRoleInput('implementer', 1);
+    const result = await unitOfWork.run({ ...input, run: { ...input.run, currentStep: 'spec.author' } });
+    expect(resolveContext).toHaveBeenCalledOnce();
     expect(result).toEqual({ directive: 'advance' });
     expect(calls()).toBe(2); // initial + one retry
     expect(sleeps).toEqual([RUNNER_SESSION_RETRY_BASE_DELAY_MS]); // 2000
     // One failed attempt row + one succeeded row.
     expect((sessions.create as ReturnType<typeof vi.fn>).mock.calls.length).toBe(2);
-    expect((sessions.create as ReturnType<typeof vi.fn>).mock.calls[0][0].outcome).toBe('failed');
-    expect((sessions.create as ReturnType<typeof vi.fn>).mock.calls[1][0].outcome).toBe('succeeded');
+    expect(vi.mocked(sessions.create).mock.calls.map(([session]) => [session.outcome, session.issueCommentContext]))
+      .toEqual([['failed', issueCommentContext], ['succeeded', issueCommentContext]]);
   });
 
   it('exhausts the retry budget and fails with transient_provider_session_retries_exhausted', async () => {

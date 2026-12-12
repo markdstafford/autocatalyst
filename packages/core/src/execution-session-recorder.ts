@@ -1,5 +1,6 @@
 import type {
   InferenceSettings,
+  IssueCommentContext,
   ModelIdentity,
   Session,
   SessionOutcome,
@@ -48,6 +49,7 @@ export interface RecordExecutionSessionInput {
   readonly inferenceSettings: InferenceSettings;
   readonly tokens?: TokenBreakdown;
   readonly usage?: SessionUsage;
+  readonly issueCommentContext?: IssueCommentContext;
   readonly usageAvailable?: boolean;
   readonly assistantTurnCount?: number;
   readonly toolCallCount?: number;
@@ -98,6 +100,7 @@ export async function recordExecutionSession(
       tokens: usage.tokens,
       usageAvailable: usage.usageAvailable,
       usage: normalized,
+      ...(input.issueCommentContext === undefined ? {} : { issueCommentContext: input.issueCommentContext }),
       assistantTurnCount: input.assistantTurnCount ?? 0,
       toolCallCount: input.toolCallCount ?? 0,
       outcome: persistedOutcome,

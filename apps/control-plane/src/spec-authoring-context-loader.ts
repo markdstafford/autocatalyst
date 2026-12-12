@@ -2,6 +2,7 @@ import type { Message, Project, Run } from '@autocatalyst/api-contract';
 import {
   SpecAuthorContextError,
   assertSupportedSpecAuthorWorkKind,
+  hasActionableSpecRequest,
   toSafeDetails,
   type DomainRepositories,
   type SpecAuthorLinkedIssueContext,
@@ -62,9 +63,9 @@ function sortMessages(messages: readonly Message[]): readonly Message[] {
   return [...messages].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
-function requestTextFrom(input: { readonly messages: readonly Message[]; readonly issue?: SpecAuthorLinkedIssueContext; readonly topicTitle: string }): string {
+function requestTextFrom(input: { readonly messages: readonly Message[]; readonly topicTitle: string }): string {
   const inbound = input.messages.filter((m) => m.direction === 'inbound').map((m) => m.body.trim()).filter(Boolean);
-  const parts = [input.topicTitle.trim(), input.issue?.title, input.issue?.body, ...inbound].filter((v): v is string => v !== undefined && v.trim().length > 0);
+  const parts = [input.topicTitle.trim(), ...inbound].filter(Boolean);
   return parts.join('\n\n');
 }
 
@@ -108,8 +109,8 @@ export async function loadSpecAuthorPromptInput(request: LoadSpecAuthorPromptInp
 
   const linkedIssue = await loadLinkedIssueContext(run, project, request.tenantId, request.issues);
 
-  const text = requestTextFrom({ messages, ...(linkedIssue !== undefined ? { issue: linkedIssue } : {}), topicTitle: topic.title });
-  if (text.trim().length === 0) {
+  const text = requestTextFrom({ messages, topicTitle: topic.title });
+  if (!hasActionableSpecRequest(text, linkedIssue)) {
     throw new SpecAuthoringContextLoadError('missing_request_context', 'Spec authoring context has no actionable request text.', toSafeDetails({ runId: request.runId }));
   }
 
@@ -130,8 +131,15 @@ export async function loadSpecAuthorPromptInput(request: LoadSpecAuthorPromptInp
     messages,
     request: { text, classification: run.workKind as SpecAuthorSupportedWorkKind },
     ...(linkedIssue !== undefined ? { linkedIssue } : {}),
+    ...(linkedIssue?.commentSnapshot ? {
+      issueCommentSource: shouldRefreshIssue(run, request.tenantId, request.issues) ? 'refresh' : 'intake'
+    } : {}),
     ...(revisionFeedback.length > 0 ? { revisionFeedback } : {})
   };
+}
+
+function shouldRefreshIssue(run: Run, tenantId?: string, issues?: IssueContextReader): boolean {
+  return run.trackedIssue?.commentSnapshot !== undefined && tenantId !== undefined && issues !== undefined;
 }
 
 /** The intake issue snapshot, refreshed by the tenant-checked reader when one is supplied. */
@@ -147,16 +155,22 @@ export async function loadLinkedIssueContext(
   }
   const issue = run.trackedIssue;
   if (issue === undefined) return undefined;
-  if (tenantId === undefined || issues === undefined) {
-    const { number, title, body, labels } = issue;
-    return { number, title, ...(body !== undefined ? { body } : {}), ...(labels !== undefined ? { labels } : {}) };
+  if (tenantId === undefined || issues === undefined || issue.commentSnapshot === undefined) {
+    const { number, title, body, labels, commentSnapshot } = issue;
+    return {
+      number, title, ...(body !== undefined ? { body } : {}), ...(labels !== undefined ? { labels } : {}),
+      ...(commentSnapshot === undefined ? {} : { commentSnapshot })
+    };
   }
   try {
-    const { number, title, body, labels } = await issues.read({ tenantId, run, project, issueNumber: issue.number });
-    return { number: number ?? issue.number, ...(title !== undefined ? { title } : {}),
-      ...(body !== undefined ? { body } : {}), ...(labels !== undefined ? { labels } : {}) };
+    const { number, title, body, labels, commentSnapshot } = await issues.read({ tenantId, run, project, issueNumber: issue.number });
+    if (!commentSnapshot || (number !== undefined && number !== issue.number)) {
+      throw new Error('Tracker returned an incomplete or mismatched issue snapshot.');
+    }
+    return { number: issue.number, ...(title !== undefined ? { title } : {}),
+      ...(body !== undefined ? { body } : {}), ...(labels !== undefined ? { labels } : {}), commentSnapshot };
   } catch {
-    throw new SpecAuthoringContextLoadError('issue_read_failed', 'Issue metadata could not be loaded for spec authoring context.',
+    throw new SpecAuthoringContextLoadError('issue_read_failed', 'Issue evidence could not be loaded for spec authoring context.',
       toSafeDetails({ runId: run.id, issueNumber: issue.number }));
   }
 }
