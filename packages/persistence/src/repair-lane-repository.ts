@@ -306,7 +306,9 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
       if (remote && bound) this.#sql.prepare(`INSERT INTO repair_pr_observations
         (pull_request_id,head_sha,cause,target_key,lane_id,origin_step_id,decision,observed_at,ci_lifetime_ordinal,evidence_json)
         VALUES (?,?,?,?,?,?,?,?,?,?)`).run(bound.id,bound.headSha,cause.kind,target,lane,origin.id,
-        code,now,ordinal,JSON.stringify({ ...evidence, limit: input.ciLimit, used }));
+        code,now,ordinal,JSON.stringify({ ...evidence,
+          cause: cause.kind === 'ci_failure' ? { kind: cause.kind, checks: cause.checks } : cause,
+          limit: input.ciLimit, used }));
       if (!lane) return { code };
       const candidate = cause.kind === 'local' ? (cause.handoff.trigger === 'verification_failed'
         ? cause.handoff.candidateSha : cause.handoff.sourceSha) : bound?.headSha;

@@ -2265,6 +2265,7 @@ export async function createControlPlaneServer(
 
   const githubCodeHostAdapter = createGitHubCodeHostAdapter({
     git: safeGitExecutorForCodeHost,
+    measureJobLogRead: fields => app.log.info({ event: 'repair_ci_job_log_read', ...fields }, 'CI job diagnostics read finished.'),
     ...(effectiveCodeHostExecuteGh !== undefined
       ? { executeGh: effectiveCodeHostExecuteGh }
       : {

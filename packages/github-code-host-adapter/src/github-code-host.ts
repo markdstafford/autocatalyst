@@ -1,8 +1,10 @@
 import { readGitHubRequiredChecks } from './github-required-checks.js';
+import { collectGitHubJobLogs, type GitHubJobLogMeasurement } from './github-job-logs.js';
 import { GhExecError, executeGh as defaultExecuteGh } from '@autocatalyst/github-issue-tracker-adapter';
 import type { GhExecInput, GhExecResult } from '@autocatalyst/github-issue-tracker-adapter';
 import type {
   CodeHostPort,
+  CodeHostCiObservation,
   CodeHostPullRequestFacts,
   CodeHostErrorCode,
   CodeHostTarget,
@@ -37,6 +39,7 @@ export interface GitHubCodeHostAdapterOptions {
   readonly git: SafeGitExecutor;
   readonly ghExecutablePath?: string;
   readonly timeoutMs?: number;
+  readonly measureJobLogRead?: (result: GitHubJobLogMeasurement) => void;
 }
 
 const PR_JSON_FIELDS = 'number,url,state,headRefName,mergedAt,headRefOid,headRepository,headRepositoryOwner,baseRefName';
@@ -113,7 +116,7 @@ class GitHubCodeHostAdapter implements CodeHostPort {
     return this.readWithDeadline(input, input.deadlineMs);
   }
 
-  async observeCi(input: ReadCodeHostPullRequestInput & { readonly deadlineMs: number; readonly allChecks?: true; readonly checkNames?: readonly string[] }) {
+  async observeCi(input: ReadCodeHostPullRequestInput & { readonly deadlineMs: number; readonly allChecks?: true; readonly checkNames?: readonly string[] }): Promise<CodeHostCiObservation> {
     const repo = repositorySlug(input.target);
     if (input.target.provider !== 'github' || !/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/iu.test(repo) ||
         !Number.isSafeInteger(input.number) || input.number <= 0) {
@@ -130,9 +133,10 @@ class GitHubCodeHostAdapter implements CodeHostPort {
         first.headRepository?.toLowerCase() !== repo.toLowerCase()) return { facts: first, failures: null };
     const checks = await readGitHubRequiredChecks({
       owner: input.target.owner, name: input.target.name, oid: first.headSha, number: input.number,
-      ...(input.allChecks ? { allChecks: input.allChecks } : {}),
+      ...(input.allChecks ? { allChecks: input.allChecks, jobLookup: true } : {}),
       ...(input.checkNames ? { checkNames: input.checkNames } : {}),
-      read: args => this.runGh(args, input.credential.token, { provider: 'github', repository: repo, number: input.number }, input.deadlineMs)
+      read: (args, jobLookup) => this.runGh(args, input.credential.token, { provider: 'github', repository: repo, number: input.number },
+        input.deadlineMs, jobLookup ? 'graphql_validation' : undefined)
     }).catch(() => null);
     // Obtain terminal evidence even when checks were unreadable. A failed second read
     // cannot certify any CI snapshot, but a verified terminal read never requires CI.
@@ -144,8 +148,20 @@ class GitHubCodeHostAdapter implements CodeHostPort {
     validateIdentity(last);
     const unchanged = last.state === 'open' && first.headSha === last.headSha && first.branch === last.branch &&
       first.headRepository === last.headRepository && first.baseBranch === last.baseBranch;
-    return unchanged && Date.now() < input.deadlineMs && checks !== null ? { facts: last, ...checks }
-      : { facts: last, failures: null };
+    if (!unchanged || Date.now() >= input.deadlineMs || checks === null) return { facts: last, failures: null };
+    const { failures, requiredPending, lookups } = checks;
+    const token = input.credential.token;
+    const head = first.headSha;
+    return { facts: last, failures, requiredPending,
+      ...(lookups && !last.conflictingTargetSha && !repo.split('/').some(part => part === '.' || part === '..') ? {
+        collectJobDiagnostics: deadlineMs => collectGitHubJobLogs({
+          repo, head, token, checks: failures, deadlineMs: Math.min(deadlineMs, input.deadlineMs),
+          lookups,
+          ...(this.options.measureJobLogRead ? { measure: this.options.measureJobLogRead } : {}),
+          read: (args, remaining, jobLog) => this.execute(args, token, remaining, jobLog ? 'actions_job_log' : undefined)
+        })
+      } : {})
+    };
   }
 
   private async readWithDeadline(input: ReadCodeHostPullRequestInput, deadlineMs?: number, observeConflict?: true): Promise<CodeHostPullRequestFacts> {
@@ -300,19 +316,13 @@ class GitHubCodeHostAdapter implements CodeHostPort {
     args: readonly string[],
     token: string,
     safeDetails: Record<string, unknown>,
-    deadlineMs?: number
+    deadlineMs?: number,
+    responseMode?: GhExecInput['responseMode']
   ): Promise<string> {
     const remaining = deadlineMs === undefined ? undefined : deadlineMs - Date.now();
     if (remaining !== undefined && remaining <= 0) throw new CodeHostError('provider_unavailable', 'Provider deadline elapsed.');
-    const timeoutMs = remaining === undefined ? this.options.timeoutMs : Math.min(remaining, this.options.timeoutMs ?? remaining);
     try {
-      const exec = this.options.executeGh ?? defaultExecuteGh;
-      const result = await exec({
-        args,
-        token,
-        ...(this.options.ghExecutablePath !== undefined ? { executablePath: this.options.ghExecutablePath } : {}),
-        ...(timeoutMs !== undefined ? { timeoutMs } : {})
-      });
+      const result = await this.execute(args, token, remaining, responseMode);
       if (result.truncated) throw new CodeHostError('unsafe_provider_error', 'GitHub response exceeded its output bound.');
       return result.stdout;
     } catch (error: unknown) {
@@ -326,6 +336,17 @@ class GitHubCodeHostAdapter implements CodeHostPort {
       }
       throw new CodeHostError('provider_unavailable', 'GitHub gh command failed unexpectedly.', safeDetails);
     }
+  }
+
+  private execute(args: readonly string[], token: string, remaining?: number, responseMode?: GhExecInput['responseMode']) {
+    const timeoutMs = remaining === undefined ? this.options.timeoutMs : Math.min(remaining, this.options.timeoutMs ?? remaining);
+    const exec = this.options.executeGh ?? defaultExecuteGh;
+    return exec({
+      args, token,
+      ...(this.options.ghExecutablePath !== undefined ? { executablePath: this.options.ghExecutablePath } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(responseMode !== undefined ? { responseMode } : {})
+    });
   }
 
   private parseJson(stdout: string, safeDetails: Record<string, unknown>): GitHubPullRequestResponse {
