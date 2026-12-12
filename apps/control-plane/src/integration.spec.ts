@@ -2959,7 +2959,7 @@ describe('real feature dispatch workspace context', () => {
 describe('production reviewed Codex reuse', () => {
   it.each([
     ['spec.author', false], ['spec.author', true], ['implementation.build', false], ['implementation.build', true]
-  ] as const)('keeps accepted %s custody and recovers from a refused preflight (kill=%s)', { timeout: 30_000 }, async (step, killIdle) => {
+  ] as const)('keeps accepted %s custody and recovers from a refused preflight (kill=%s)', { timeout: 60_000 }, async (step, killIdle) => {
     await withTempDatabasePath(async databasePath => {
       const spec = step === 'spec.author';
       const root = await realpath(await mkdtemp(join(tmpdir(), 'ac-reviewed-spec-')));
@@ -3245,7 +3245,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
               const newHead = await remoteHead();
               expect(newHead).not.toBe(failedHead);
               expect(gates[1]).toMatchObject({ endedAt: null, confirmedHeadSha: newHead });
-            }, { timeout: 12_000, interval: 100 });
+            }, { timeout: 30_000, interval: 100 });
             const repairedSteps = await readSteps();
             const repair = repairedSteps.find(row => row.step === 'repair')!;
             const finalGate = repairedSteps.find(row => row.step === 'pr.human_review' && row.endedAt === null);

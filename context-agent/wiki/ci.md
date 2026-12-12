@@ -15,6 +15,10 @@ Keep `vitest.shared.ts` limits intact: forks pool, at most two workers per proje
 heap per worker (PR #50). CI supplies no live-suite opt-ins or provider/GitHub credentials; live specs
 skip by default. Checkout does not persist its read-only token in git configuration.
 
+The control-plane `production reviewed Codex reuse` fixture polls for the second PR review gate
+for up to 30 seconds after reconciliation. This wait covers asynchronous repair and republishing;
+the 60-second test budget leaves time for setup and the remaining assertions on loaded CI workers.
+
 The workflow grants only `contents: read`, pins actions to full commit SHAs with tag comments, cancels
 superseded runs on the same ref, and limits the job to 20 minutes. The maintainer configures the
 `Validate` check as required on `main` after its first PR run; workflow changes do not edit branch
