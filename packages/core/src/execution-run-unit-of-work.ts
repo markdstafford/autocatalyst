@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as retryDelay } from 'node:timers/promises';
-import type { ExecutionContext, JsonValue, Principal } from '@autocatalyst/api-contract';
+import type { ExecutionContext, IssueCommentContext, JsonValue, Principal } from '@autocatalyst/api-contract';
 import {
   abortable,
   RunnerProtocolError,
@@ -53,7 +53,7 @@ export interface SessionRetryPolicyOptions {
 
 export interface ReviewedAttemptPort {
   prepare(input: { attemptId: string; fallback: boolean; fallbackFrom?: string; environment: MaterializedExecutionEnvironment; profile?: ResolvedAgentRunnerProfile }): Promise<NativeConversationTurn | undefined>;
-  launched?(attemptId: string, launch: Pick<RunnerSessionMetadata, 'model' | 'inferenceSettings' | 'startedAt'>): void;
+  launched?(attemptId: string, launch: Pick<RunnerSessionMetadata, 'model' | 'inferenceSettings' | 'startedAt'> & { issueCommentContext?: IssueCommentContext }): void;
   finish(input: { attemptId: string; accepted: boolean; checkpoint?: JsonValue; beforeLaunch?: boolean; refusal?: NativeResumeRefusalReason; signal?: AbortSignal }): Promise<void>;
   freshHandoff?: string;
 }
@@ -61,6 +61,8 @@ export interface ReviewedAttemptPort {
 export interface ExecutionRunUnitOfWorkOptions {
   readonly execute: ExecutionEntryPoint;
   readonly resolveContext: (input: RunWorkInput) => Promise<ExecutionContext>;
+  /** Host evidence attached to the resolved task, never provider inputs or results. */
+  readonly issueCommentContext?: (context: ExecutionContext) => IssueCommentContext | undefined;
   readonly reviewedAttempt?: (context: ExecutionContext) => ReviewedAttemptPort | undefined;
   readonly prepareFreshConversation?: (
     environment: MaterializedExecutionEnvironment, profile?: ResolvedAgentRunnerProfile
@@ -283,6 +285,8 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
       }
 
       // Agent continuity is bound to materialized scratch by the agent orchestrator.
+      const issueCommentContext = options.issueCommentContext?.(context);
+      const issueEvidence = issueCommentContext === undefined ? {} : { issueCommentContext };
       const onEvent = options.onEvent;
       const eventsStore = options.eventsStore ?? new InMemoryRetainedRunEventStore();
 
@@ -306,6 +310,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
               runId: input.runId,
               phase: derivePhase(input),
               ...(attemptId ? { attemptId } : {}),
+              ...issueEvidence,
               step: input.run.currentStep,
               role: deriveRole(input) as 'implementer' | 'reviewer',
               round: deriveRound(input),
@@ -362,7 +367,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
           ...(id ? { attemptId: id } : {}),
           ...(reviewed && id ? {
             ...(reviewed.freshHandoff ? { freshHandoff: reviewed.freshHandoff } : {}),
-            onAttemptLaunch: launch => reviewed.launched?.(id, launch),
+            onAttemptLaunch: launch => reviewed.launched?.(id, { ...launch, ...issueEvidence }),
             prepareConversation: async (environment: MaterializedExecutionEnvironment, profile?: ResolvedAgentRunnerProfile) => {
               const native = await reviewed.prepare({ attemptId: id, fallback, ...(fallbackFrom ? { fallbackFrom } : {}), environment, ...(profile ? { profile } : {}) });
               nativeMode = native?.mode;
@@ -472,6 +477,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
               runId: input.runId,
               phase: derivePhase(input),
               ...(attemptId ? { attemptId } : {}),
+              ...issueEvidence,
               step: input.run.currentStep,
               role: deriveRole(input) as 'implementer' | 'reviewer',
               round: deriveRound(input),

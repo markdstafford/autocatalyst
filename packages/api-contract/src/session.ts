@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { costSchema, inferenceSettingsSchema, modelIdentitySchema, sessionRoleSchema, tokenBreakdownSchema } from './domain-value-objects.js';
+import { costSchema, inferenceSettingsSchema, ISSUE_COMMENT_COUNT_LIMIT, ISSUE_COMMENT_SCAN_LIMIT, issueCommentIdSchema, issueCommentOmissionsShape, modelIdentitySchema, sessionRoleSchema, tokenBreakdownSchema } from './domain-value-objects.js';
 
 import { sessionUsageSchema, safeCountSchema } from './session-usage.js';
 import { sessionCostGapSchema, sessionCostTotalsSchema } from './session-pricing.js';
@@ -29,6 +29,30 @@ function requireCostTokensMatchSessionTokens<T extends { tokens: unknown; cost: 
   }
 }
 
+const issueNumber = z.number().int().positive();
+export const issueCommentContextSchema = z.discriminatedUnion('source', [
+  z.object({ issueNumber, source: z.literal('not_captured') }).strict(),
+  z.object({
+    issueNumber,
+    source: z.enum(['intake', 'refresh']),
+    readAt: z.string().datetime(),
+    commentIds: z.array(issueCommentIdSchema).max(ISSUE_COMMENT_COUNT_LIMIT),
+    bodyTruncatedIds: z.array(issueCommentIdSchema).max(ISSUE_COMMENT_COUNT_LIMIT),
+    ...issueCommentOmissionsShape
+  }).strict()
+]).refine(context => {
+  if (context.source === 'not_captured') return true;
+  const { commentIds, bodyTruncatedIds, botsOmitted, commentsOmitted } = context;
+  const clipped = new Set(bodyTruncatedIds);
+  const orderedClipped = commentIds.filter(id => clipped.has(id));
+  return commentIds.length + botsOmitted + commentsOmitted <= ISSUE_COMMENT_SCAN_LIMIT &&
+    new Set(commentIds).size === commentIds.length &&
+    orderedClipped.length === bodyTruncatedIds.length &&
+    orderedClipped.every((id, index) => id === bodyTruncatedIds[index]);
+}, 'Issue comment IDs must be unique and bounded, with clipped IDs in delivered order.');
+
+export type IssueCommentContext = z.infer<typeof issueCommentContextSchema>;
+
 const storedSession = z.object({
   id: z.string().min(1),
   runId: z.string().min(1),
@@ -48,6 +72,7 @@ const storedSession = z.object({
   tokens: compatibilityTokens,
   usageAvailable: z.boolean(),
   usage: sessionUsageSchema.optional(),
+  issueCommentContext: issueCommentContextSchema.optional(),
   assistantTurnCount: z.number().int().min(0),
   toolCallCount: z.number().int().min(0),
   outcome: sessionOutcomeSchema,
@@ -73,6 +98,7 @@ export const createSessionInputSchema = z.object({
   tokens: compatibilityTokens,
   usageAvailable: z.boolean(),
   usage: sessionUsageSchema.optional(),
+  issueCommentContext: issueCommentContextSchema.optional(),
   assistantTurnCount: z.number().int().min(0),
   toolCallCount: z.number().int().min(0),
   outcome: sessionOutcomeSchema,

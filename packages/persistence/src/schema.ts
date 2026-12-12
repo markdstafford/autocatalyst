@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import type { InferenceSettings, ModelIdentity } from '@autocatalyst/api-contract';
+import type { InferenceSettings, IssueCommentContext, ModelIdentity } from '@autocatalyst/api-contract';
 import type { AnySQLiteColumn } from 'drizzle-orm/sqlite-core';
 import { check, index, integer, primaryKey, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 
@@ -317,7 +317,8 @@ export const sessions = sqliteTable('sessions', {
   toolCallCount: integer('tool_call_count').notNull(),
   outcome: text('outcome').notNull(),
   costJson: text('cost_json').notNull(),
-  usageJson: text('usage_json')
+  usageJson: text('usage_json'),
+  issueCommentContextJson: text('issue_comment_context_json')
 }, (table) => [
   index('sessions_run_started_idx').on(table.runId, table.startedAt),
   index('sessions_run_step_role_idx').on(table.runId, table.step, table.role),
@@ -371,7 +372,7 @@ export const reviewedDispatchAttempts = sqliteTable('reviewed_dispatch_attempts'
   step: text('step', { enum: ['spec.author', 'implementation.build'] }).notNull(),
   role: text('role', { enum: ['implementer', 'reviewer'] }).notNull(),
   round: integer('round').notNull(),
-  launch: text('launch_json', { mode: 'json' }).$type<{ model: ModelIdentity; inferenceSettings: InferenceSettings; startedAt: string }>(),
+  launch: text('launch_json', { mode: 'json' }).$type<{ model: ModelIdentity; inferenceSettings: InferenceSettings; startedAt: string; issueCommentContext?: IssueCommentContext }>(),
   decision: text('decision', { enum: ['fresh', 'resume', 'fallback', 'retention_disallowed'] }).notNull()
 }, t => [
   index('reviewed_dispatch_latest_idx').on(t.tenant, t.runId, t.step, t.role, t.order),

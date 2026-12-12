@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { nonModelPrincipalSchema, requireTenantMatchesOwner, trackedIssueSchema } from './domain-value-objects.js';
+import { nonModelPrincipalSchema, requireTenantMatchesOwner, trackedIssueMetadataSchema } from './domain-value-objects.js';
 
 export const artifactKindSchema = z.enum(['feature_spec', 'enhancement_spec', 'bug_triage', 'chore_plan']);
 export const artifactCachedStatusSchema = z.enum(['draft', 'ready_for_review', 'approved', 'published', 'superseded', 'unknown']);
@@ -15,7 +15,7 @@ export const artifactSchema = z.object({
   canonicalRecord: artifactCanonicalRecordSchema,
   location: z.string().min(1),
   cachedStatus: artifactCachedStatusSchema,
-  linkedIssue: trackedIssueSchema.optional(),
+  linkedIssue: trackedIssueMetadataSchema.optional(),
   publicationRefs: z.array(z.string().min(1)),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime()
@@ -29,7 +29,7 @@ export const createArtifactInputSchema = z.object({
   canonicalRecord: artifactCanonicalRecordSchema,
   location: z.string().min(1),
   cachedStatus: artifactCachedStatusSchema,
-  linkedIssue: trackedIssueSchema.optional(),
+  linkedIssue: trackedIssueMetadataSchema.optional(),
   publicationRefs: z.array(z.string().min(1))
 }).strict().superRefine(requireTenantMatchesOwner);
 

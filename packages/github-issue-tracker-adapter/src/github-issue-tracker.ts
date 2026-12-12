@@ -4,9 +4,11 @@ import type { IssueTrackerPort, ReadTrackedIssueInput } from '@autocatalyst/core
 import type { SecretResolver } from '@autocatalyst/core';
 import type { TrackedIssue } from '@autocatalyst/api-contract';
 import { trackedIssueSchema } from '@autocatalyst/api-contract';
-import { executeGh, GhExecError } from './gh-exec.js';
+import { executeGh, GhExecError, MAX_STDOUT_BYTES } from './gh-exec.js';
 import type { GhExecInput, GhExecResult } from './gh-exec.js';
 import type { IssueTrackerErrorCode } from '@autocatalyst/core';
+
+import { readGitHubIssueComments } from './github-issue-comments.js';
 
 type ExecuteGhFn = (input: GhExecInput) => Promise<GhExecResult>;
 
@@ -91,25 +93,27 @@ export class GitHubIssueTracker implements IssueTrackerPort {
       });
     }
 
-    // Execute gh
-    let stdout: string;
-    try {
-      const result = await this.#executeGhFn({
-        args: ['issue', 'view', String(issueNumber), '--repo', repo, '--json', 'number,title,body,labels,state,url'],
-        token,
-        ...(this.#executablePath !== undefined ? { executablePath: this.#executablePath } : {}),
-        ...(this.#timeoutMs !== undefined ? { timeoutMs: this.#timeoutMs } : {})
-      });
-      stdout = result.stdout;
-    } catch (error: unknown) {
-      if (error instanceof GhExecError) {
-        throw new IssueTrackerError(mapGhExecErrorCode(error.code), `GitHub issue read failed: ${error.code}.`, {
-          safeDetails: { provider: 'github', repository: repo, issueNumber }
+    const safeDetails = { provider: 'github', repository: repo, issueNumber };
+    const execute = async (args: readonly string[], timeoutMs = this.#timeoutMs) => {
+      try {
+        return await this.#executeGhFn({
+          args, token,
+          ...(this.#executablePath !== undefined ? { executablePath: this.#executablePath } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {})
         });
+      } catch (error: unknown) {
+        throw new IssueTrackerError(
+          error instanceof GhExecError ? mapGhExecErrorCode(error.code) : 'tracker_provider_unavailable',
+          'GitHub issue read command failed.',
+          { safeDetails }
+        );
       }
-      throw new IssueTrackerError('tracker_provider_unavailable', 'GitHub issue read failed unexpectedly.', {
-        safeDetails: { provider: 'github', repository: repo, issueNumber }
-      });
+    };
+    const { stdout, truncated } = await execute(
+      ['issue', 'view', String(issueNumber), '--repo', repo, '--json', 'number,title,body,labels,state,url']
+    );
+    if (truncated || Buffer.byteLength(stdout) > MAX_STDOUT_BYTES) {
+      throw new IssueTrackerError('tracker_response_invalid', 'GitHub issue response exceeded the output limit.', { safeDetails });
     }
 
     // Parse JSON
@@ -133,8 +137,9 @@ export class GitHubIssueTracker implements IssueTrackerPort {
     const gh = ghResult.data;
 
     // Normalize to TrackedIssue — wrap so any schema failure maps to tracker_response_invalid
+    let issue: TrackedIssue;
     try {
-      return trackedIssueSchema.parse({
+      issue = trackedIssueSchema.parse({
         number: gh.number,
         title: gh.title,
         body: gh.body ?? '',
@@ -146,6 +151,25 @@ export class GitHubIssueTracker implements IssueTrackerPort {
       throw new IssueTrackerError('tracker_response_invalid', 'GitHub response could not be mapped to a tracked issue.', {
         safeDetails: { provider: 'github', repository: repo, issueNumber }
       });
+    }
+
+    if (!input.includeComments) return issue;
+    const segment = /^(?!\.{1,2}$)[a-z0-9_.-]+$/iu;
+    const expectedUrl = 'https://github.com/' + repo + '/issues/' + issueNumber;
+    if (!segment.test(owner) || !segment.test(name) || !Number.isSafeInteger(issueNumber) ||
+        issue.number !== issueNumber || issue.url.toLowerCase() !== expectedUrl.toLowerCase()) {
+      throw new IssueTrackerError('tracker_target_invalid', 'GitHub issue did not match the configured target.', { safeDetails });
+    }
+
+    try {
+      const endpoint = 'repos/' + owner + '/' + name + '/issues/' + issueNumber + '/comments';
+      return { ...issue, commentSnapshot: await readGitHubIssueComments(endpoint, execute, this.#timeoutMs) };
+    } catch (error) {
+      throw new IssueTrackerError(
+        error instanceof IssueTrackerError ? error.code : 'tracker_response_invalid',
+        'GitHub issue comments could not be read.',
+        { safeDetails }
+      );
     }
   }
 }

@@ -16,7 +16,7 @@ import type { StoredTestingGuide, TestingGuideRepository } from './domain-reposi
 import { ArchivedRunRecoveryError, RunTransitionConflictError } from './domain-repositories.js';
 import { workflowOwnedSteps } from './run-transition.js';
 import { StaleDispatchError, type CommitDispatchResult } from './dispatch-result-commits.js';
-import { convergenceCheckpointSchema } from '@autocatalyst/api-contract';
+import { convergenceCheckpointSchema, projectIssueMetadata } from '@autocatalyst/api-contract';
 import { randomUUID } from 'node:crypto';
 import { findCurrentRepair, type RepairDecision, type RepairMove, type RepairRepository } from './pr-ci-repair.js';
 import { repairIntegrationStep, repairOccurrence, repairReturn, type RepairAttempt, type RepairLaneStore,
@@ -4182,7 +4182,7 @@ export class DefaultOrchestrator implements Orchestrator {
         canonicalRecord: 'issue',
         location,
         cachedStatus: 'draft',
-        ...(run.trackedIssue !== undefined ? { linkedIssue: run.trackedIssue } : {}),
+        ...(run.trackedIssue !== undefined ? { linkedIssue: projectIssueMetadata(run.trackedIssue) } : {}),
         publicationRefs: []
       });
     } catch (cause) {

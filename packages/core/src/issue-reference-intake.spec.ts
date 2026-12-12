@@ -191,7 +191,7 @@ describe('DefaultIssueReferenceIntakeResolver', () => {
     expect(workflowLookup).toHaveBeenCalledWith('feature');
   });
 
-  it.each(issueWorkKindSchema.options)('uses explicit %s despite ambiguity, after sharing the same tracker read as lookup', async workKind => {
+  it.each(issueWorkKindSchema.options)('uses explicit %s despite ambiguity, after resolving the same project target as lookup', async workKind => {
     const issue = { ...enrichedIssue, labels: ['feature', 'bug'], state: 'closed' as const };
     const read = vi.fn().mockResolvedValue(issue);
     const workflowLookup = vi.fn();
@@ -206,7 +206,7 @@ describe('DefaultIssueReferenceIntakeResolver', () => {
       target: { provider: 'github', repository: { owner: 'markdstafford', name: 'autocatalyst' }, credentialRef },
       issueNumber: 71
     };
-    expect(read.mock.calls).toEqual([[expectedRead], [expectedRead]]);
+    expect(read.mock.calls).toEqual([[expectedRead], [{ ...expectedRead, includeComments: true }]]);
     expect(workflowLookup).not.toHaveBeenCalled();
   });
 
@@ -247,4 +247,24 @@ describe('DefaultIssueReferenceIntakeResolver', () => {
       }
     });
   });
+});
+
+it('opts in on both intake reference paths and refresh, but not lookup', async () => {
+  const read = vi.fn().mockResolvedValue(enrichedIssue);
+  const resolver = new DefaultIssueReferenceIntakeResolver({ registry: { get: () => ({ read }) } });
+  await resolver.resolve(issueReferenceInput);
+  await resolver.resolve({ ...issueReferenceInput, submission: { kind: 'free_form', body: 'Work on #71' } });
+  await resolver.refresh(baseProject, enrichedIssue);
+  await resolver.lookup(baseProject, 71);
+  expect(read.mock.calls.map(([request]) => request.includeComments)).toEqual([true, true, true, undefined]);
+});
+
+it('rejects a changed repository or issue number before adapter I/O', async () => {
+  const read = vi.fn();
+  const resolver = new DefaultIssueReferenceIntakeResolver({ registry: { get: () => ({ read }) } });
+  await expect(resolver.refresh({ ...baseProject, hostRepository: { ...baseProject.hostRepository, name: 'other' } },
+    enrichedIssue)).rejects.toMatchObject({ code: 'tracker_read_failed' });
+  await expect(resolver.refresh(baseProject, { ...enrichedIssue, number: 72 }))
+    .rejects.toMatchObject({ code: 'tracker_read_failed' });
+  expect(read).not.toHaveBeenCalled();
 });

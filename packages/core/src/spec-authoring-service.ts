@@ -1,3 +1,4 @@
+import { projectIssueMetadata } from '@autocatalyst/api-contract';
 import type { Artifact, ArtifactKind, Run, SpecAuthorResult } from '@autocatalyst/api-contract';
 import type { ArtifactRepository } from './domain-repositories.js';
 import { addressOpenFeedbackForRunTarget } from './feedback-lifecycle.js';
@@ -259,7 +260,7 @@ export async function completeSpecAuthoring(
         canonicalRecord: 'file',
         location: relativePath,
         cachedStatus: 'draft',
-        linkedIssue: run.trackedIssue,
+        ...(run.trackedIssue === undefined ? {} : { linkedIssue: projectIssueMetadata(run.trackedIssue) }),
         publicationRefs: []
       });
       artifactCreated = 'created';

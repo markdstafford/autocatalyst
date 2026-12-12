@@ -40,31 +40,90 @@ export const costSchema = z.object({
 
 export const trackedIssueStateSchema = z.enum(['open', 'closed', 'merged', 'unknown']);
 
-export type TrackedIssue = {
-  number: number;
-  title: string;
-  body: string;
-  labels: string[];
-  state: z.infer<typeof trackedIssueStateSchema>;
-  url: string;
+export const ISSUE_COMMENT_SCAN_LIMIT = 32;
+export const ISSUE_COMMENT_COUNT_LIMIT = 20;
+export const ISSUE_COMMENT_BODY_BYTES = 2_048;
+export const ISSUE_COMMENT_ARRAY_BYTES = 24_576;
+
+// This encoding is both the selection budget and the tagged prompt representation.
+export function stringifyIssueEvidence(value: object | string): string {
+  return JSON.stringify(value).replace(/[<>\u0085\u2028\u2029]/gu,
+    char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+}
+
+export function issueEvidenceBytes(value: object | string): number {
+  return new TextEncoder().encode(stringifyIssueEvidence(value)).length;
+}
+
+export const issueCommentIdSchema = z.string().max(16).regex(/^[1-9][0-9]*$/u)
+  .refine(id => Number.isSafeInteger(Number(id)) && String(Number(id)) === id);
+
+export const issueCommentOmissionsShape = {
+  botsOmitted: z.number().int().min(0).max(ISSUE_COMMENT_SCAN_LIMIT),
+  commentsOmitted: z.number().int().min(0).max(ISSUE_COMMENT_SCAN_LIMIT),
+  scanLimited: z.boolean()
 };
 
-export const trackedIssueSchema = z.object({
+const issueCommentSchema = z.object({
+  id: issueCommentIdSchema,
+  author: z.string().min(1).nullable(),
+  createdAt: z.string().datetime(),
+  body: z.string().refine(body => issueEvidenceBytes(body) <= ISSUE_COMMENT_BODY_BYTES),
+  bodyTruncated: z.boolean()
+}).strict();
+
+export const issueCommentSnapshotSchema = z.object({
+  readAt: z.string().datetime(),
+  comments: z.array(issueCommentSchema).max(ISSUE_COMMENT_COUNT_LIMIT),
+  ...issueCommentOmissionsShape
+}).strict().refine(snapshot => {
+  const { comments, botsOmitted, commentsOmitted } = snapshot;
+  return comments.length + botsOmitted + commentsOmitted <= ISSUE_COMMENT_SCAN_LIMIT &&
+    issueEvidenceBytes(comments) <= ISSUE_COMMENT_ARRAY_BYTES &&
+    new Set(comments.map(comment => comment.id)).size === comments.length &&
+    comments.every((comment, index) => {
+      const prior = comments[index - 1];
+      if (!prior) return true;
+      const delta = Date.parse(comment.createdAt) - Date.parse(prior.createdAt);
+      return delta > 0 || (delta === 0 && Number(comment.id) > Number(prior.id));
+    });
+}, 'Issue comments must be ordered, unique, and bounded.');
+
+export type IssueCommentSnapshot = z.infer<typeof issueCommentSnapshotSchema>;
+
+const issueMetadata = z.object({
   number: z.number().int().min(1),
   title: z.string().min(1),
   body: z.string().optional(),
   labels: z.array(z.string().min(1)).optional(),
   state: trackedIssueStateSchema,
   url: z.string().url()
-}).strict()
-  .transform((v): TrackedIssue => ({
-    number: v.number,
-    title: v.title,
-    body: v.body ?? '',
-    labels: v.labels ?? [],
-    state: v.state,
-    url: v.url
-  }));
+}).strict();
+
+type IssueMetadataInput = z.infer<typeof issueMetadata>;
+
+// Also used at non-spec boundaries: do not spread the run snapshot here.
+export function projectIssueMetadata(issue: IssueMetadataInput) {
+  return {
+    number: issue.number,
+    title: issue.title,
+    body: issue.body ?? '',
+    labels: issue.labels ?? [],
+    state: issue.state,
+    url: issue.url
+  };
+}
+
+export const trackedIssueMetadataSchema = issueMetadata.transform(projectIssueMetadata);
+export type TrackedIssueMetadata = z.infer<typeof trackedIssueMetadataSchema>;
+
+export const trackedIssueSchema = issueMetadata.extend({
+  commentSnapshot: issueCommentSnapshotSchema.optional()
+}).transform(issue => ({
+  ...projectIssueMetadata(issue),
+  ...(issue.commentSnapshot === undefined ? {} : { commentSnapshot: issue.commentSnapshot })
+}));
+export type TrackedIssue = z.infer<typeof trackedIssueSchema>;
 
 export const credentialReferenceSchema = z.object({
   id: z.string().min(1),

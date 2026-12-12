@@ -126,6 +126,8 @@ export interface SpecReviewSessionInput {
   readonly focus: string;
   readonly answer?: string;
   readonly correction?: string;
+  /** Host-only cache key shared with result-correction attempts of this role. */
+  readonly dispatchScope?: object;
 }
 
 const focusByAltitude: Record<ImplementationAltitude, string> = {
@@ -365,6 +367,7 @@ async function runSpecReview(
       const previousDraft = previousMarkdown ?? canonical?.markdown;
       const canonicalPath = canonical?.path ?? current.last?.path ?? pending?.path;
 
+      const dispatchScope = { implementer: {}, reviewer: {} };
       const runRole = (role: Role, attempt: number, task: Omit<SpecReviewSessionInput, 'resultFile' | 'focus'>,
         deferSpecAuthorConversation?: RunRoleWorkInput['deferSpecAuthorConversation']) => {
         input.signal?.throwIfAborted();
@@ -373,7 +376,7 @@ async function runSpecReview(
           ...base, role, ...(deferSpecAuthorConversation ? { deferSpecAuthorConversation } : {}), ...(input.signal ? { signal: input.signal } : {}), reviewedOccurrence: { id: input.runStep.id, workflow: input.workflow,
             ...(input.stillOwns ? { stillOwns: input.stillOwns } : {}) }, route: role === 'reviewer' ? routes.reviewerRoute : routes.implementerRoute,
           toolPolicyMode: 'read_only',
-          specReview: { ...task, focus: focusByAltitude[altitude],
+          specReview: { ...task, dispatchScope: dispatchScope[role], focus: focusByAltitude[altitude],
             resultFile: `spec-review-${digest(current.occurrenceId).slice(0, 12)}-${altitude}-${round}-${role}-${attempt}-${randomUUID()}.json`,
             ...(current.answer?.role === role ? { answer: current.answer.body } : {}) }
         });

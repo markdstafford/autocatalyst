@@ -38,7 +38,7 @@ async function loadIssues(paths: FakeStatePaths): Promise<readonly FakeFixtureIs
 
 /**
  * Scripted `executeGh` for the GitHub issue tracker. Serves fixture issues from
- * the state directory. Only `gh issue view` is exercised by the tracker.
+ * the state directory, with an empty discussion for each issue.
  */
 export function createScriptedIssueTrackerExecuteGh(paths: FakeStatePaths): ExecuteGhFn {
   return async ({ args }) => {
@@ -64,7 +64,10 @@ export function createScriptedIssueTrackerExecuteGh(paths: FakeStatePaths): Exec
         })
       );
     }
-    throw new GhExecError('gh_error', `Unsupported scripted gh issue command: ${args.join(' ')}`);
+    if (args[0] === 'api' && /\/issues\/\d+\/comments\?per_page=2&page=1$/u.test(args.at(-1) ?? '')) {
+      return ok('HTTP/2 200 OK\r\nContent-Type: application/json\r\n\r\n[]');
+    }
+    throw new GhExecError('gh_error', 'Unsupported scripted gh issue command.');
   };
 }
 

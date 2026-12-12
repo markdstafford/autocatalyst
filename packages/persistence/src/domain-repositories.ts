@@ -39,8 +39,7 @@ import type {
   StoredSession,
   ModelRateRecord,
   TestResult,
-  Topic,
-  TrackedIssue
+  Topic
 } from '@autocatalyst/api-contract';
 import {
   artifactSchema,
@@ -88,6 +87,8 @@ import {
   testingGuideResultSchema,
   tokenBreakdownSchema,
   topicSchema,
+  trackedIssueMetadataSchema,
+  issueCommentContextSchema,
   trackedIssueSchema
 } from '@autocatalyst/api-contract';
 import type {
@@ -184,20 +185,6 @@ const projectSettingReferenceSchema = z.object({
 const credentialReferenceArraySchema = z.array(credentialReferenceSchema);
 const publicationRefsSchema = z.array(z.string().min(1));
 const feedbackRefsSchema = z.array(z.string().min(1));
-
-// Legacy-tolerant reader for persisted trackedIssue/linkedIssue JSON from before body/labels were added.
-const persistedTrackedIssueSchema = z.preprocess(
-  (value) => {
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) return value;
-    const record = value as Record<string, unknown>;
-    return {
-      ...record,
-      body: record['body'] === undefined ? '' : record['body'],
-      labels: record['labels'] === undefined ? [] : record['labels']
-    };
-  },
-  trackedIssueSchema
-) as z.ZodType<TrackedIssue, z.ZodTypeDef, unknown>;
 
 const occurrenceSchema = z.object({
   index: z.number().int().min(0),
@@ -884,7 +871,7 @@ export class DrizzleRunRepository implements RunRepository {
   }
 
   #rowToRun(row: typeof runs.$inferSelect, context?: { projectId: string; title: string }): Run {
-    const trackedIssue = parseNullableJsonValue(persistedTrackedIssueSchema, row.trackedIssueJson);
+    const trackedIssue = parseNullableJsonValue(trackedIssueSchema, row.trackedIssueJson);
     const testingGuideResult = parseNullableJsonValue(testingGuideResultSchema, row.testingGuideResultJson);
     return validateEntity(runSchema, {
       id: row.id,
@@ -1147,7 +1134,7 @@ export class DrizzleArtifactRepository implements ArtifactRepository {
       canonicalRecord: entity.canonicalRecord,
       location: entity.location,
       cachedStatus: entity.cachedStatus,
-      linkedIssueJson: nullableJsonForRow(trackedIssueSchema, entity.linkedIssue),
+      linkedIssueJson: nullableJsonForRow(trackedIssueMetadataSchema, entity.linkedIssue),
       publicationRefsJson: stringifyJsonValue(publicationRefsSchema, entity.publicationRefs),
       createdAt: entity.createdAt,
       updatedAt: entity.updatedAt
@@ -1202,7 +1189,7 @@ export class DrizzleArtifactRepository implements ArtifactRepository {
   }
 
   #rowToArtifact(row: typeof artifacts.$inferSelect): Artifact {
-    const linkedIssue = parseNullableJsonValue(persistedTrackedIssueSchema, row.linkedIssueJson);
+    const linkedIssue = parseNullableJsonValue(trackedIssueMetadataSchema, row.linkedIssueJson);
     return validateEntity(artifactSchema, {
       id: row.id,
       runId: row.runId,
@@ -1793,6 +1780,7 @@ export class DrizzleSessionRepository implements SessionRepository {
         toolCallCount: parsed.toolCallCount,
         outcome: parsed.outcome,
         ...(parsed.usage === undefined ? {} : { usage: parsed.usage }),
+        ...(parsed.issueCommentContext === undefined ? {} : { issueCommentContext: parsed.issueCommentContext }),
         cost: { ...parsed.cost, usd: null }
       });
 
@@ -1815,6 +1803,7 @@ export class DrizzleSessionRepository implements SessionRepository {
         toolCallCount: entity.toolCallCount,
         outcome: entity.outcome,
         usageJson: entity.usage === undefined ? null : stringifyJsonValue(sessionUsageSchema, entity.usage),
+        issueCommentContextJson: nullableJsonForRow(issueCommentContextSchema, entity.issueCommentContext),
         costJson: stringifyJsonValue(costSchema, entity.cost)
       }).run();
 
@@ -1866,6 +1855,7 @@ export class DrizzleSessionRepository implements SessionRepository {
   }
 
   #rowToSession(row: typeof sessions.$inferSelect): StoredSession {
+    const issueCommentContext = parseNullableJsonValue(issueCommentContextSchema, row.issueCommentContextJson);
     return validateEntity(storedSessionSchema, {
       id: row.id,
       runId: row.runId,
@@ -1885,6 +1875,7 @@ export class DrizzleSessionRepository implements SessionRepository {
       toolCallCount: row.toolCallCount,
       outcome: row.outcome,
       ...(row.usageJson === null ? {} : { usage: parseJsonValue(sessionUsageSchema, row.usageJson) }),
+      ...(issueCommentContext === null ? {} : { issueCommentContext }),
       cost: parseJsonValue(costSchema, row.costJson)
     });
   }

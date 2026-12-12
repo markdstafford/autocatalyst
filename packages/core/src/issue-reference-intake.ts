@@ -204,7 +204,7 @@ export class DefaultIssueReferenceIntakeResolver implements IssueReferenceIntake
       };
     }
 
-    const trackedIssue = await this.#readIssue(project, issueNumber);
+    const trackedIssue = await this.#readIssue(project, issueNumber, true);
     const explicitKind = submission.kind === 'issue_reference' ? submission.workKind : undefined;
     return {
       workKind: explicitKind ?? settleWorkKind(trackedIssue, this.#workflowLookup),
@@ -213,7 +213,17 @@ export class DefaultIssueReferenceIntakeResolver implements IssueReferenceIntake
     };
   }
 
-  async #readIssue(project: Project, issueNumber: number): Promise<TrackedIssue> {
+  async refresh(project: Project, issue: TrackedIssue): Promise<TrackedIssue> {
+    const { owner, name } = project.hostRepository;
+    const expectedUrl = 'https://github.com/' + owner + '/' + name + '/issues/' + issue.number;
+    if (project.issueTrackerSetting?.provider !== 'github' ||
+        issue.url.toLowerCase() !== expectedUrl.toLowerCase()) {
+      throw new IssueReferenceIntakeError('tracker_read_failed', 'Configured issue tracker target changed.');
+    }
+    return this.#readIssue(project, issue.number, true);
+  }
+
+  async #readIssue(project: Project, issueNumber: number, includeComments = false): Promise<TrackedIssue> {
     if (!project.issueTrackerSetting) {
       throw new IssueReferenceIntakeError('tracker_not_configured',
         'Project has no issue tracker configured.');
@@ -237,7 +247,7 @@ export class DefaultIssueReferenceIntakeResolver implements IssueReferenceIntake
     };
 
     try {
-      return await adapter.read({ target, issueNumber });
+      return await adapter.read({ target, issueNumber, ...(includeComments ? { includeComments } : {}) });
     } catch (error: unknown) {
       if (error instanceof IssueTrackerError) {
         throw new IssueReferenceIntakeError('tracker_read_failed',

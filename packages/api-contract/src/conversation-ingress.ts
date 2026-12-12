@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { channelReferenceSchema, trackedIssueSchema } from './domain-value-objects.js';
+import { channelReferenceSchema, trackedIssueMetadataSchema } from './domain-value-objects.js';
 import { conversationSchema } from './conversation.js';
 import { messageSchema } from './message.js';
 import { createRunWorkKindSchema, issueWorkKindSchema, runSchema } from './run.js';
@@ -23,14 +23,14 @@ export const freeFormSubmissionSchema = z.object({
   kind: z.literal('free_form'),
   body: z.string().min(1),
   workKind: createRunWorkKindSchema.optional(),
-  trackedIssue: trackedIssueSchema.optional()
+  trackedIssue: trackedIssueMetadataSchema.optional()
 }).strict();
 
 export const explicitWorkSubmissionSchema = z.object({
   kind: z.enum(['question', 'list_to_file']),
   body: z.string().min(1),
   workKind: createRunWorkKindSchema,
-  trackedIssue: trackedIssueSchema.optional()
+  trackedIssue: trackedIssueMetadataSchema.optional()
 }).strict();
 
 export const createConversationSubmissionSchema = z.discriminatedUnion('kind', [
