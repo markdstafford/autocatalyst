@@ -140,6 +140,9 @@ import {
 
 extendZodWithOpenApi(z);
 
+export const openApiDocumentPath = '/v1/openapi.json';
+export const apiReferencePath = '/docs';
+
 export interface OpenApiDocument {
   readonly openapi: string;
   readonly info: { readonly title: string; readonly version: string };
@@ -164,6 +167,35 @@ export function generateOpenApiDocument(): OpenApiDocument {
   registry.registerComponent('securitySchemes', 'bearerAuth', {
     type: 'http',
     scheme: 'bearer'
+  });
+
+  registry.registerPath({
+    method: 'get',
+    path: openApiDocumentPath,
+    summary: 'Read the OpenAPI document',
+    description: 'The API contract bundled with this control plane.',
+    security: [],
+    responses: {
+      200: jsonResponse(z.object({
+        openapi: z.string(),
+        info: z.object({ title: z.string(), version: z.string() }).passthrough(),
+        paths: z.record(z.object({}).passthrough())
+      }).passthrough(), 'The OpenAPI document.')
+    }
+  });
+
+  registry.registerPath({
+    method: 'get',
+    path: apiReferencePath,
+    summary: 'Browse the API reference',
+    description: 'A standalone, read-only reference for this control plane.',
+    security: [],
+    responses: {
+      200: {
+        description: 'The API reference page.',
+        content: { 'text/html': { schema: z.string() } }
+      }
+    }
   });
 
   const HealthResponse = registry.register('HealthResponse', healthResponseSchema);

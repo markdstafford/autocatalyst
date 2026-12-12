@@ -38,6 +38,7 @@ import {
   createProbeResourceSuccessStatusCode,
   appendRunFeedbackThreadRequestSchema,
   appendRunFeedbackThreadSuccessStatusCode,
+  apiReferencePath,
   createRunFeedbackRequestSchema,
   createRunFeedbackSuccessStatusCode,
   createSecretRequestSchema,
@@ -65,6 +66,7 @@ import {
   intakeRoutingErrorResponseSchema,
   listRunStepsSuccessStatusCode,
   notFoundErrorCode,
+  openApiDocumentPath,
   principalDiagnosticPath,
   principalDiagnosticResponseSchema,
   probeResourceCollectionPath,
@@ -376,6 +378,36 @@ function authorizePreHandler(
       await reply.status(403).send(errorResponse('forbidden', 'Forbidden.'));
     }
   };
+}
+
+/** Static metadata only; register at the root, outside the bearer-auth plugins. */
+export function registerApiDocumentationRoutes(
+  app: FastifyInstance,
+  bodies: { readonly json: string; readonly html: string }
+): void {
+  for (const [path, contentType, body] of [
+    [openApiDocumentPath, 'application/json; charset=utf-8', bodies.json],
+    [apiReferencePath, 'text/html; charset=utf-8', bodies.html]
+  ] as const) {
+    app.get(path, {
+      childLoggerFactory(logger, bindings, options) {
+        return logger.child(bindings, {
+          ...options,
+          serializers: {
+            ...options.serializers,
+            req: (request: FastifyRequest) => ({ method: request.method, route: path })
+          }
+        });
+      }
+    }, (_request, reply) => {
+      reply.header('Cache-Control', 'no-store').header('X-Content-Type-Options', 'nosniff');
+      if (path === apiReferencePath) {
+        reply.header('Content-Security-Policy', "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+          .header('Referrer-Policy', 'no-referrer');
+      }
+      return reply.type(contentType).send(body);
+    });
+  }
 }
 
 export async function registerControlPlaneRoutes(

@@ -18,5 +18,10 @@
     "@autocatalyst/sdk": "workspace:*",
     "fastify": "^5.8.5",
     "zod": "^3.25.64"
+  },
+  "devDependencies": {
+    "@apidevtools/openapi-schemas": "2.1.0",
+    "ajv": "6.15.0",
+    "parse5": "8.0.1"
   }
 }

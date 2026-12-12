@@ -1,13 +1,34 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  apiReferencePath,
   createProbeResourceSuccessStatusCode,
   eventsStreamPath,
   generateOpenApiDocument,
+  openApiDocumentPath,
   probeResourceCollectionPath
 } from './index.js';
 
 describe('OpenAPI generation', () => {
+  it('documents unauthenticated JSON and HTML metadata reads', () => {
+    expect(openApiDocumentPath).toBe('/v1/openapi.json');
+    expect(apiReferencePath).toBe('/docs');
+    const { paths } = generateOpenApiDocument();
+    for (const [path, mediaType, schema] of [
+      [openApiDocumentPath, 'application/json', {
+        type: 'object', required: ['openapi', 'info', 'paths'],
+        properties: { openapi: { type: 'string' }, info: { type: 'object' }, paths: { type: 'object' } }
+      }],
+      [apiReferencePath, 'text/html', { type: 'string' }]
+    ] as const) {
+      expect(paths[path]).toMatchObject({
+        get: { security: [], responses: { 200: { content: { [mediaType]: { schema } } } } }
+      });
+      expect(paths[path]?.['get']).not.toHaveProperty('parameters');
+      expect(paths[path]?.['get']).not.toHaveProperty('requestBody');
+    }
+  });
+
   it('generates paths from contract constants and schemas', () => {
     const document = generateOpenApiDocument();
 

@@ -7,7 +7,7 @@
 - Runtime Micromanager source, pin, synchronization, fidelity checks and E2E handoff: [micromanager-runtime.md](micromanager-runtime.md).
 - Web client design system (tokens, shell dimensions, alignment rules, component rules): [design-system.md](design-system.md).
 
-Last updated: 2026-11-29 (Project implementer sandbox settings, #225).
+Last updated: 2026-12-12 (Served OpenAPI and offline reference, #256).
 
 > How agents navigate the codebase. Keep this current: whenever you add, move, or significantly
 > change a module, update the relevant section in the same change.
@@ -475,6 +475,18 @@ applies fake defaults only when unset and rejects real-dispatch / provider-profi
 - Shared TypeScript paths and compiler settings: `tsconfig.base.json`.
 - Lint and module-boundary rules: `eslint.config.mjs`.
 - Package project metadata and tags: `packages/*/project.json`.
+
+## Served OpenAPI and reference (#256)
+
+- `packages/api-contract/src/openapi.ts` owns the JSON document generator and both public metadata paths.
+- `packages/core/src/api-documentation.ts` renders the offline HTML. `packages/core/src/routes.ts`
+  serves the prepared JSON and HTML via `registerApiDocumentationRoutes`, with route-local safe logging.
+- `apps/control-plane/src/server.ts` prepares both bodies from one document before SQLite opens and
+  registers the exact routes at the root, ahead of the optional web client.
+- `apps/control-plane/src/api-documentation.integration.spec.ts` checks served JSON against real Fastify
+  registrations, validates it with local OpenAPI 3.0 schemas, and parses the HTML without a browser.
+  Run `pnpm nx test control-plane -- api-documentation.integration.spec.ts` (the smoke test needs loopback
+  sockets). See [the access and coverage decision](../decisions/public-api-documentation.md).
 
 ## Build / test / run commands
 
