@@ -120,6 +120,16 @@ importers:
       zod:
         specifier: ^3.25.64
         version: 3.25.76
+    devDependencies:
+      '@apidevtools/openapi-schemas':
+        specifier: 2.1.0
+        version: 2.1.0
+      ajv:
+        specifier: 6.15.0
+        version: 6.15.0
+      parse5:
+        specifier: 8.0.1
+        version: 8.0.1
 
   apps/web:
     dependencies:
@@ -411,6 +421,9 @@ packages:
     peerDependenciesMeta:
       zod:
         optional: true
+
+  '@apidevtools/openapi-schemas@2.1.0':
+    resolution: {tarball: https://registry.npmjs.org/@apidevtools/openapi-schemas/-/openapi-schemas-2.1.0.tgz}
 
   '@asamuzakjp/css-color@7.1.9':
     resolution: {integrity: sha512-vZ6JQVq8Ivgz6b/IBlAf90wZviXdluY13cQOPO+nJHbmXwGrPl2GcpqUY7a55/8ZVdfONXpCFMpRijOBCHNlcQ==}
@@ -4728,6 +4741,8 @@ snapshots:
       json-schema-to-ts: 3.1.1
     optionalDependencies:
       zod: 4.4.3
+
+  '@apidevtools/openapi-schemas@2.1.0': {}
 
   '@asamuzakjp/css-color@7.1.9':
     dependencies:

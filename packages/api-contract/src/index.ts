@@ -35,7 +35,7 @@ export type {
 export { eventsStreamPath, sseHeadersSchema } from './sse.js';
 export type { SseHeaders } from './sse.js';
 
-export { generateOpenApiDocument } from './openapi.js';
+export { apiReferencePath, generateOpenApiDocument, openApiDocumentPath } from './openapi.js';
 export type { OpenApiDocument } from './openapi.js';
 
 export {

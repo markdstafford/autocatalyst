@@ -2,7 +2,8 @@ export { getHealth } from './health.js';
 export type { HealthDependencyChecker } from './health.js';
 export { createProbeResource, getProbeResource } from './probe-resource.js';
 export type { ProbeResourceRepository } from './probe-resource.js';
-export { registerControlPlaneRoutes } from './routes.js';
+export { registerApiDocumentationRoutes, registerControlPlaneRoutes } from './routes.js';
+export { renderApiReference } from './api-documentation.js';
 export type { ControlPlaneRouteDependencies } from './routes.js';
 
 export { hardcodedDevelopmentPrincipal, attachPrincipalToRequest, getPrincipalFromRequest, requirePrincipalFromRequest } from './principal.js';

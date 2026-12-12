@@ -23,7 +23,7 @@ const execFileAsync = promisify(execFile);
 import Fastify, { type FastifyBaseLogger, type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import { z } from 'zod';
 
-import { sessionRoleSchema, TESTING_GUIDE_RESULT_FILE, TESTING_GUIDE_SCHEMA_ID } from '@autocatalyst/api-contract';
+import { generateOpenApiDocument, sessionRoleSchema, TESTING_GUIDE_RESULT_FILE, TESTING_GUIDE_SCHEMA_ID } from '@autocatalyst/api-contract';
 import type { ConfigurationRecord, Conversation, ExecutionContext, NonModelPrincipal, Principal, ProviderProfileSettings, Run, Topic } from '@autocatalyst/api-contract';
 import {
   buildProviderAdapterKey,
@@ -67,7 +67,9 @@ import {
   ModelRoutingConfigurationError,
   permissivePolicyDecisionPoint,
   reconcileStartupWorkspaces,
+  registerApiDocumentationRoutes,
   registerControlPlaneRoutes,
+  renderApiReference,
   RunDispatchQueue,
   RunRecoveryWorkspaceError,
   type RunRecoveryDependencies,
@@ -351,6 +353,10 @@ export interface ControlPlaneServerOptions {
    * exclusive with `logger`.
    */
   readonly loggerInstance?: FastifyBaseLogger;
+  /** Internal test observer of registrations, including those inside plugins. */
+  readonly onRouteForTest?: (route: { readonly method: string | readonly string[]; readonly url: string }) => void;
+  /** Collect explicit registrations without Fastify's implicit HEAD siblings in tests. */
+  readonly disableAutomaticHeadRoutesForTest?: boolean;
 }
 
 const DEFAULT_RUN_CONCURRENCY = 2;
@@ -1144,6 +1150,14 @@ export async function createControlPlaneServer(
     throw new Error('Master secret is required.');
   }
 
+  let documentation: { json: string; html: string };
+  try {
+    const document = generateOpenApiDocument();
+    documentation = { json: JSON.stringify(document), html: renderApiReference(document) };
+  } catch {
+    throw new Error('Could not prepare the API documentation.');
+  }
+
   // Fake mode: provision deterministic local state before opening the database,
   // which lives under the state directory. Scripted gh executors are built here
   // so they can be injected into the issue-tracker and code-host seams below.
@@ -1337,13 +1351,21 @@ export async function createControlPlaneServer(
   });
   await options.onProviderComposition?.(providerCompositionResult);
 
+  const headRouteOptions = options.disableAutomaticHeadRoutesForTest === true ? { exposeHeadRoutes: false } : {};
   const app = options.loggerInstance !== undefined
-    ? Fastify({ loggerInstance: options.loggerInstance })
+    ? Fastify({ ...headRouteOptions, loggerInstance: options.loggerInstance })
     : Fastify({
+        ...headRouteOptions,
         logger: options.logger ?? (realDispatchEnabled ? { level: 'info' } : false),
         // Default real-dispatch diagnostics must be visible without logging requests.
         disableRequestLogging: options.logger === undefined
       });
+  const observeRoute = options.onRouteForTest;
+  if (observeRoute !== undefined) {
+    app.addHook('onRoute', ({ method, url }) => {
+      observeRoute({ method: typeof method === 'string' ? method : [...method], url });
+    });
+  }
 
   const domainRepos = createDrizzleDomainRepositories(database);
   const agentConversations = new DrizzleAgentConversationRepository(database);
@@ -2689,6 +2711,7 @@ export async function createControlPlaneServer(
   void orchestrator.restoreRepairs().catch(() => {
     app.log.warn({ event: 'repair_recovery_deferred' }, 'Could not restore repair dispatch.');
   });
+  registerApiDocumentationRoutes(app, documentation);
   await registerControlPlaneRoutes(app, {
     health: options.health ?? {
       isDatabaseReachable: async () => checkSqliteDatabaseReachability(database)
@@ -2779,7 +2802,12 @@ export async function startControlPlaneServer(
     ...(config.pullRequestReconciliationTicker !== undefined ? { pullRequestReconciliationTicker: config.pullRequestReconciliationTicker } : {})
   });
 
-  await app.listen({ port: config.port, host: '127.0.0.1' });
+  try {
+    await app.listen({ port: config.port, host: '127.0.0.1' });
+  } catch (error) {
+    await app.close().catch(() => {}); // Preserve the startup error.
+    throw error;
+  }
   const address = app.server.address();
   const port = typeof address === 'object' && address !== null ? address.port : config.port;
 
