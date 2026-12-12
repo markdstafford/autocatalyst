@@ -53,7 +53,10 @@ export const runReplyClassificationSchema = z.object({
 
 export const runReplyResponseSchema = z.object({
   run: runSchema,
-  classification: runReplyClassificationSchema
+  classification: runReplyClassificationSchema,
+  nextBuildConversation: z.literal('fresh').optional().describe(
+    'The guidance transition committed a fresh conversation if its next normal build implementer round runs.'
+  )
 }).strict();
 
 export type RunReplyRequest = z.infer<typeof runReplyRequestSchema>;

@@ -443,11 +443,14 @@ export function createLayeredConvergenceEngine(
       };
 
       if (input.signal?.aborted) return cancelled;
+      const normalBuildConversation = await input.readNormalBuildConversation?.();
+      if (input.signal?.aborted) return cancelled;
       const implDispatch: ReviewedRoleDispatchResult = await options.dispatcher.runRole({
         runId: input.runId,
         run: input.run,
         tenant: input.tenant,
         role: 'implementer',
+        ...(normalBuildConversation ? { normalBuildConversation } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
         reviewedOccurrence: { id: input.runStep.id, workflow: input.workflow,
           ...(input.stillOwns ? { stillOwns: input.stillOwns } : {}) },
@@ -557,6 +560,8 @@ export function createLayeredConvergenceEngine(
                   acceptedCheckpoints: state.acceptedCheckpoints,
                   reworkSourceSha: applied ? candidateSha : parent
                 }),
+                ...(normalBuildConversation?.forceFresh && state.allRounds.length === 0
+                  ? { firstBuildConversation: 'fresh' } : {}),
                 ...(!applied ? { preparedReworkSha: candidateSha } : {})
               } as unknown as JsonValue
             });

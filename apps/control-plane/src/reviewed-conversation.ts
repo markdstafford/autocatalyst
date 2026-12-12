@@ -8,6 +8,7 @@ import {
   claudeAgentAdapterId, claudeProviderKind, claudeSubscriptionAdapterId, readClaudeLaunchBuild
 } from '@autocatalyst/claude-agent-adapter';
 import { codexAgentAdapterId, codexBusinessAdapterId, codexProviderKind } from '@autocatalyst/codex-agent-adapter';
+import { openaiAgentAdapterId, openaiProviderKind } from '@autocatalyst/openai-agent-adapter';
 import { implementerDispositionsResultSchema } from '@autocatalyst/api-contract';
 import type { ReviewedAttemptPort, RunRoleWorkInput } from '@autocatalyst/core';
 import { abortable, type MaterializedExecutionEnvironment, type NativeConversationTurn, type NativeResumeRefusalReason, type ResolvedAgentRunnerProfile } from '@autocatalyst/execution';
@@ -154,11 +155,19 @@ export interface VerifiedLaunch {
 }
 
 type ReuseEvidence = {
-  readonly decision: 'fresh' | 'resume_selected' | 'resume_submitted' | 'fresh_submitted' | 'refused';
-  readonly reason: LiveAdmissionReason | NativeResumeRefusalReason | 'fallback' | 'ineligible' | 'pr_unverified' | 'retained';
+  readonly decision: 'fresh' | 'resume_selected' | 'resume_submitted' | 'fresh_submitted' | 'refused' | 'input_evaluated';
+  readonly reason: LiveAdmissionReason | NativeResumeRefusalReason | 'fallback' | 'ineligible' | 'pr_unverified' | 'retained' | 'accepted';
+  readonly inputEvidence?: NonNullable<ReturnType<ReviewedLiveConversations['open']>['inputEvidence']>;
+  readonly rotateNext?: boolean;
   readonly conversationId: string;
   readonly fallbackFrom?: string;
 };
+
+const liveSlot = (tenant: string, runId: string, step: string, role: string) => hash([tenant, runId, step, role]);
+
+export function canCommitFreshBuildConversation(live: ReviewedLiveConversations, scope: { tenant: string; runId: string }): boolean {
+  return live.canCommitFresh(liveSlot(scope.tenant, scope.runId, 'implementation.build', 'implementer'));
+}
 
 const isCanonicalSpecPath = (path: string | undefined): path is string =>
   Boolean(path && /^context-human\/specs\/(?!\.\.?\/)[^/]+\.md$/u.test(path));
@@ -185,6 +194,8 @@ export function createReviewedAttemptPort(input: {
   const step = roleInput.run.currentStep;
   if (!occurrence || (step !== 'spec.author' && step !== 'implementation.build') ||
       (step === 'spec.author' && !roleInput.specReview)) return undefined;
+  const normalBuild = step === 'implementation.build' && roleInput.role === 'implementer' && !roleInput.ciRepair && !roleInput.repair
+    ? roleInput.normalBuildConversation : undefined;
   const prepareFreshConversation = input.prepareFreshConversation ?? createFreshConversationResolver();
   let prepared: ReviewedDispatchAttempt | undefined;
   let evidence: ReuseEvidence | undefined;
@@ -196,7 +207,8 @@ export function createReviewedAttemptPort(input: {
   let active: { attempt: ReviewedDispatchAttempt; claim: ConversationClaim; handle?: string; storageScope?: string;
     opened?: Awaited<ReturnType<VerifiedLaunch['open']>>; launch: VerifiedLaunch } | undefined;
 
-  let live: { attemptId: string; finish(accepted: boolean, path?: string): void; verifyWorkspace(): Promise<boolean> } | undefined;
+  let live: { attempt: ReviewedDispatchAttempt; id: string;
+    finish: NonNullable<ReturnType<ReviewedLiveConversations['open']>['finish']>; verifyWorkspace(): Promise<boolean> } | undefined;
 
   async function assertOwner() {
     if (occurrence?.stillOwns && !await occurrence.stillOwns()) throw new Error('reviewed_dispatch_not_owned');
@@ -211,10 +223,12 @@ export function createReviewedAttemptPort(input: {
 
   return {
     freshHandoff: input.freshHandoff,
+    ...(normalBuild ? { reviewedHistoryOnly: true } : {}),
     async prepare({ attemptId, environment, fallback, fallbackFrom, profile }) {
       await assertOwner();
       const fresh = await prepareFreshConversation(environment, profile);
       const nativeProvider = profile?.providerKind === 'codex' || profile?.providerKind === 'anthropic';
+      const freshResponses = normalBuild && profile?.providerKind === openaiProviderKind && profile.adapterId === openaiAgentAdapterId;
       if (input.benchmarkArm === 'B') {
         if (!fresh.verifiedNonPersistence && profile?.providerKind !== 'codex') {
           throw new Error('benchmark_native_non_persistence_unverified');
@@ -225,7 +239,7 @@ export function createReviewedAttemptPort(input: {
         id: attemptId, tenant: roleInput.tenant, runId: roleInput.runId, step, role: roleInput.role,
         occurrenceId: occurrence.id, round: roleInput.round
       };
-      const liveScope = hash([attempt.tenant, attempt.runId, step, attempt.role]);
+      const liveScope = liveSlot(attempt.tenant, attempt.runId, step, attempt.role);
       const liveRun = reviewedLiveRunKey(attempt.tenant, attempt.runId);
       const specAuthor = step === 'spec.author' && attempt.role === 'implementer';
       let openLive: (() => ReturnType<ReviewedLiveConversations['open']>) | undefined;
@@ -237,9 +251,23 @@ export function createReviewedAttemptPort(input: {
       let launch: VerifiedLaunch | undefined;
       let workspaceProof: string | null = null;
       let workspaceGeneration: string | null = null;
+      let inputEvidence: ReuseEvidence['inputEvidence'];
       const choose = (decision: ReuseEvidence['decision']) => {
-        evidence = { decision, reason, conversationId, ...(fallbackFrom ? { fallbackFrom } : {}) };
+        evidence = { decision, reason, conversationId, ...(inputEvidence ? { inputEvidence } : {}),
+          ...(fallbackFrom ? { fallbackFrom } : {}) };
         record(attempt, evidence);
+      };
+      const freshTurn = () => {
+        if (!nativeProvider && !freshResponses) return undefined;
+        if (!normalBuild) return fresh;
+        return {
+          ...fresh,
+          submitting() {
+            if (submitted || prepared?.id !== attemptId) return;
+            submitted = true;
+            choose('fresh_submitted');
+          }
+        };
       };
       if (ws.shape === 'two_roots' && input.workspacesRoot) {
         const proof = await reviewedWorkspaceProof(environment, input.workspacesRoot, input.hostRepository);
@@ -290,6 +318,7 @@ export function createReviewedAttemptPort(input: {
           verifyWorkspace = proveCurrent;
           openLive = () => input.live!.open({
             key: liveScope, run: liveRun, generation, compatibility, ...(specPath ? { specPath } : {}),
+            ...(normalBuild ? { normalBuild: { forceFresh: normalBuild.forceFresh } } : {}),
             ...(prIdentity ? { prIdentity } : {}), verifyWorkspace: proveCurrent,
             async verifyLaunch() {
               await assertOwner();
@@ -299,7 +328,7 @@ export function createReviewedAttemptPort(input: {
             }
           });
         }
-        if (profile && generation && scopeDigest && repairBound) {
+        if (profile && generation && scopeDigest && repairBound && !normalBuild?.forceFresh) {
           const candidate = await input.admit?.(environment, generation, profile).catch(() => undefined);
           const provider = profile.providerKind === 'anthropic' ? 'claude' : profile.providerKind;
           if (candidate && candidate.build.provider === provider && candidate.authenticatedBinding.trim() &&
@@ -332,7 +361,7 @@ export function createReviewedAttemptPort(input: {
         if (error instanceof Error && error.message === 'reviewed_dispatch_not_owned') throw error;
         input.live?.discard(liveScope);
         choose('fresh');
-        return nativeProvider ? fresh : undefined;
+        return freshTurn();
       }
       if (!openLive || (claim && launch)) input.live?.discard(liveScope);
       if (!claim || !launch) {
@@ -343,9 +372,10 @@ export function createReviewedAttemptPort(input: {
         await assertOwner();
         const opened = openLive?.();
         reason = opened?.reason ?? reason;
+        inputEvidence = opened?.inputEvidence;
         if (opened?.turn && verifyWorkspace) {
           conversationId = opened.id;
-          live = { attemptId, finish: opened.finish, verifyWorkspace };
+          live = { attempt, id: opened.id, finish: opened.finish, verifyWorkspace };
           const resumed = Boolean(opened.turn.resource);
           choose(resumed ? 'resume_selected' : 'fresh');
           return {
@@ -362,7 +392,7 @@ export function createReviewedAttemptPort(input: {
           };
         }
         choose('fresh');
-        return nativeProvider ? fresh : undefined;
+        return freshTurn();
       }
       reason = 'retained';
       choose(claim.resume ? 'resume_selected' : 'fresh');
@@ -399,7 +429,7 @@ export function createReviewedAttemptPort(input: {
     },
     launched(attemptId, launch) {
       if (prepared?.id === attemptId) {
-        if (live?.attemptId === attemptId && !submitted) {
+        if (live?.attempt.id === attemptId && !submitted) {
           deferredLaunch = launch;
           return;
         }
@@ -407,7 +437,7 @@ export function createReviewedAttemptPort(input: {
         catch { /* Recording continuity metadata must not stop an otherwise valid invocation. */ }
       }
     },
-    async finish({ attemptId, accepted, checkpoint, beforeLaunch, refusal, signal }) {
+    async finish({ attemptId, accepted, checkpoint, beforeLaunch, usage, refusal, signal }) {
       if (prepared?.id === attemptId) {
         if (refusal && evidence) record(prepared, { ...evidence, decision: 'refused', reason: refusal });
         if (beforeLaunch) {
@@ -416,7 +446,7 @@ export function createReviewedAttemptPort(input: {
         prepared = undefined;
         evidence = undefined;
       }
-      if (live?.attemptId === attemptId) {
+      if (live?.attempt.id === attemptId) {
         const pending = live;
         live = undefined;
         const specAuthor = step === 'spec.author' && roleInput.role === 'implementer';
@@ -424,8 +454,10 @@ export function createReviewedAttemptPort(input: {
           try {
             const compatiblePath = !specAuthor || (isCanonicalSpecPath(path) &&
               (roleInput.specReview?.canonicalPath === undefined || roleInput.specReview.canonicalPath === path));
-            pending.finish(accepted && compatiblePath && !signal?.aborted && hasRequiredDispositions(checkpoint) &&
-              await pending.verifyWorkspace() && (!occurrence.stillOwns || await occurrence.stillOwns()) && !signal?.aborted, path);
+            const decision = pending.finish(accepted && compatiblePath && !signal?.aborted && hasRequiredDispositions(checkpoint) &&
+              await pending.verifyWorkspace() && (!occurrence.stillOwns || await occurrence.stillOwns()) && !signal?.aborted, path, usage);
+            if (decision) record(pending.attempt, { decision: 'input_evaluated', reason: 'accepted', conversationId: pending.id,
+              inputEvidence: decision.evidence, rotateNext: decision.rotate });
           } catch { /* Disposal is safer than retaining unverified custody. */ }
           finally { pending.finish(false); }
         };

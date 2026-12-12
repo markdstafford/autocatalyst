@@ -1,3 +1,4 @@
+import { publicBuildCheckpoint } from './implementation-summary.js';
 import { docsDigest, docsGateSchema, docsProducerSchema, type DocsStore } from './docs-review.js';
 import { runDocDiffProposalPath, runDocDiffProposalSchema, type RunDocDiffProposal } from '@autocatalyst/api-contract';
 import type { RunTestResultsResponse, SaveTestingGuideResultsRequest, TestingGuide, TestingGuideResults } from '@autocatalyst/api-contract';
@@ -821,7 +822,7 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       }
       const ref = verificationReference(step);
       const confirmedHead = fullGitSha.safeParse((step.checkpointResult as { confirmedHeadSha?: unknown } | null)?.confirmedHeadSha);
-      return { ...step, ...(confirmedHead.success ? { confirmedHeadSha: confirmedHead.data } : {}), checkpointResult: publicSpecCheckpoint(step.checkpointResult), ...(ref ? { verificationStepId: ref } : {}) };
+      return { ...step, ...(confirmedHead.success ? { confirmedHeadSha: confirmedHead.data } : {}), checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(step.checkpointResult)), ...(ref ? { verificationStepId: ref } : {}) };
     }) };
   }
 
@@ -1595,7 +1596,8 @@ export class DefaultControlPlaneService implements ControlPlaneService {
         request: input.request
       });
       const context = await this.#resolveRunContext(result.run);
-      return runReplyResponseSchema.parse({ run: mapRunToApiRun(result.run, context), classification: result.classification });
+      return runReplyResponseSchema.parse({ run: mapRunToApiRun(result.run, context), classification: result.classification,
+        ...(result.nextBuildConversation ? { nextBuildConversation: result.nextBuildConversation } : {}) });
     } catch (error) {
       if (error instanceof OrchestratorError) {
         if (error.details !== null && typeof error.details === 'object' && (error.details as { code?: unknown }).code === 'unsupported_pause') {

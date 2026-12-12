@@ -1,13 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import type { ExecutionContext } from '@autocatalyst/api-contract';
+import { deriveUsageTotals, type ExecutionContext, type UsageGroup } from '@autocatalyst/api-contract';
 import type { ExecutionBoundaryEvent, ExecutionEntryPoint, ExecutionEntryPointInput, DirectCallRequest } from '@autocatalyst/execution';
 import { NativeResumeRefused, PreTerminalRunnerFailure, createExecutionEntryPoint, ClassifiedProviderFailureError, ExecutionMaterializationError, SkillCatalogResolutionError, ProviderConnectionError } from '@autocatalyst/execution';
 import type { Runner, RunnerRunInput } from '@autocatalyst/execution';
 import { ModelRoutingConfigurationError } from './model-routing-resolver.js';
 import type { RunWorkInput } from './orchestrator.js';
 import { createExecutionRunUnitOfWork } from './execution-run-unit-of-work.js';
-import type { DirectStepExecutionPort } from './execution-run-unit-of-work.js';
+import type { DirectStepExecutionPort, ReviewedAttemptPort } from './execution-run-unit-of-work.js';
 import { InMemoryRetainedRunEventStore } from './run-events.js';
 
 const runId = 'run_1';
@@ -33,6 +33,37 @@ function makeInput(overrides: Partial<RunWorkInput> = {}): RunWorkInput {
 }
 
 describe('reviewed invocation fallback', () => {
+  it.each(['advance', 'needs_input', 'fail'] as const)('settles %s only after writing its Session, with usage only on acceptance', async directive => {
+    const group: UsageGroup = {
+      model: { provider: 'openai', model: 'fixture' }, requestInputTokens: 150_000,
+      tokens: { freshInput: 5, cacheRead: 149_995, cacheWrite: 'not_applicable', output: 3 }
+    };
+    const usage = { coverage: 'partial' as const, groups: [group], totals: deriveUsageTotals([group], 'partial') };
+    const order: string[] = [];
+    const create = vi.fn(async (input: object) => {
+      order.push('record');
+      return { ...input, id: 'sess_recorded' };
+    });
+    const finish = vi.fn<ReviewedAttemptPort['finish']>(async () => {
+      order.push('settle');
+    });
+    const uow = createExecutionRunUnitOfWork({
+      reviewedAttempt: () => ({ prepare: async () => undefined, finish }),
+      resolveContext: async () => makeContext(),
+      sessions: { create } as unknown as NonNullable<Parameters<typeof createExecutionRunUnitOfWork>[0]['sessions']>,
+      execute: makeFakeEntryPoint([{
+        ...makeTerminalEvent(directive), sessionMetadata: { model: group.model!, inferenceSettings: {},
+          startedAt: '2026-06-09T00:00:00.000Z', endedAt: '2026-06-09T00:00:01.000Z',
+          outcome: 'succeeded' as const, usage }
+      } as ExecutionBoundaryEvent])
+    });
+    expect((await uow.runWithCheckpoint(makeInput())).workResult.directive).toBe(directive);
+    expect(order).toEqual(['record', 'settle']);
+    expect(create.mock.calls[0]?.[0]).toMatchObject({ usage });
+    expect(finish).toHaveBeenCalledOnce();
+    expect(finish.mock.calls[0]?.[0].accepted).toBe(directive === 'advance');
+    expect(finish.mock.calls[0]?.[0].usage).toEqual(directive === 'advance' ? usage : undefined);
+  });
   it('prepares final review with the fresh-only resolver and no history or handoff', async () => {
     const context = makeContext();
     const run = { ...makeInput().run, currentStep: 'pr.finalize' as const };

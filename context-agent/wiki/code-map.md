@@ -7,10 +7,25 @@
 - Runtime Micromanager source, pin, synchronization, fidelity checks and E2E handoff: [micromanager-runtime.md](micromanager-runtime.md).
 - Web client design system (tokens, shell dimensions, alignment rules, component rules): [design-system.md](design-system.md).
 
-Last updated: 2026-12-12 (Served OpenAPI and offline reference, #256).
+Last updated: 2026-12-12 (Normal build implementer conversation rotation, #251).
 
 > How agents navigate the codebase. Keep this current: whenever you add, move, or significantly
 > change a module, update the relevant section in the same change.
+
+## Normal build implementer conversations (#251)
+
+- `apps/control-plane/src/reviewed-live-conversations.ts` stores the input-budget decision on an
+  accepted idle lease. `reviewed-conversation.ts` enforces normal-build ownership, does read-only
+  reply inspection, and reports selection, native submission and accepted size-evidence class.
+- `packages/core/src/orchestrator.ts` commits the first-dispatch intent with guidance and selects
+  occurrence-indexed build history. The convergence engines pass a dispatch-time snapshot to the
+  implementer only; `implementation-summary.ts` folds each durable occurrence independently and
+  `reviewed-handoff.ts` orders its evidence inside the existing cap.
+- `execution-run-unit-of-work.ts` supplies normalized usage only after Session recording.
+  `execution-entry-point.ts` appends evidence only on cold dispatch; the reviewed-history-only
+  flag also prevents `agent-orchestrator-runner.ts` from loading scratch model memory.
+- `packages/api-contract/src/run-replies.ts` owns the optional `nextBuildConversation` promise
+  used by the route, generated OpenAPI and SDK. See [reviewed agent conversations](reviewed-agent-conversations.md).
 
 ## Project implementer sandbox settings (#225; native access not enabled)
 

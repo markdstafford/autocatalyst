@@ -1005,7 +1005,7 @@ describe('createAgentOrchestratorRunner', () => {
   });
 
   describe('modelMemory pass-through', () => {
-    it('passes model memory continuity to the provider adapter startSession input', async () => {
+    it.each([false, true])('only passes model memory to the adapter when allowed (disabled=%s)', async disabled => {
       const runId = 'run_test_1';
       const store = createNoopAgentModelMemoryStore();
       let receivedInput: AgentProviderSessionInput | undefined;
@@ -1040,11 +1040,11 @@ describe('createAgentOrchestratorRunner', () => {
       const runner = createAgentOrchestratorRunner(options);
       const runInput = makeRunInput();
       const modelMemory = { key: 'run_1:implementation.work:reviewer', store };
-      await collectEvents(runner, { ...runInput, modelMemory });
+      await collectEvents(runner, { ...runInput, modelMemory, disableModelMemory: disabled });
 
       expect(receivedInput).toBeDefined();
-      expect(receivedInput?.modelMemory?.key).toBe('run_1:implementation.work:reviewer');
-      expect(receivedInput?.modelMemory?.store).toBe(store);
+      expect(receivedInput?.modelMemory).toBe(disabled ? undefined : modelMemory);
+      expect(receivedInput?.runInput.modelMemory).toBe(disabled ? undefined : modelMemory);
     });
 
     it('scopes model memory continuity with the resolved provider profile before adapter startSession', async () => {

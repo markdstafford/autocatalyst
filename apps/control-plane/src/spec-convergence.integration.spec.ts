@@ -261,7 +261,9 @@ it('resumes both roles by pause occurrence, rejects stale replies, and regenerat
     const first = (await runtime.steps()).find(s => s.step === 'spec.awaiting_input' && s.endedAt === null)!;
     expect(first.checkpointResult).toMatchObject({ pause: { role: 'implementer', question: 'What is the scope?' } });
     const reply = (pauseStepId: string, body: string) => runtime.request('POST', '/replies', { kind: 'guidance', pauseStepId, body });
-    expect((await reply(first.id, 'Scope answer')).statusCode).toBe(200);
+    const answer = await reply(first.id, 'Scope answer');
+    expect(answer.statusCode).toBe(200);
+    expect(answer.json()).not.toHaveProperty('nextBuildConversation');
     await vi.waitFor(async () => expect((await runtime.steps()).some(s =>
       s.step === 'spec.awaiting_input' && s.id !== first.id && s.endedAt === null)).toBe(true), { timeout: 4500 });
     const second = (await runtime.steps()).find(s => s.step === 'spec.awaiting_input' && s.endedAt === null)!;

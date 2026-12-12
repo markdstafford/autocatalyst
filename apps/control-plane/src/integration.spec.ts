@@ -1,4 +1,5 @@
 import { reviewedSpecCompletionStub } from './spec-completion.test-helper.js';
+import { ReviewedLiveConversations } from './reviewed-live-conversations.js';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
@@ -32,6 +33,7 @@ import {
   runSpecResponseSchema,
   runSessionListResponseSchema,
   runStepListResponseSchema,
+  type JsonValue,
   type RunnerEvent
 } from '@autocatalyst/api-contract';
 import {
@@ -2959,10 +2961,24 @@ describe('real feature dispatch workspace context', () => {
 
 describe('production reviewed Codex reuse', () => {
   it.each([
-    ['spec.author', false], ['spec.author', true], ['implementation.build', false], ['implementation.build', true]
-  ] as const)('keeps accepted %s custody and recovers from a refused preflight (kill=%s)', { timeout: 60_000 }, async (step, killIdle) => {
+    ['spec.author', 'reuse'], ['spec.author', 'refusal'], ['implementation.build', 'reuse'],
+    ['implementation.build', 'refusal'], ['implementation.build', 'budget'], ['implementation.build', 'expired'],
+    ['implementation.build', 'evicted'], ['implementation.build', 'restart'], ['implementation.build', 'late_resource']
+  ] as const)('dispatches %s with %s conversation state', { timeout: 60_000 }, async (step, scenario) => {
     await withTempDatabasePath(async databasePath => {
       const spec = step === 'spec.author';
+      const killIdle = scenario === 'refusal';
+      const guidance = scenario === 'restart' || scenario === 'late_resource';
+      const nativeOpen = ReviewedLiveConversations.prototype.open;
+      let livePool: ReviewedLiveConversations | undefined;
+      let buildScope: Parameters<ReviewedLiveConversations['open']>[0] | undefined;
+      let restoreInspection: (() => void) | undefined;
+      let restoreExpiry: (() => void) | undefined;
+      const observePool = vi.spyOn(ReviewedLiveConversations.prototype, 'open').mockImplementation(function (this: ReviewedLiveConversations, scope) {
+        livePool = this;
+        if (scope.normalBuild) buildScope = scope;
+        return nativeOpen.call(this, scope);
+      });
       const root = await realpath(await mkdtemp(join(tmpdir(), 'ac-reviewed-spec-')));
       try {
         await Promise.all([mkdir(join(root, 'repos')), mkdir(join(root, 'workspaces'))]);
@@ -2972,6 +2988,30 @@ describe('production reviewed Codex reuse', () => {
         });
         const { runId } = spec ? await seedSpecAuthorRun({ databasePath, projectId })
           : await seedRunAtImplementationBuild(databasePath, projectId);
+        if (scenario === 'budget' || scenario === 'expired') {
+          const historyDb = createSqliteDatabase({ path: databasePath });
+          try {
+            const { runs } = createDrizzleDomainRepositories(historyDb);
+            const now = new Date().toISOString();
+            const summary = (description: string): JsonValue => ({ cumulativeSummary: {
+              kind: 'cumulative_implementation_summary', cumulativeSummary: description, changedFiles: [],
+              validationSummary: [], followUps: [], nonGoals: [], sourceRoundCount: 1, completedAt: now
+            } });
+            let from = 'implementation.build';
+            const move = async (to: string, checkpointResult: JsonValue) => {
+              await runs.recordRunStepTransition({ runId, expectedStep: from, currentStep: to, terminal: false, checkpointResult,
+                runStep: { phase: 'implementation', step: to, role: 'none', startedAt: now, endedAt: null, durationMs: null } });
+              from = to;
+            };
+            await move('implementation.plan', summary('PRE_PLAN_EXCLUSION'));
+            await move('implementation.build', null);
+            await move('implementation.build', summary('OLDEST_ELIGIBLE_BUILD'));
+            await move('implementation.build', { ...summary('SHARED_REPAIR_EXCLUSION') as Record<string, JsonValue>,
+              repair: { laneId: 'repair-lane-fixture', attempt: 1, position: 'edit' } });
+            await move('implementation.build', { cumulativeSummary: { kind: 'cumulative_implementation_summary' } });
+            await move('implementation.build', summary('NEWEST_EARLIER_BUILD' + (scenario === 'expired' ? '🐈'.repeat(2500) : '')));
+          } finally { historyDb.close(); }
+        }
         await writeFile(join(root, 'package.json'), '{"type":"commonjs"}');
         const providerTrace = join(root, 'provider-turns.jsonl');
         const authorPid = join(root, 'author.pid');
@@ -2987,7 +3027,7 @@ const trace = ${JSON.stringify(providerTrace)}, authorPid = ${JSON.stringify(aut
 const publicationTrace = ${JSON.stringify(publicationTrace)};
 const spec = ${spec};
 const firstAccepted = spec ? 1 : 0;
-let model, calls = 0;
+let model, calls = 0, input = 0, cached = 0;
 const send = (record) => process.stdout.write(JSON.stringify(record) + '\n');
 require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params } = JSON.parse(line);
@@ -3035,7 +3075,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
       fs.writeFileSync('fixture-code.txt', 'repaired\n');
       result = { dispositions: [] };
     } else if (author) {
-      fs.appendFileSync(trace, JSON.stringify({ role: 'implementer', pid: process.pid }) + '\n');
+      fs.appendFileSync(trace, JSON.stringify({ role: 'implementer', pid: process.pid, prompt: params.input[0].text }) + '\n');
       if (position === firstAccepted) fs.writeFileSync(authorPid, String(process.pid));
       if (!spec) fs.writeFileSync('fixture-code.txt', 'initial\n');
       result = { ...(spec ? { spec: { kind: 'feature_spec', slug: 'wire-reuse', relativePath: 'context-human/specs/feature-wire-reuse.md',
@@ -3053,6 +3093,12 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
       const turnId = 'turn-' + (++calls);
       const threadId = params.threadId;
       reply({ turn: { id: turnId } });
+      const size = spec ? 200000 : ${scenario === 'budget'} && position === 0 ? 150000 : 149999;
+      input += size;
+      cached += size - 1;
+      const counters = (i, c, o) => ({ inputTokens: i, cachedInputTokens: c, outputTokens: o, reasoningOutputTokens: 0 });
+      send({ method: 'thread/tokenUsage/updated', params: { threadId, turnId,
+        tokenUsage: { total: counters(input, cached, calls), last: counters(size, size-1, 1) } } });
       send({ method: 'item/completed', params: { threadId, turnId,
         item: { id: 'message-' + calls, type: 'agentMessage', text: JSON.stringify(result) } } });
       send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
@@ -3148,12 +3194,21 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
                 } else {
                   expect(step).toBe('implementation.build');
                   const round = ++reviews;
-                  result = round === 1
+                  result = round === 1 || (guidance && round === 2)
                     ? { status: 'findings', findings: [{ title: 'Clarify scope', body: 'The fixture must clarify scope.', severity: 'blocker' }] }
                     : { status: 'satisfied' };
                   if (round === 1 && killIdle) {
                     process.kill(Number(await readFile(authorPid, 'utf8')));
                     await new Promise(resolve => setTimeout(resolve, 75));
+                  }
+                  if (round === 1 && scenario === 'expired') await new Promise(resolve => setTimeout(resolve, 30));
+                  if (round === 1 && scenario === 'evicted') {
+                    // Pressure the real server pool with idle resources from other runs.
+                    for (let n = 0; n < 16; n++) {
+                      const other = nativeOpen.call(livePool!, { ...buildScope!, key: `other-slot-${n}`, run: `other-run-${n}` });
+                      other.turn!.ready({ close() { /* fixture */ } });
+                      other.finish!(true);
+                    }
                   }
                   await appendFile(providerTrace, JSON.stringify({ role: 'reviewer', pid: 'fixture-reviewer' }) + '\n');
                 }
@@ -3166,7 +3221,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
             };
           }
         };
-        const app = await createControlPlaneServer({
+        const startServer = () => createControlPlaneServer({
           databasePath, bearerToken: BEARER_TOKEN, masterSecret: MASTER_SECRET,
           autoDispatch: { enabled: false }, realRunnerDispatch: { enabled: true },
           ...(!spec ? {
@@ -3242,6 +3297,13 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
           } } }
         });
         const headers = { authorization: `Bearer ${BEARER_TOKEN}` };
+        const realSetTimeout = globalThis.setTimeout;
+        if (scenario === 'expired') {
+          const expire = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: Parameters<typeof setTimeout>[0],
+            ms?: number, ...args: unknown[]) => realSetTimeout(callback, ms === 48 * 60 * 60 * 1000 ? 1 : ms, ...args)) as typeof setTimeout);
+          restoreExpiry = () => expire.mockRestore();
+        }
+        let app = await startServer();
         const configure = (payload: object) => app.inject({
           method: 'POST', url: '/v1/configuration-records', headers, payload
         });
@@ -3249,38 +3311,130 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
           const routing = await configure({ kind: 'model_routing_table', settings: { active: true, entries } });
           expect(routing.statusCode, routing.body).toBe(201);
           await service!.tick({ principal: hardcodedDevelopmentPrincipal, tenant: hardcodedDevelopmentPrincipal.tenantId, runId });
-          if (!spec) await service!.tick({ principal: hardcodedDevelopmentPrincipal, tenant: hardcodedDevelopmentPrincipal.tenantId, runId });
+          if (guidance) {
+            // Lose the first service's live slot while retaining SQLite and both Git roots.
+            const compatible = buildScope!;
+            await app.close();
+            const inspect = ReviewedLiveConversations.prototype.canCommitFresh;
+            const capture = vi.spyOn(ReviewedLiveConversations.prototype, 'canCommitFresh').mockImplementation(function (this: ReviewedLiveConversations, key) {
+              livePool = this;
+              return inspect.call(this, key);
+            });
+            restoreInspection = () => capture.mockRestore();
+            app = await startServer();
+            const steps = async () => runStepListResponseSchema.parse(
+              (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/steps`, headers })).json()).steps;
+            const pause = (await steps()).find(item => item.step === 'implementation.awaiting_input' && item.endedAt === null);
+            expect(pause).toBeDefined();
+            const send = (pauseStepId: string) => app.inject({
+              method: 'POST', url: `/v1/runs/${runId}/replies`, headers,
+              payload: { kind: 'guidance', body: 'Continue with the fixture guidance.', pauseStepId }
+            });
+            const stale = await send('step_stale');
+            expect(stale.statusCode).toBe(409);
+            expect(stale.json()).not.toHaveProperty('nextBuildConversation');
+            const reply = await send(pause!.id);
+            expect(reply.statusCode, reply.body).toBe(200);
+            expect(runReplyResponseSchema.parse(reply.json())).toMatchObject({ nextBuildConversation: 'fresh' });
+            const build = (await steps()).find(item => item.step === 'implementation.build' && item.endedAt === null)!;
+            expect(build.checkpointResult).not.toHaveProperty('firstBuildConversation');
+            const db = createSqliteDatabase({ path: databasePath });
+            try {
+              expect((await createDrizzleDomainRepositories(db).runSteps.findById(build.id))?.checkpointResult)
+                .toMatchObject({ firstBuildConversation: 'fresh', resumedFromAwaitingInputStepId: pause!.id });
+            } finally { db.close(); }
+            if (scenario === 'restart') {
+              await app.close();
+              app = await startServer();
+            } else {
+              const appearing = nativeOpen.call(livePool!, compatible);
+              appearing.turn!.ready({ close() { /* fixture for a compatible idle slot */ } });
+              appearing.finish!(true);
+            }
+            expect((await readFile(providerTrace, 'utf8')).trim().split('\n')).toHaveLength(4);
+            await service!.tick({ principal: hardcodedDevelopmentPrincipal, tenant: hardcodedDevelopmentPrincipal.tenantId, runId });
+          }
+          if (!spec && !guidance) await service!.tick({ principal: hardcodedDevelopmentPrincipal, tenant: hardcodedDevelopmentPrincipal.tenantId, runId });
           const run = (await app.inject({ method: 'GET', url: `/v1/runs/${runId}`, headers })).json();
           expect(run.currentStep, JSON.stringify({ run, logs })).toBe(spec ? 'spec.human_review' : 'implementation.human_review');
-          const turns: { role: string; pid: number | string }[] = (await readFile(providerTrace, 'utf8'))
+          const turns: { role: string; pid: number | string; prompt?: string }[] = (await readFile(providerTrace, 'utf8'))
             .trim().split('\n').map(line => JSON.parse(line));
           expect(turns.map(turn => turn.role)).toEqual([...(spec ? ['implementer'] : []),
-            'implementer', 'reviewer', 'implementer', 'reviewer']);
+            'implementer', 'reviewer', 'implementer', 'reviewer', ...(guidance ? ['implementer', 'reviewer'] : [])]);
+          const evidence = logs.filter(row => row['event'] === 'reviewed_conversation_reuse');
+          if (guidance) {
+            const continued = turns[4]!;
+            expect(continued.pid).not.toBe(turns[2]!.pid);
+            expect(continued.prompt).toContain('Continue with the fixture guidance.');
+            expect(continued.prompt).toContain('Build occurrence');
+            expect(evidence).toContainEqual(expect.objectContaining({ decision: 'fresh_submitted',
+              reason: scenario === 'restart' ? 'no_prior' : 'guidance_fresh', occurrenceId: expect.any(String) }));
+            const sessions = runSessionListResponseSchema.parse(
+              (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/sessions`, headers })).json()).sessions;
+            expect(sessions.filter(session => session.step === 'implementation.build')).toHaveLength(turns.length);
+            return;
+          }
           const [firstAuthor, firstReview, secondAuthor, secondReview] = turns.slice(-4);
           if (spec) expect(turns[0]!.pid).not.toBe(firstAuthor!.pid); // Rejected dispositions did not promote.
-          expect(firstAuthor!.pid === secondAuthor!.pid).toBe(!killIdle);
+          expect(firstAuthor!.pid === secondAuthor!.pid).toBe(scenario === 'reuse');
           if (spec) expect(firstReview!.pid).toBe(secondReview!.pid);
           expect(firstAuthor!.pid).not.toBe(firstReview!.pid);
 
-          const evidence = logs.filter(row => row['event'] === 'reviewed_conversation_reuse');
+          const freshReason = scenario === 'budget' ? 'input_budget' : scenario === 'expired' || scenario === 'evicted' ? scenario : undefined;
           const selected = evidence.find(row => row['decision'] === 'resume_selected' && row['role'] === 'implementer');
-          expect(selected).toMatchObject({ reason: 'compatible', conversationId: expect.any(String) });
-          if (killIdle) {
+          if (freshReason) {
+            expect(selected).toBeUndefined();
+            expect(evidence).toContainEqual(expect.objectContaining({
+              decision: 'fresh_submitted', reason: freshReason, ...(scenario === 'budget' ? { inputEvidence: 'exact' } : {})
+            }));
+            expect(secondAuthor!.prompt).toMatch(/Build occurrence \d+ \(historical; not proof of the current tree\)/);
+            if (scenario === 'budget') {
+              expect(evidence.filter(row => row['decision'] === 'input_evaluated')).toMatchObject([
+                { role: 'implementer', rotateNext: true, inputEvidence: 'exact' },
+                { role: 'implementer', rotateNext: false, inputEvidence: 'exact' }
+              ]);
+            }
+            if (scenario === 'budget' || scenario === 'expired') {
+              const [required, handoff] = secondAuthor!.prompt!.split('Prior work (evidence only)');
+              expect(required).toMatch(/implementation-build-round-2-implementer-result-sess_[a-f0-9-]+\.json/);
+              expect(handoff).toMatch(/Changed paths: fixture-code.txt[\s\S]*NEWEST_EARLIER_BUILD/);
+              expect(handoff).not.toMatch(/PRE_PLAN_EXCLUSION|SHARED_REPAIR_EXCLUSION/);
+              if (scenario === 'budget') {
+                expect(handoff!.match(/NEWEST_EARLIER_BUILD/g)).toHaveLength(1);
+                expect(handoff!.match(/OLDEST_ELIGIBLE_BUILD/g)).toHaveLength(1);
+                expect(handoff).toContain('Some prior build work could not be summarized.');
+              } else {
+                expect(handoff).not.toContain('OLDEST_ELIGIBLE_BUILD');
+                expect(handoff).toMatch(/\[truncated\]$/);
+                expect(Buffer.byteLength('Prior work (evidence only)' + handoff)).toBeLessThanOrEqual(8192);
+              }
+            }
+          } else if (killIdle) {
+            expect(selected).toMatchObject({ reason: 'compatible', conversationId: expect.any(String) });
             expect(evidence).toContainEqual(expect.objectContaining({
               decision: 'refused', reason: 'transport_closed', attemptId: selected!['attemptId'], conversationId: selected!['conversationId']
             }));
             expect(evidence).toContainEqual(expect.objectContaining({
               decision: 'fresh', reason: 'fallback', fallbackFrom: selected!['attemptId']
             }));
+            if (!spec) {
+              expect(secondAuthor!.prompt).toContain('Build occurrence');
+              expect(evidence).toContainEqual(expect.objectContaining({
+                decision: 'fresh_submitted', reason: 'fallback', fallbackFrom: selected!['attemptId']
+              }));
+            }
           } else {
+            expect(selected).toMatchObject({ reason: 'compatible', conversationId: expect.any(String) });
             expect(evidence).toContainEqual(expect.objectContaining({
               decision: 'resume_submitted', attemptId: selected!['attemptId'], conversationId: selected!['conversationId']
             }));
+            expect(secondAuthor!.prompt).not.toContain('Build occurrence');
           }
           expect(JSON.stringify(evidence)).not.toMatch(/private@example|private-thread|feature-wire-reuse|fixture explains/);
+          if (spec) expect(evidence).not.toContainEqual(expect.objectContaining({ decision: 'input_evaluated' }));
           const sessions = (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/sessions`, headers })).json().sessions;
           expect(sessions.filter((session: { step: string }) => session.step === step)).toHaveLength(turns.length);
-          if (!spec && !killIdle) {
+          if (!spec && scenario === 'reuse') {
             const beforeApproval = createSqliteDatabase({ path: databasePath });
             let scratchRoot: string;
             try {
@@ -3386,6 +3540,9 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
           }
         } finally { await app.close(); }
       } finally {
+        restoreExpiry?.();
+        restoreInspection?.();
+        observePool.mockRestore();
         vi.unstubAllEnvs();
         await rm(root, { recursive: true, force: true });
       }
@@ -4272,7 +4429,9 @@ describe('run replies integration', () => {
           await service!.tick({ principal: owner, tenant, runId });
           await waitFor('implementation.human_review');
         }
-        expect((await post('replies', { kind: 'request_changes' })).statusCode).toBe(200);
+        const revisionReply = await post('replies', { kind: 'request_changes' });
+        expect(revisionReply.statusCode).toBe(200);
+        expect(revisionReply.json()).not.toHaveProperty('nextBuildConversation');
         if (scenario === 'recover') {
           await waitFor('failed');
           expect((await runs.findById(runId))?.failureReason).toBe('reviewer_feedback_settlement_failed');
@@ -4586,6 +4745,7 @@ describe('run replies integration', () => {
       const implementerInputs: Array<{
         guidance: string | undefined;
         checkpoint: unknown;
+        forceFresh: boolean | undefined;
       }> = [];
       let reviewCount = 0;
       const convergenceEngine = createLayeredConvergenceEngine({
@@ -4615,6 +4775,7 @@ describe('run replies integration', () => {
               const steps = await runSteps.listByRun(runId);
               implementerInputs.push({
                 guidance: buildImplementationBuildTaskInputs(input).humanGuidance,
+                forceFresh: input.normalBuildConversation?.forceFresh,
                 checkpoint: steps.find((step) => step.step === 'implementation.build' && step.endedAt === null)?.checkpointResult
               });
               return {
@@ -4703,6 +4864,7 @@ describe('run replies integration', () => {
           const body = runReplyResponseSchema.parse(reply.json());
           expect(body.run.currentStep).toBe('implementation.build');
           expect(body.classification).toEqual({ directive: 'advance', pauseKind: 'convergence_escalation' });
+          expect(body.nextBuildConversation).toBe('fresh');
           return { id: pauseStep?.id, checkpoint: { pause: { ...pause, humanGuidance: guidance } } };
         };
 
@@ -4723,11 +4885,12 @@ describe('run replies integration', () => {
           undefined, undefined, firstGuidance, undefined, undefined, secondGuidance
         ]);
         expect(implementerInputs[2]?.checkpoint).toEqual({
-          resumedFromAwaitingInputStepId: firstPause.id, humanGuidance: firstGuidance
+          resumedFromAwaitingInputStepId: firstPause.id, humanGuidance: firstGuidance, firstBuildConversation: 'fresh'
         });
         expect(implementerInputs[5]?.checkpoint).toEqual({
-          resumedFromAwaitingInputStepId: secondPause.id, humanGuidance: secondGuidance
+          resumedFromAwaitingInputStepId: secondPause.id, humanGuidance: secondGuidance, firstBuildConversation: 'fresh'
         });
+        expect(implementerInputs.map(({ forceFresh }) => forceFresh)).toEqual([false, false, true, false, false, true]);
 
         const reviewerRows = await feedback.listByRun(runId);
         expect(reviewerRows).toHaveLength(6);

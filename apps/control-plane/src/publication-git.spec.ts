@@ -310,7 +310,9 @@ describe('guarded publication and repair through the run orchestrator', () => {
       let builds = 0;
       const reviewed: string[] = [];
       const queue = new RunDispatchQueue({ maxConcurrent: 1 });
+      const canCommitFreshBuildConversation = vi.fn(() => true);
       const createOrchestrator = (limit = 1, dispatchQueue = queue) => new DefaultOrchestrator({
+        canCommitFreshBuildConversation,
         runs: repos.runs, runSteps: repos.runSteps, runWorkspaceMetadata: repos.runWorkspaceMetadata,
         conversationIngress: new DrizzleConversationIngressRepository(database),
         events: new InMemoryRunEventBus(), dispatchQueue, clock,
@@ -503,7 +505,8 @@ describe('guarded publication and repair through the run orchestrator', () => {
         const reply = { ...scope, principal: owner, request: {
           kind: 'guidance' as const, pauseStepId: pause!.id, body: 'Use the correction on main'
         } };
-        await orchestrator.replyToRun(reply);
+        expect(await orchestrator.replyToRun(reply)).not.toHaveProperty('nextBuildConversation');
+        expect(canCommitFreshBuildConversation).not.toHaveBeenCalled();
         await expect(orchestrator.replyToRun(reply)).rejects.toThrow();
       }
       const stopCode = scenario === 'repair with the same tree' ? 'repair_no_change' :

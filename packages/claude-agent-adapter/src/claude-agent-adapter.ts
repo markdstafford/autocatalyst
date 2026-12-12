@@ -517,6 +517,7 @@ export async function* realSDKLaunch(
       }
     }
     if (live) memory?.submitting?.();
+    if (opts.conversation?.mode === 'fresh_only') opts.conversation.submitting?.();
     const messages = live ? live.turn(opts.prompt, opts.timeoutMs ?? 600_000, opts.signal) : query({
       prompt: opts.prompt, options: queryAbort ? { ...sdkOpts, abortController: queryAbort } : sdkOpts
     });

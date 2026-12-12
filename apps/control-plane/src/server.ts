@@ -7,7 +7,7 @@ import { DrizzleAgentConversationRepository, DrizzleRepairLaneRepository, Drizzl
 import { createNativeVerification } from './native-verification.js';
 import { createPublicationGit, materializePublicationReviewSnapshot } from './publication-git.js';
 import {
-  admitsReviewedLiveConversation, createFreshConversationResolver, createReviewedAttemptPort, type PrepareFreshConversation
+  admitsReviewedLiveConversation, canCommitFreshBuildConversation, createFreshConversationResolver, createReviewedAttemptPort, type PrepareFreshConversation
 } from './reviewed-conversation.js';
 import { reviewedLiveRunKey, ReviewedLiveConversations } from './reviewed-live-conversations.js';
 import { createNativeHistoryLaunch, readNativeHistoryHost } from './native-history-launch.js';
@@ -33,6 +33,7 @@ import {
   buildPullRequestFinalizePrompt,
   publicationReviewSnapshotPrompt,
   redactReviewedEvidence,
+  buildHandoffEvidence,
   renderReviewedHandoff,
   renderCiDiagnostics,
   fullGitSha,
@@ -2110,10 +2111,12 @@ export async function createControlPlaneServer(
           const storedFeedback = await domainRepos.feedback.listByRun(workInput.runId).catch(() => []);
           const open = new Set(storedFeedback.filter(item => item.tenant === workInput.tenant && item.status === 'open').map(item => item.id));
           const altitude = roleInput.reviewContext?.altitudeContext?.altitude;
+          const normalBuild = workInput.run.currentStep === 'implementation.build' && roleInput.role === 'implementer' &&
+            !roleInput.repair && !roleInput.ciRepair ? roleInput.normalBuildConversation : undefined;
           const evidence: HandoffEvidence[] = priorRounds.flatMap((round, order) => [
             ...round.changedFilePaths.map(path => ({
               kind: 'revision' as const, id: path, current: round.altitude === altitude, order,
-              text: `${path} (revision ${round.implementerCommitSha ?? 'unavailable'})`,
+              text: `${path} (${normalBuild ? 'historical ' : ''}revision ${round.implementerCommitSha ?? 'unavailable'})`,
               ...(round.implementerCommitSha ? {} : { availability: 'unavailable' as const })
             })),
             ...round.findings.filter(finding => open.has(finding.feedbackId)).map(finding => ({
@@ -2126,6 +2129,7 @@ export async function createControlPlaneServer(
               text: JSON.stringify(disposition)
             }))
           ]);
+          if (normalBuild) evidence.push(...buildHandoffEvidence(normalBuild.occurrences));
           const specRevision = roleInput.specReview?.revision;
           if (specRevision) evidence.push({
             kind: 'revision', id: specRevision, current: true, order: 0,
@@ -2383,6 +2387,7 @@ export async function createControlPlaneServer(
   const workflowResolver = options.workflowResolver ?? createPinnedRunWorkflowResolver(domainRepos.runs, options.enrollDocs === true);
   const orchestrator = new DefaultOrchestrator({
     workflowResolver,
+    canCommitFreshBuildConversation: scope => canCommitFreshBuildConversation(reviewedLiveConversations, scope),
     checkDocsReadiness,
     runs: domainRepos.runs,
     conversationIngress,

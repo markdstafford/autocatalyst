@@ -74,6 +74,26 @@ function makeFakeRunner(events: RunnerEvent[], closeResult: RunnerCloseResult | 
 }
 
 describe('createExecutionEntryPoint', () => {
+  it.each([
+    ['unavailable', false, false], ['unavailable', true, true], ['borrowed', true, false], ['fresh', true, true]
+  ] as const)('keeps the required prompt and appends evidence only on an eligible %s dispatch (opt-in=%s)', async (mode, optIn, appended) => {
+    const context = makeContext();
+    const runner = makeFakeRunner([makeTerminalEvent()]);
+    const run = vi.spyOn(runner, 'run');
+    const point = createExecutionEntryPoint({ runner, materialize: async () => makeMaterializedEnv(context),
+      resultValidation: { mode: 'none' } });
+    for await (const _event of point.execute({
+      context, freshHandoff: 'Historical work', reviewedHistoryOnly: optIn,
+      prepareConversation: async () => mode === 'borrowed' ? {
+        mode: 'in_memory', resource: { close() { /* fixture */ } }, verifyLaunch: async () => true,
+        ready() { /* fixture */ }
+      } : mode === 'fresh' ? { mode: 'fresh_only', verifiedNonPersistence: false } : undefined
+    })) { /* consume */ }
+    expect(run.mock.calls[0]?.[0].environment.context.task.prompt)
+      .toBe(appended ? 'Implement feature\n\nHistorical work' : 'Implement feature');
+    expect(context.task.prompt).toBe('Implement feature');
+  });
+
   it('materializes environment and yields events from runner', async () => {
     const context = makeContext();
     const materialize = vi.fn().mockResolvedValue(makeMaterializedEnv(context));

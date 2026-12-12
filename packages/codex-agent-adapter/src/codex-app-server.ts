@@ -389,6 +389,7 @@ export function codexSessionLaunch(binary: string, observeProbeCommand?: (item: 
       if (memory && client.unavailable) throw new NativeResumeRefused(client.unavailable, false);
       if (previous) client.drainNotifications();
       memory?.submitting?.();
+      if (options.conversation?.mode === 'fresh_only') options.conversation.submitting?.();
       submitted = true;
       const turnResponse = await client.rpc('turn/start', {
         threadId: thread['id'],

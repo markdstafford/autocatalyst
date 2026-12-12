@@ -1,11 +1,45 @@
 import { randomUUID } from 'node:crypto';
+import type { SessionUsage } from '@autocatalyst/api-contract';
 import { NativeResumeRefused, type NativeConversationTurn } from '@autocatalyst/execution';
 
 type MemoryTurn = Extract<NativeConversationTurn, { mode: 'in_memory' }>;
 type Resource = NonNullable<MemoryTurn['resource']>;
 type Retired = 'expired' | 'evicted' | 'workspace_changed' | 'run_terminal';
 export type LiveAdmissionReason = Retired | 'no_prior' | 'compatible' | 'repair_adopted' | 'scope_changed' |
-  'pr_changed' | 'active' | 'capacity' | 'shutdown';
+  'pr_changed' | 'active' | 'capacity' | 'shutdown' | 'input_budget' | 'guidance_fresh';
+
+export const NORMAL_BUILD_REUSE_INPUT_BUDGET = 150_000;
+type InputEvidence = 'exact' | 'lower_bound' | 'approximate_only' | 'unknown';
+type InputDecision = { readonly evidence: InputEvidence; readonly rotate: boolean };
+const validCount = (count: number) => Number.isSafeInteger(count) && count >= 0;
+
+export function normalBuildInputDecision(usage?: SessionUsage): InputDecision {
+  let largest: { tokens: number; evidence: 'exact' | 'lower_bound' } | undefined;
+  let conclusive = false;
+  let approximate = false;
+  for (const group of usage?.groups ?? []) {
+    if (!group.model) continue;
+    const exact = group.requestInputTokens;
+    const range = group.requestInputRange;
+    let sample: typeof largest;
+    if (group.requestSizeHint) approximate = true;
+    if (exact !== null && validCount(exact)) {
+      conclusive = true;
+      sample = { tokens: exact, evidence: 'exact' };
+    } else if (range && validCount(range.min) && validCount(range.max) && range.min <= range.max) {
+      // A straddling range alone leaves the budget decision inconclusive.
+      const straddles = range.min < NORMAL_BUILD_REUSE_INPUT_BUDGET && range.max >= NORMAL_BUILD_REUSE_INPUT_BUDGET;
+      conclusive ||= !straddles;
+      approximate ||= straddles;
+      sample = { tokens: range.min, evidence: 'lower_bound' };
+    }
+    if (sample && (!largest || sample.tokens > largest.tokens ||
+        (sample.tokens === largest.tokens && sample.evidence === 'exact'))) largest = sample;
+  }
+  return largest && conclusive
+    ? { evidence: largest.evidence, rotate: largest.tokens >= NORMAL_BUILD_REUSE_INPUT_BUDGET }
+    : { evidence: approximate ? 'approximate_only' : 'unknown', rotate: false };
+}
 
 interface LiveScope {
   readonly key: string;
@@ -14,6 +48,7 @@ interface LiveScope {
   readonly compatibility: string;
   readonly specPath?: string;
   readonly prIdentity?: string;
+  readonly normalBuild?: { readonly forceFresh: boolean };
   readonly verifyWorkspace: () => Promise<boolean>;
   readonly verifyLaunch: MemoryTurn['verifyLaunch'];
 }
@@ -24,6 +59,7 @@ interface Entry {
   resource: Resource | undefined;
   specPath: string | undefined;
   active: boolean;
+  inputDecision?: InputDecision;
   expiry?: ReturnType<typeof setTimeout>;
   check?: ReturnType<typeof setInterval>;
 }
@@ -43,6 +79,13 @@ export class ReviewedLiveConversations {
 
   constructor(private readonly capacity = 16) {}
 
+  /** A read, never a reservation or a compatibility/launch check. */
+  canCommitFresh(key: string): boolean {
+    if (this.#closed) return false;
+    const entry = this.#entries.get(key);
+    return !entry || (!entry.active && (!entry.resource || entry.inputDecision?.rotate === true));
+  }
+
   open(scope: LiveScope) {
     const previous = this.#entries.get(scope.key);
     if (this.#closed) return { reason: 'shutdown' as const };
@@ -50,13 +93,20 @@ export class ReviewedLiveConversations {
     let resource: Resource | undefined;
     let id: string = randomUUID();
     let reason: LiveAdmissionReason = this.#retired.get(scope.key) ?? 'no_prior';
+    let inputEvidence: InputEvidence | undefined;
     if (previous) {
       this.#remove(previous);
       if (previous.scope.compatibility !== scope.compatibility || previous.specPath !== scope.specPath) {
         reason = 'scope_changed';
       } else if (previous.scope.prIdentity !== undefined && previous.scope.prIdentity !== scope.prIdentity) {
         reason = 'pr_changed';
+      } else if (scope.normalBuild && previous.inputDecision?.rotate) {
+        reason = 'input_budget';
+        inputEvidence = previous.inputDecision.evidence;
+      } else if (scope.normalBuild?.forceFresh) {
+        reason = 'guidance_fresh';
       } else {
+        if (scope.normalBuild) inputEvidence = previous.inputDecision?.evidence;
         resource = previous.resource;
         id = previous.id;
         reason = previous.scope.prIdentity === scope.prIdentity ? 'compatible' : 'repair_adopted';
@@ -98,14 +148,17 @@ export class ReviewedLiveConversations {
       }
     };
     return {
-      turn, reason, id,
-      finish: (accepted: boolean, acceptedSpecPath?: string) => {
+      turn, reason, id, inputEvidence,
+      finish: (accepted: boolean, acceptedSpecPath?: string, usage?: SessionUsage) => {
         if (!owns()) return;
         if (!accepted || !completed || !entry.resource) {
           this.#retire(entry);
           return;
         }
         entry.specPath = acceptedSpecPath ?? entry.specPath;
+        // A repair turn can adopt the resource, but never inherits the previous size decision.
+        const inputDecision = scope.normalBuild ? normalBuildInputDecision(usage) : undefined;
+        if (inputDecision) entry.inputDecision = inputDecision;
         entry.active = false;
         // Order by last completed use, not by first admission.
         this.#entries.delete(scope.key);
@@ -121,6 +174,7 @@ export class ReviewedLiveConversations {
           }).finally(() => { checking = false; });
         }, workspaceCheckMs);
         entry.check.unref();
+        return inputDecision;
       }
     };
   }

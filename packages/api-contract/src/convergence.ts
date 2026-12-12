@@ -181,6 +181,8 @@ export const convergenceCheckpointSchema = z.object({
   reworkSourceSha: verificationShaSchema.optional(),
   // Pending ref update: recover only the known parent or the exact prepared commit.
   preparedReworkSha: verificationShaSchema.optional(),
+  // Host-only guidance intent carried through a pre-round verification rework write.
+  firstBuildConversation: z.literal('fresh').optional(),
   cumulativeSummary: z.unknown().optional()
 }).strict();
 

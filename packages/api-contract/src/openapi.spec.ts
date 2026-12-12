@@ -10,6 +10,16 @@ import {
 } from './index.js';
 
 describe('OpenAPI generation', () => {
+  it('documents the optional fresh-build promise on the shared reply response', () => {
+    const document = generateOpenApiDocument();
+    const components = document['components'] as { schemas?: Record<string, unknown> } | undefined;
+    const reply = components?.schemas?.['RunReplyResponse'];
+    expect(reply).toMatchObject({ properties: { nextBuildConversation: { type: 'string', enum: ['fresh'] } } });
+    expect(reply).toMatchObject({ required: ['run', 'classification'] });
+    expect(document.paths['/v1/runs/{id}/replies']?.['post']).toMatchObject({
+      responses: { '200': { content: { 'application/json': { schema: { $ref: '#/components/schemas/RunReplyResponse' } } } } }
+    });
+  });
   it('documents unauthenticated JSON and HTML metadata reads', () => {
     expect(openApiDocumentPath).toBe('/v1/openapi.json');
     expect(apiReferencePath).toBe('/docs');

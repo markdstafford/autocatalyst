@@ -6,7 +6,9 @@ export type NativeConversationTurn = {
   /** Host-owned directories that provider tools must be unable to read or write. */
   readonly protectedHistoryRoots?: readonly string[];
 } & (
-  | { readonly mode: 'fresh_only'; readonly verifiedNonPersistence: boolean }
+  | { readonly mode: 'fresh_only'; readonly verifiedNonPersistence: boolean;
+      /** Optional host diagnostic at the native prompt boundary. */
+      submitting?(): void }
   | {
       readonly mode: 'in_memory';
       readonly resource?: NativeConversationResource;

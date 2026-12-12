@@ -1,4 +1,6 @@
-import type { ConvergenceRoundRecord } from '@autocatalyst/api-contract';
+import { convergenceRoundRecordSchema, type ConvergenceRoundRecord, type JsonValue, type RunStep } from '@autocatalyst/api-contract';
+import type { RepairDecision } from './pr-ci-repair.js';
+import { repairOccurrence } from './repair-lane.js';
 
 export interface ImplementationSummaryRoundInput {
   readonly fixSummary?: string;
@@ -17,6 +19,86 @@ export interface CumulativeImplementationSummary {
   readonly nonGoals: readonly string[];
   readonly sourceRoundCount: number;
   readonly completedAt: string;
+}
+
+export interface BuildHandoffOccurrence {
+  readonly index: number;
+  readonly summary?: CumulativeImplementationSummary;
+  readonly unavailable?: true;
+}
+
+/** This intent belongs to the checkpoint of the one destination occurrence, not the run. */
+export function hasFreshBuildIntent(value: JsonValue | null): boolean {
+  return checkpointObject(value)?.['firstBuildConversation'] === 'fresh';
+}
+
+export function publicBuildCheckpoint(value: JsonValue | null): JsonValue | null {
+  if (!hasFreshBuildIntent(value)) return value;
+  const publicFields = { ...checkpointObject(value) };
+  delete publicFields['firstBuildConversation'];
+  return publicFields;
+}
+
+function checkpointObject(value: JsonValue | null): Readonly<Record<string, JsonValue>> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Readonly<Record<string, JsonValue>> : undefined;
+}
+
+function hasSummaryShape(value: unknown): value is CumulativeImplementationSummary {
+  if (!isCumulativeImplementationSummary(value)) return false;
+  const strings = (items: unknown) => Array.isArray(items) && items.every(item => typeof item === 'string');
+  return typeof value.cumulativeSummary === 'string' && strings(value.changedFiles) &&
+    strings(value.validationSummary) && strings(value.followUps) && strings(value.nonGoals) &&
+    Number.isSafeInteger(value.sourceRoundCount) && value.sourceRoundCount > 0 &&
+    typeof value.completedAt === 'string' && Number.isFinite(Date.parse(value.completedAt));
+}
+
+export function normalBuildHistory(current: RunStep, steps: readonly RunStep[], repairs: readonly RepairDecision[], tenant: string): RunStep[] {
+  const history = steps.filter(step => step.runId === current.runId && step.occurrence.index < current.occurrence.index);
+  const byId = new Map(history.map(step => [step.id, step.occurrence.index]));
+  const lastPlan = history.reduce((index, step) => step.step === 'implementation.plan'
+    ? Math.max(index, step.occurrence.index) : index, -1);
+  const legacy = repairs.filter(row => row.tenant === tenant && row.runId === current.runId).map(row => ({
+    start: row.repairStepId ? byId.get(row.repairStepId) : undefined,
+    end: row.outcomeStepId ? byId.get(row.outcomeStepId) : undefined,
+    firstId: row.repairStepId, lastId: row.outcomeStepId
+  }));
+  return history.filter(step => step.step === 'implementation.build' && step.occurrence.index > lastPlan &&
+    !repairOccurrence(step) && !legacy.some(({ start, end, firstId, lastId }) =>
+      step.id === firstId || step.id === lastId ||
+      (start !== undefined && end !== undefined && step.occurrence.index >= start && step.occurrence.index <= end)))
+    .sort((a, b) => b.occurrence.index - a.occurrence.index);
+}
+
+/** Project one durable snapshot; never combine the stored fold with its source rounds. */
+export function readBuildHandoffOccurrence(step: RunStep, current: boolean): BuildHandoffOccurrence | undefined {
+  const index = step.occurrence.index;
+  const checkpoint = checkpointObject(step.checkpointResult);
+  const rawRounds = checkpoint?.['rounds'];
+  const stored = checkpoint?.['cumulativeSummary'];
+  const rounds = Array.isArray(rawRounds) ? rawRounds.flatMap(round => {
+    const parsed = convergenceRoundRecordSchema.safeParse(round);
+    return parsed.success ? [parsed.data] : [];
+  }) : [];
+  const hasEvidence = (summary: CumulativeImplementationSummary) =>
+    [summary.cumulativeSummary, ...summary.changedFiles, ...summary.validationSummary, ...summary.followUps, ...summary.nonGoals]
+      .some(value => value.trim().length > 0);
+  const summary = hasSummaryShape(stored) && hasEvidence(stored) &&
+      (rawRounds === undefined || (Array.isArray(rawRounds) && stored.sourceRoundCount === rawRounds.length))
+    ? stored
+    : rounds.length > 0
+      ? buildCumulativeImplementationSummary({ rounds: buildImplementationSummaryRoundInputs(rounds),
+        completedAt: step.endedAt ?? step.startedAt })
+      : undefined;
+  if (summary && hasEvidence(summary)) {
+    return { index, summary, ...((Array.isArray(rawRounds) && rawRounds.length !== rounds.length && summary !== stored)
+      ? { unavailable: true } : {}) };
+  }
+  if (!current || stored !== undefined || (rawRounds !== undefined && (!Array.isArray(rawRounds) || rawRounds.length > 0)) ||
+      (checkpoint?.['kind'] === 'convergence_review' && !Array.isArray(rawRounds))) {
+    return { index, unavailable: true };
+  }
+  return undefined;
 }
 
 export function isCumulativeImplementationSummary(value: unknown): value is CumulativeImplementationSummary {
