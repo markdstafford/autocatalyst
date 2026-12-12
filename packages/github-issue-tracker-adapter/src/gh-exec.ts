@@ -9,6 +9,8 @@ export type GhExecErrorCode =
   | 'gh_resource_not_found'
   | 'gh_provider_unavailable'
   | 'gh_timeout'
+  | 'gh_access_denied'
+  | 'gh_output_too_large'
   | 'gh_error';
 
 export interface GhExecInput {
@@ -16,6 +18,8 @@ export interface GhExecInput {
   readonly token: string;
   readonly executablePath?: string;
   readonly timeoutMs?: number;
+  /** Opt-in handling for bounded GitHub API errors; ordinary callers retain the default behavior. */
+  readonly responseMode?: 'graphql_validation' | 'actions_job_log';
 }
 
 export interface GhExecResult {
@@ -64,9 +68,10 @@ export async function executeGh(input: GhExecInput): Promise<GhExecResult> {
       truncated
     };
   } catch (error: unknown) {
-    const nodeError = error as NodeJS.ErrnoException & {
+    const nodeError = error as Omit<NodeJS.ErrnoException, 'code'> & {
       killed?: boolean;
       code?: string | number;
+      stdout?: string;
       stderr?: string;
     };
 
@@ -80,8 +85,26 @@ export async function executeGh(input: GhExecInput): Promise<GhExecResult> {
       throw new GhExecError('gh_not_found', 'gh executable not found.');
     }
 
+    if (input.responseMode === 'actions_job_log' && nodeError.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+      throw new GhExecError('gh_output_too_large', 'GitHub job log exceeded its output bound.');
+    }
+    if (input.responseMode === 'graphql_validation' && nodeError.code === 1 && nodeError.stdout &&
+        Buffer.byteLength(nodeError.stdout) <= MAX_STDOUT_BYTES) {
+      // gh prints GraphQL validation errors to stdout before exiting nonzero.
+      // Return only errors (never partial data); the caller allowlists its specific optional fields.
+      try {
+        const response = JSON.parse(nodeError.stdout);
+        if (Array.isArray(response?.errors) && response.errors.length > 0) {
+          return { stdout: JSON.stringify({ errors: response.errors }), truncated: false };
+        }
+      } catch { /* Not a GraphQL error response. */ }
+    }
+
     // For non-zero exits, check stderr for known patterns (but don't include raw stderr in error)
     const rawStderr = nodeError.stderr ?? '';
+    if (input.responseMode === 'actions_job_log' && /\bHTTP (?:401|403)\b/u.test(rawStderr)) {
+      throw new GhExecError('gh_access_denied', 'GitHub job log access denied.');
+    }
 
     // Auth failure patterns
     if (

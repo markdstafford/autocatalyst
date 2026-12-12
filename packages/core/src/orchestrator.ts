@@ -2915,14 +2915,14 @@ export class DefaultOrchestrator implements Orchestrator {
     return {
       ...lifecycleDeps,
       ...(lane ? { batchCursor: this.#batchCursor, repairLane: {
-        admit: async (run, pr, gate, observation, deadlineMs) => this.#withRunMutation(pr, async (_apply, admit) => {
+        admit: async (run, pr, gate, observation, deadlineMs, diagnostics) => this.#withRunMutation(pr, async (_apply, admit) => {
           const { facts, repository, failures, repairCheckNames } = observation;
           if (!facts.headSha || !facts.baseBranch || (!facts.conflictingTargetSha && !failures?.length)) return;
           const result = await lane.store.admit({ run, origin: gate, observedPr: pr, cap: lane.cap, ciLimit: lane.ciLimit,
             returnStep: 'pr.finalize', now: this.#repairClock(), deadlineMs, ...(repairCheckNames ? { checkNames: repairCheckNames } : {}),
             evidence: { pr: { id: pr.id, headSha: facts.headSha, branch: pr.branch, base: facts.baseBranch, repository },
               cause: facts.conflictingTargetSha ? { kind: 'pr_conflict', targetSha: facts.conflictingTargetSha }
-                : { kind: 'ci_failure', checks: [...(failures ?? [])] } } });
+                : { kind: 'ci_failure', checks: [...(failures ?? [])], ...(diagnostics ? { diagnostics } : {}) } } });
           if (result?.transition) {
             await this.#publishLaneAdmission(run, result.transition, facts.conflictingTargetSha ? 'pr_conflict' : 'ci_failure');
             await admit(result.transition, true);
@@ -2931,6 +2931,9 @@ export class DefaultOrchestrator implements Orchestrator {
               runStepId: gate.id, pullRequestId: pr.id, head: facts.headSha });
             if (result.code !== 'repair_deduplicated') await this.#invalidateRepairActivity(run);
           }
+        }),
+        diagnosticsMeasured: fields => this.#logger?.info?.('CI job diagnostics enrichment finished.', {
+          event: 'repair_ci_job_enrichment', ...fields
         }),
         terminal: async (run, pr, state) => {
           const current = await this.#runs.findById(run.id);

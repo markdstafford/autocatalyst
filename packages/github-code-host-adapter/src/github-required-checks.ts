@@ -24,6 +24,18 @@ const query = `query($owner: String!, $name: String!, $oid: GitObjectID!, $numbe
   }
 }`;
 
+const jobLookupQuery = query.replace('id name status', 'id databaseId name status')
+  .replace('workflowRun { id }', 'workflowRun { id databaseId }');
+
+export interface ActionsCheckLookup {
+  readonly checkRunId: string;
+  readonly workflowRunId: string;
+}
+
+export function positiveId(value: unknown): string | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? String(value) : undefined;
+}
+
 type ObjectValue = Record<string, unknown>;
 function object(value: unknown): ObjectValue {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('ci_response_invalid');
@@ -56,13 +68,14 @@ interface Check {
   incompleteGrouping?: string;
   value: string;
   kind: 'check_run' | 'legacy_status';
+  lookup?: ActionsCheckLookup;
 }
 
 const checkStatuses = new Set(['COMPLETED', 'IN_PROGRESS', 'QUEUED', 'PENDING', 'REQUESTED', 'WAITING', 'STALE']);
 const conclusions = new Set(['ACTION_REQUIRED', 'CANCELLED', 'FAILURE', 'NEUTRAL', 'SKIPPED', 'STALE', 'STARTUP_FAILURE', 'SUCCESS', 'TIMED_OUT']);
 const statusStates = new Set(['SUCCESS', 'PENDING', 'EXPECTED', 'FAILURE', 'ERROR']);
 
-function parseCheck(raw: unknown): Check {
+function parseCheck(raw: unknown, jobLookup: boolean): Check {
   const node = object(raw);
   const id = boundedString(node['id']);
   if (!/^[a-zA-Z0-9_+=/-]{1,180}$/u.test(id)) throw new Error('ci_id_invalid');
@@ -90,17 +103,48 @@ function parseCheck(raw: unknown): Check {
   const time = when == null ? Infinity : Date.parse(boundedString(when));
   const value = status === 'COMPLETED' ? boundedString(node['conclusion']) : 'PENDING';
   if (Number.isNaN(time) || (status === 'COMPLETED' && (!Number.isFinite(time) || !conclusions.has(value)))) throw new Error('ci_status_invalid');
+  const checkRunId = jobLookup && positiveId(node['databaseId']);
+  const workflowRunId = jobLookup && workflowRun != null && positiveId(object(workflowRun)['databaseId']);
   return {
     id, name, required, value, time, key: JSON.stringify(['check_run', app, scope, name]), kind: 'check_run',
+    ...(checkRunId && workflowRunId ? { lookup: { checkRunId, workflowRunId } } : {}),
     ...(run === null ? { incompleteGrouping: JSON.stringify([app, name]) } : {})
   };
 }
 
-export async function readGitHubRequiredChecks(input: {
+interface CheckReadInput {
   owner: string; name: string; oid: string; number: number;
-  allChecks?: true; checkNames?: readonly string[];
-  read: (args: readonly string[]) => Promise<string>;
-}): Promise<{ failures: readonly RequiredCheckEvidence[]; requiredPending: boolean }> {
+  allChecks?: true; checkNames?: readonly string[]; jobLookup?: true;
+  read: (args: readonly string[], jobLookup: boolean) => Promise<string>;
+}
+
+interface CheckReadResult {
+  failures: readonly RequiredCheckEvidence[];
+  requiredPending: boolean;
+  lookups?: ReadonlyMap<string, ActionsCheckLookup>;
+}
+
+function lookupFieldsRejected(errors: unknown): boolean {
+  return Array.isArray(errors) && errors.length > 0 && errors.every(error => {
+    const extension = error?.extensions;
+    return extension?.code === 'undefinedField' && extension.fieldName === 'databaseId' &&
+      (extension.typeName === 'CheckRun' || extension.typeName === 'WorkflowRun');
+  });
+}
+
+class UnsupportedLookupFields extends Error {}
+
+export async function readGitHubRequiredChecks(input: CheckReadInput): Promise<CheckReadResult> {
+  try {
+    return await readPages(input, input.jobLookup === true);
+  } catch (error) {
+    if (!(error instanceof UnsupportedLookupFields)) throw error;
+    // Restart the observation, not just the failed page, under the same caller deadline.
+    return readPages(input, false);
+  }
+}
+
+async function readPages(input: CheckReadInput, jobLookup: boolean): Promise<CheckReadResult> {
   const filter = input.checkNames && new Set(input.checkNames);
   const included = (check: Check) => (input.allChecks || check.required) && (!filter || filter.has(check.name));
   const effective = new Map<string, Check>();
@@ -111,12 +155,13 @@ export async function readGitHubRequiredChecks(input: {
   let count: number | undefined;
   for (let page = 0; page < maxPages; page++) {
     const output: unknown = JSON.parse(await input.read([
-      'api', 'graphql', '-f', `query=${query}`,
+      'api', 'graphql', '-f', `query=${jobLookup ? jobLookupQuery : query}`,
       '-f', `owner=${input.owner}`, '-f', `name=${input.name}`,
       '-f', `oid=${input.oid}`, '-F', `number=${input.number}`,
       ...(after !== undefined ? ['-f', `after=${after}`] : [])
-    ]));
+    ], jobLookup));
     const response = object(output);
+    if (jobLookup && lookupFieldsRejected(response['errors'])) throw new UnsupportedLookupFields();
     if (response['errors'] !== undefined) throw new Error('ci_response_partial');
     const commit = object(object(object(response['data'])['repository'])['object']);
     if (commit['oid'] !== input.oid) throw new Error('ci_head_changed');
@@ -129,7 +174,7 @@ export async function readGitHubRequiredChecks(input: {
     const nodes = contexts['nodes'];
     if (!Array.isArray(nodes) || nodes.length > 100) throw new Error('ci_response_partial');
     for (const raw of nodes) {
-      const check = parseCheck(raw);
+      const check = parseCheck(raw, jobLookup);
       if (seen.has(check.id)) throw new Error('ci_page_changed');
       seen.add(check.id);
       if (check.incompleteGrouping !== undefined && included(check)) {
@@ -156,8 +201,13 @@ export async function readGitHubRequiredChecks(input: {
           failures.push({ kind: 'legacy_status', id: check.id, name: safeName(check.name), conclusion });
         }
       }
+      const selected = failures.sort((a, b) => a.id.localeCompare(b.id)).slice(0, maxEvidence);
+      const selectedIds = new Set(selected.map(check => check.id));
+      const lookups = new Map([...effective.values()].flatMap(check =>
+        check.lookup && selectedIds.has(check.id) ? [[check.id, check.lookup] as const] : []));
       return {
-        failures: failures.sort((a, b) => a.id.localeCompare(b.id)).slice(0, maxEvidence),
+        failures: selected,
+        ...(lookups.size > 0 ? { lookups } : {}),
         requiredPending: [...effective.values()].some(check => check.required && (check.value === 'PENDING' || check.value === 'EXPECTED'))
       };
     }

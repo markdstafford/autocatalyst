@@ -2,10 +2,14 @@ import { z } from 'zod';
 import { requiredCheckEvidenceSchema, verificationShaSchema, type JsonValue, type PullRequest, type Run, type RunStep } from '@autocatalyst/api-contract';
 import { repairHandoffSchema, repairOccurrenceSchema, repairPositionSchema, type VerificationRepairHandoff } from './run-verification.js';
 import type { OrchestratedRunResult } from './orchestrator.js';
+import { CI_LANE_EXCERPT_BYTES, ciJobDiagnosticSchema } from './ci-job-diagnostics.js';
 
 export const repairCauseSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('local'), handoff: repairHandoffSchema }).strict(),
-  z.object({ kind: z.literal('ci_failure'), checks: z.array(requiredCheckEvidenceSchema).min(1).max(20) }).strict(),
+  z.object({
+    kind: z.literal('ci_failure'), checks: z.array(requiredCheckEvidenceSchema).min(1).max(20),
+    diagnostics: z.array(ciJobDiagnosticSchema).max(20).optional()
+  }).strict(),
   z.object({ kind: z.literal('pr_conflict'), targetSha: verificationShaSchema }).strict(),
   z.object({ kind: z.literal('human_feedback'), items: z.array(z.object({
     id: z.string().min(1), title: z.string().trim().min(1), body: z.string().trim().min(1),
@@ -20,7 +24,22 @@ export const repairPrBindingSchema = z.object({
 
 export const repairEvidenceSchema = z.object({
   cause: repairCauseSchema, pr: repairPrBindingSchema.optional()
-}).strict();
+}).strict().superRefine(({ cause, pr }, ctx) => {
+  if (cause.kind !== 'ci_failure' || !cause.diagnostics) return;
+  const seen = new Set<string>();
+  let bytes = 0;
+  for (const diagnostic of cause.diagnostics) {
+    const check = cause.checks.find(check => check.id === diagnostic.checkId);
+    if (!check || seen.has(diagnostic.checkId) || (diagnostic.status === 'available' && check.kind !== 'check_run')) {
+      ctx.addIssue({ code: 'custom', path: ['cause', 'diagnostics'], message: 'Invalid diagnostic check membership.' });
+    }
+    seen.add(diagnostic.checkId);
+    if (diagnostic.status === 'available') bytes += Buffer.byteLength(diagnostic.text, 'utf8');
+  }
+  if (!pr || bytes > CI_LANE_EXCERPT_BYTES) {
+    ctx.addIssue({ code: 'custom', path: ['cause', 'diagnostics'], message: 'Diagnostics require a PR binding and bounded text.' });
+  }
+});
 
 export const repairReturnSchema = z.enum(['implementation.build', 'implementation.testing_guide', 'pr.finalize']);
 export const repairFailureSchema = z.object({

@@ -376,6 +376,7 @@ export { StaticIssueTrackerRegistry } from './issue-tracker-registry.js';
 export type { IssueTrackerRegistry } from './issue-tracker-registry.js';
 
 export * from './code-host.js';
+export * from './ci-job-diagnostics.js';
 export * from './code-host-registry.js';
 
 export { DefaultIssueReferenceIntakeResolver, IssueReferenceIntakeError } from './issue-reference-intake.js';

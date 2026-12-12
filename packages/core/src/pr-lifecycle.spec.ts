@@ -24,6 +24,76 @@ const owner: NonModelPrincipal = { id: 'user_1', kind: 'human', tenantId: 'tenan
 const timestamp = '2026-06-17T00:00:00.000Z';
 const tenant = 'tenant_1';
 
+describe('CI diagnostics enrichment budget', () => {
+  const head = 'a'.repeat(40);
+  const checks = [{ id: 'check', name: 'Validate', kind: 'check_run', conclusion: 'failure' }] as const;
+  const diagnostic = { checkId: 'check', status: 'available', text: 'test failed', truncated: false, jobId: '99',
+    workflowRunId: '1', runAttempt: 1, source: 'job_tail' } as const;
+
+  function fixture(input: { count?: number; observationMs?: number; enrichmentMs?: number; external?: boolean;
+    conflict?: boolean; terminal?: boolean; invalid?: boolean } = {}) {
+    let time = 1000;
+    const prs = Array.from({ length: input.count ?? 1 }, (_, index) =>
+      makePullRequest({ id: `pr_${index}`, runId: `run_${index}`, number: index + 1,
+        url: `https://github.com/example/demo/pull/${index + 1}` }));
+    const { deps } = makeDeps({ pullRequests: prs, now: () => time });
+    const collectJobDiagnostics = vi.fn(async (deadlineMs: number) => {
+      expect(deadlineMs).toBeGreaterThan(time);
+      time = Math.min(deadlineMs, time + (input.enrichmentMs ?? 3900));
+      return [input.invalid ? { ...diagnostic, text: '界'.repeat(800) } : diagnostic];
+    });
+    const observeCi = vi.fn<NonNullable<CodeHostPort['observeCi']>>(async ({ number }) => {
+      time += input.observationMs ?? 0;
+      const pr = prs[number - 1]!;
+      return { facts: { ...pr, state: input.terminal ? 'merged' : 'open', headSha: head,
+          baseBranch: 'main', headRepository: 'example/demo', ...(input.conflict ? { conflictingTargetSha: 'c'.repeat(40) } : {}) },
+        failures: checks, collectJobDiagnostics };
+    });
+    const admit = vi.fn<NonNullable<PullRequestLifecycleDependencies['repairLane']>['admit']>(async () => {});
+    return {
+      collectJobDiagnostics, admit, time: () => time,
+      reconcile: (admitCiRepair = true) => detectPullRequestMerges({ tenant, timeoutMs: 30_000, maxCount: 50, admitCiRepair }, {
+        ...deps,
+        pullRequests: { ...deps.pullRequests, readPublishedHead: vi.fn().mockResolvedValue(input.external ? 'b'.repeat(40) : head) },
+        runs: { ...deps.runs, findLatestOpenRunStep: vi.fn().mockResolvedValue({ id: 'gate' }) },
+        codeHosts: { get: provider => ({ ...deps.codeHosts.get(provider), observeCi }) },
+        repairLane: { admit, health: vi.fn(), terminal: vi.fn().mockResolvedValue(false), wakePublication: vi.fn() }
+      })
+    };
+  }
+
+  it('spends at most 12 seconds total, with at most six seconds per candidate, then admits metadata-only', async () => {
+    const { reconcile, collectJobDiagnostics, admit, time } = fixture({ count: 5 });
+    expect(await reconcile()).toMatchObject({ checked: 5, failed: 0, timedOut: false });
+    expect(collectJobDiagnostics.mock.calls.flat()).toEqual([7000, 10900, 13000, 13000]);
+    expect(time()).toBe(13000);
+    expect(admit.mock.calls.map(call => call[5])).toEqual([
+      [diagnostic], [diagnostic], [diagnostic], [diagnostic],
+      [{ status: 'unavailable', checkId: 'check', reason: 'collection_budget_exhausted' }]
+    ]);
+  });
+
+  it('reserves the final second for baseline admission and never starts enrichment in it', async () => {
+    const { reconcile, collectJobDiagnostics, admit } = fixture({ observationMs: 29_200 });
+    expect(await reconcile()).toMatchObject({ checked: 1, failed: 0, timedOut: false });
+    expect(collectJobDiagnostics).not.toHaveBeenCalled();
+    expect(admit.mock.calls[0]?.[5]).toEqual([{ status: 'unavailable', checkId: 'check', reason: 'collection_budget_exhausted' }]);
+  });
+
+  it.each([{ external: true }, { conflict: true }, { terminal: true }, {}])('does not enrich a non-CI or non-admitting path %#', async options => {
+    const { reconcile, collectJobDiagnostics } = fixture(options);
+    await reconcile(Object.keys(options).length !== 0);
+    expect(collectJobDiagnostics).not.toHaveBeenCalled();
+  });
+
+  it('drops an invalid optional record and admits the check', async () => {
+    const { reconcile, admit } = fixture({ invalid: true });
+    expect(await reconcile()).toMatchObject({ checked: 1, failed: 0 });
+    expect(admit.mock.calls[0]?.[3].failures).toEqual(checks);
+    expect(admit.mock.calls[0]?.[5]).toEqual([{ status: 'unavailable', checkId: 'check', reason: 'download_unavailable' }]);
+  });
+});
+
 function makeRun(overrides: Partial<Run> = {}): Run {
   return {
     id: 'run_1',
