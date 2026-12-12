@@ -75,6 +75,28 @@ describe('observation-bound Actions job logs', () => {
     } finally { clock.mockRestore(); }
   });
 
+  it('preserves a Vitest summary and assertion after a long diagnostic object', async () => {
+    const assertion = 'expected [ { …(11) } ] to have a length of 2 but got 1';
+    const title = 'production reviewed Codex reuse > waits for the second PR gate';
+    const context = JSON.stringify({ recentSteps: 'fixture-state '.repeat(500) });
+    const { observation } = await observe([node('check', 21)], ({ args }) => {
+      if (args[1]?.endsWith('/runs/300')) return run();
+      if (args[1]?.includes('/attempts/1/jobs')) return jobs(job(55, 21));
+      return response(`2026-12-12T20:12:32.0262653Z prior service message\n` +
+        `2026-12-12T20:12:32.0262653Z \x1b[31m   × ${title}\x1b[0m\n` +
+        `2026-12-12T20:12:32.0262653Z      → ${context}: ${assertion}\n` +
+        Array.from({ length: 30 }, (_, index) => `unrelated output ${index}`).join('\n'));
+    });
+    const [diagnostic] = await observation.collectJobDiagnostics!(Date.now() + 6000);
+    expect(diagnostic).toMatchObject({ status: 'available', source: 'failure_block' });
+    if (diagnostic?.status !== 'available') throw new Error('Expected an available diagnostic.');
+    expect(diagnostic.text).toContain(title);
+    expect(diagnostic.text).toContain(assertion);
+    expect(diagnostic.text).toContain('prior service message');
+    expect(diagnostic.text).not.toContain('fixture-state');
+    expect(Buffer.byteLength(diagnostic.text)).toBeLessThanOrEqual(2048);
+  });
+
   it('matches historical attempts by check-run ID, not by name, and reuses run and attempt reads', async () => {
     const { observation, executeGh } = await observe([
       node('old', 20, 300, then), node('effective', 21), { ...node('sibling', 22), name: 'Tests / shard 2' },

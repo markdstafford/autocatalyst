@@ -31,11 +31,17 @@ function sanitize(log: string, token: string): string {
 }
 
 const testTitle = /^\s*(?:FAIL\s+\S|(?:×|✗|✖)\s+\S)/u;
-const testError = /^\s*(?:[\w.]*Error\b|(?:Error|Assertion)\s*:|expected\b|Assertion failed\b|Test timed out\b)/iu;
+const testError = /^\s*(?:→\s+\S|[\w.]*Error\b|(?:Error|Assertion)\s*:|expected\b|Assertion failed\b|Test timed out\b)/iu;
+
+function compactAssertionContext(line: string): string {
+  // Vitest can put a large diagnostic object before the actual assertion.
+  const boundary = /^\s*→\s+\{/u.test(line) ? line.lastIndexOf('}: expected ') : -1;
+  return boundary < 0 ? line : '→ ' + line.slice(boundary + 3);
+}
 
 export function selectGitHubJobExcerpt(log: string, token: string, cap: number): Excerpt | undefined {
   const lines = sanitize(log, token).trimEnd().split('\n').map(line =>
-    line.replace(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z[ \t]?/u, ''));
+    compactAssertionContext(line.replace(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z[ \t]?/u, '')));
   if (!lines.some(line => line.trim())) return undefined;
 
   const selected = new Set<number>();
