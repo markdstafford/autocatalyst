@@ -2971,12 +2971,12 @@ describe('production reviewed Codex reuse', () => {
       const killIdle = scenario === 'refusal';
       const guidance = scenario === 'restart' || scenario === 'late_resource' || scenario === 'budget_guidance';
       const nativeOpen = ReviewedLiveConversations.prototype.open;
-      let livePool: ReviewedLiveConversations | undefined;
+      const observedPool: { current?: ReviewedLiveConversations } = {};
       let buildScope: Parameters<ReviewedLiveConversations['open']>[0] | undefined;
       let restoreInspection: (() => void) | undefined;
       let restoreExpiry: (() => void) | undefined;
       const observePool = vi.spyOn(ReviewedLiveConversations.prototype, 'open').mockImplementation(function (this: ReviewedLiveConversations, scope) {
-        livePool = this;
+        observedPool.current = this;
         if (scope.normalBuild) buildScope = scope;
         return nativeOpen.call(this, scope);
       });
@@ -3218,7 +3218,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
                   if (round === 1 && scenario === 'evicted') {
                     // Pressure the real server pool with idle resources from other runs.
                     for (let n = 0; n < 16; n++) {
-                      const other = nativeOpen.call(livePool!, { ...buildScope!, key: `other-slot-${n}`, run: `other-run-${n}` });
+                      const other = nativeOpen.call(observedPool.current!, { ...buildScope!, key: `other-slot-${n}`, run: `other-run-${n}` });
                       other.turn!.ready({ close() { /* fixture */ } });
                       other.finish!(true);
                     }
@@ -3331,7 +3331,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
               await app.close();
               const inspect = ReviewedLiveConversations.prototype.canCommitFresh;
               const capture = vi.spyOn(ReviewedLiveConversations.prototype, 'canCommitFresh').mockImplementation(function (this: ReviewedLiveConversations, key) {
-                livePool = this;
+                observedPool.current = this;
                 return inspect.call(this, key);
               });
               restoreInspection = () => capture.mockRestore();
@@ -3362,7 +3362,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
               await app.close();
               app = await startServer();
             } else if (scenario === 'late_resource') {
-              const appearing = nativeOpen.call(livePool!, compatible);
+              const appearing = nativeOpen.call(observedPool.current!, compatible);
               appearing.turn!.ready({ close() { /* fixture for a compatible idle slot */ } });
               appearing.finish!(true);
             }
