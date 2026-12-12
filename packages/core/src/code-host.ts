@@ -1,4 +1,5 @@
 import type { PullRequestState } from '@autocatalyst/api-contract';
+import type { CiJobDiagnostic } from './ci-job-diagnostics.js';
 
 export type CodeHostErrorCode =
   | 'unsupported_provider'
@@ -108,6 +109,8 @@ export type CodeHostCiObservation = {
   /** null means the current head could not be verified, not a passing observation. */
   readonly failures: readonly RequiredCheckEvidence[] | null;
   readonly requiredPending?: boolean;
+  /** Optional read bound to this exact observation. Never persisted or invoked by a runner. */
+  readonly collectJobDiagnostics?: (deadlineMs: number) => Promise<readonly CiJobDiagnostic[]>;
 };
 
 export interface CodeHostPort {

@@ -75,4 +75,23 @@ describe('executeGh', () => {
       code: 'gh_timeout'
     });
   });
+
+  it('allows only the opt-in GraphQL caller to receive validation errors on nonzero exit', async () => {
+    const errors = [{ extensions: { code: 'undefinedField', typeName: 'CheckRun', fieldName: 'databaseId' } }];
+    const executablePath = await createFakeGh(tmpDir, `echo '${JSON.stringify({ errors, data: 'partial' })}'; exit 1`);
+    const input = { args: ['api', 'graphql'], token: 'secret-token', executablePath };
+    await expect(executeGh(input)).rejects.toMatchObject({ code: 'gh_error' });
+    const result = await executeGh({ ...input, responseMode: 'graphql_validation' });
+    expect(JSON.parse(result.stdout)).toEqual({ errors });
+  });
+
+  it('reports log download denials and overflow without carrying the output', async () => {
+    const input = { args: [], token: 'secret-token', responseMode: 'actions_job_log' } as const;
+    const denied = await createFakeGh(tmpDir, 'echo "gh: HTTP 403 raw-message" >&2; exit 1');
+    const error = await executeGh({ ...input, executablePath: denied }).catch(error => error);
+    expect(error).toMatchObject({ code: 'gh_access_denied' });
+    expect(String(error)).not.toContain('raw-message');
+    await expect(executeGh({ ...input, executablePath: process.execPath,
+      args: ['-e', 'process.stdout.write("x".repeat(1_100_000))'] })).rejects.toMatchObject({ code: 'gh_output_too_large' });
+  });
 });

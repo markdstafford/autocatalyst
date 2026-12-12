@@ -653,7 +653,8 @@ describe('shared repair workflow', () => {
     'rejected edits exhaust attempts', 'rejected conflict edit retries', 'undrained repair writer holds'] as const)('%s', scenario => fixture(async f => {
     const dbPath = join(f.root, 'repair.sqlite');
     const database = createSqliteDatabase({ path: dbPath });
-    const otherDatabase = scenario === 'independent admissions' ? createSqliteDatabase({ path: dbPath }) : undefined;
+    const otherDatabase = scenario === 'independent admissions' || scenario === 'queued restart'
+      ? createSqliteDatabase({ path: dbPath }) : undefined;
     try {
       await migrateSqliteDatabase(database);
       const repos = createDrizzleDomainRepositories(database);
@@ -697,6 +698,9 @@ describe('shared repair workflow', () => {
       let published: string | undefined;
       let targetConflict: string | undefined;
       let observedFailures = false;
+      let diagnosticReads = 0;
+      const diagnostic = { status: 'available', checkId: 'tests', jobId: '44', workflowRunId: '33', runAttempt: 1,
+        source: 'failure_block', text: 'AssertionError: fixture failure', truncated: false } as const;
       let prClosed = false;
       let builds = 0;
       let edits = 0;
@@ -741,7 +745,10 @@ describe('shared repair workflow', () => {
         create: async () => { throw new Error('Must update existing PR'); }, read: facts, findByBranch: async () => null,
         observeCi: async input => {
           expect(input.allChecks).toBe(true);
-          return { facts: await facts(), failures: observedFailures ? [{ kind: 'check_run', id: 'tests', name: 'Tests', conclusion: 'failure' }] : [] };
+          return { facts: await facts(), failures: observedFailures ? [{ kind: 'check_run', id: 'tests', name: 'Tests', conclusion: 'failure' }] : [],
+            ...(['queued restart', 'disabled then human', 'legacy lifetime carryover'].includes(scenario) ? {
+              collectJobDiagnostics: async () => { diagnosticReads++; return [diagnostic]; }
+            } : {}) };
         },
         update: async () => { throw new Error('Unexpected update'); }, merge: async () => { throw new Error('Unexpected merge'); }
       }) }]);
@@ -754,6 +761,10 @@ describe('shared repair workflow', () => {
         } } as ModelRoutingResolver,
         dispatcher: { runRole: async input => {
           expect(input.run.currentStep).toBe('repair');
+          if (scenario === 'queued restart') {
+            expect(input.repair?.evidence.cause).toMatchObject({ kind: 'ci_failure', diagnostics: [diagnostic] });
+            expect(diagnosticReads).toBe(0);
+          }
           if (scenario === 'local verification') expect(input.repair?.failedPhaseCommand).toBe('test -f fix.txt');
           if (input.role === 'reviewer') {
             expect(input.toolPolicyMode).toBe('read_only');
@@ -888,6 +899,8 @@ describe('shared repair workflow', () => {
           await orchestrator.detectMerges(scope.tenant,true);
           await orchestrator.detectMerges(scope.tenant,true);
           expect(sql.prepare('SELECT decision FROM repair_pr_observations').pluck().all()).toEqual(['repair_disabled']);
+          expect(diagnosticReads).toBeGreaterThan(0);
+          expect(sql.prepare('SELECT evidence_json FROM repair_pr_observations').pluck().get()).not.toContain(diagnostic.text);
           expect(await lanes.active(scope.runId)).toBeNull();
         }
         const comment = await orchestrator.createImplementationFeedback({ ...scope, principal: owner,
@@ -901,11 +914,13 @@ describe('shared repair workflow', () => {
           const admission = await lanes.admit({ run: state.run, origin: state.runStep, returnStep: 'pr.finalize',
             cap: 2, ciLimit: 1, now: clock(), evidence: {
               pr: { id: prId!, headSha: head, branch, base: 'main', repository: 'test/repo' },
-              cause: { kind: 'ci_failure', checks: [{ kind: 'check_run', id: 'tests', name: 'Tests', conclusion: 'failure' }] }
+              cause: { kind: 'ci_failure', checks: [{ kind: 'check_run', id: 'tests', name: 'Tests', conclusion: 'failure' }],
+                ...(scenario === 'queued restart' ? { diagnostics: [diagnostic] } : {}) }
             } });
           expect(admission?.code).toBe('repair_queued');
           if (scenario === 'claimed restart') await lanes.claim((await lanes.active(scope.runId))!, 'retired-epoch', clock());
-          orchestrator = createOrchestrator(0,1);
+          const reopened = otherDatabase ? new DrizzleRepairLaneRepository(otherDatabase) : lanes;
+          orchestrator = createOrchestrator(0,1,reopened);
           await orchestrator.restoreRepairs();
           if (scenario === 'claimed restart') {
             expect(await repos.runs.findById(scope.runId)).toMatchObject({ currentStep: 'failed', failureReason: 'repair_interrupted' });
@@ -915,6 +930,7 @@ describe('shared repair workflow', () => {
             return;
           }
           expect((await lanes.active(scope.runId))?.cap).toBe(2);
+          expect((await reopened.active(scope.runId))?.evidence.cause).toMatchObject({ diagnostics: [diagnostic] });
         } else if (otherDatabase) {
           const other = createOrchestrator(1,2,new DrizzleRepairLaneRepository(otherDatabase));
           await Promise.all([orchestrator.detectMerges(scope.tenant,true), other.detectMerges(scope.tenant,true)]);
@@ -1086,6 +1102,9 @@ describe('shared repair workflow', () => {
         expect(sql.prepare('SELECT decision, ci_lifetime_ordinal FROM repair_pr_observations ORDER BY observed_at').all()).toEqual([
           { decision: 'repair_queued', ci_lifetime_ordinal: 2 }, { decision: 'repair_budget_exhausted', ci_lifetime_ordinal: null }
         ]);
+        expect(diagnosticReads).toBe(2);
+        expect(sql.prepare('SELECT count(*) FROM repair_lanes').pluck().get()).toBe(1);
+        expect(JSON.stringify(sql.prepare('SELECT evidence_json FROM repair_pr_observations').all())).not.toContain(diagnostic.text);
         expect(await lanes.active(scope.runId)).toBeNull();
       }
       if (scenario === 'retry with one CI slot') expect(sql.prepare(

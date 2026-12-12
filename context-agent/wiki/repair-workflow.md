@@ -49,3 +49,23 @@
   It uses fresh session IDs in result filenames so a provider retry cannot reuse a prior file.
   The composed Codex wire test in `integration.spec.ts` proves separate role results and sessions,
   an exact verification receipt, and one new confirmed review gate on the same PR.
+
+## Failed GitHub Actions job evidence
+
+- Reconciliation enriches a production `ci_failure` observation only after seeing the open
+  gate and the exact published head, and does it outside the run mutation lock. GitHub check-run
+  and workflow-run database IDs come from the selected exact-commit checks. The observer's
+  optional read closes over the bound project credential. No name search or check-run REST
+  request: match the check-run ID in a complete attempt-specific listing and download via the
+  distinct Actions job ID. Search at most five attempts and two 100-job pages per attempt.
+- The optional candidate window is the earliest of six seconds, the unused part of the pass's
+  12-second enrichment allowance, and one second before the existing 30-second deadline.
+  Each call uses the time remaining; cached metadata and job listings live only in that observation.
+  Logs are captured one at a time with the shared 1 MiB bound. Only the job-log request opts into
+  captured ANSI; the extractor strips controls and redacts before it selects any text.
+- Admission can still lose the gate or stored-head race, be disabled, exhaust the budget, or be
+  deduplicated. Persist only an admitted lane's sanitized diagnostics (2 KiB per check and 8 KiB
+  per lane) in `repair_lanes.evidence_json`. Keep `repair_pr_observations` and Activity metadata-only.
+  Both roles get the stored snapshot as quoted untrusted data (24 KiB block including escaping).
+  Restart, retries, and later rounds do not fetch logs again; pre-diagnostics lane JSON is valid.
+  Missing Actions read access is an ordinary unavailable note, not a reason to grant permissions.

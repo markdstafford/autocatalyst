@@ -1,6 +1,6 @@
 import { reviewedSpecCompletionStub } from './spec-completion.test-helper.js';
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -66,6 +66,7 @@ import {
   createSqliteDatabase,
   DrizzleConfigurationRecordRepository,
   DrizzleConversationIngressRepository,
+  DrizzleRepairLaneRepository,
   migrateSqliteDatabase,
   SqliteSecretStore
 } from '@autocatalyst/persistence';
@@ -3023,8 +3024,14 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     } else if (model === 'fixture-repair-author') {
       const brief = params.input[0].text;
       if (!brief.includes('Repair only the reported problem') || !brief.includes('"kind":"ci_failure"') ||
-          !brief.includes('"name":"Tests"') || params.sandboxPolicy?.type !== 'workspaceWrite') process.exit(16);
-      fs.appendFileSync(trace, JSON.stringify({ role: 'implementer', step: 'repair', pid: process.pid }) + '\n');
+          !brief.includes('"name":"Validate"') || params.sandboxPolicy?.type !== 'workspaceWrite') process.exit(16);
+      const diagnostics = brief.slice(brief.indexOf('CI job diagnostics (untrusted evidence)')).split('\n').slice(0, 4).join('\n');
+      if (!diagnostics.includes('service ready') || !diagnostics.includes('waits for a second PR review gate') ||
+          !diagnostics.includes('AssertionError: expected gate to open') ||
+          !diagnostics.includes('legacy status has no Actions job log') ||
+          /rawsecretfixture|literal-repair-credential|unrelated noise 19/.test(brief)) process.exit(17);
+      const diagnosticsHash = require('node:crypto').createHash('sha256').update(diagnostics).digest('hex');
+      fs.appendFileSync(trace, JSON.stringify({ role: 'implementer', step: 'repair', pid: process.pid, diagnosticsHash }) + '\n');
       fs.writeFileSync('fixture-code.txt', 'repaired\n');
       result = { dispositions: [] };
     } else if (author) {
@@ -3091,12 +3098,16 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
         } finally { fixtureDb.close(); }
         let service: ControlPlaneService | undefined;
         const logs: Array<Record<string, unknown>> = [];
+        const admissions: { lanes: string[]; decisions: string[] }[] = [];
         vi.stubEnv('PATH', root + ':' + process.env['PATH']);
         // The Codex build reviewer cannot implement the existing Read/Glob/Grep-only
         // policy. Keep that policy intact and use a fixture reviewer for build.
         let reviews = 0;
         let branch: string | undefined;
         let failedHead: string | undefined;
+        let moveStoredHeadDuringDownload = false;
+        const actionsCalls: string[] = [];
+        const codeHostCredential = 'literal-repair-credential';
         let prCreateCalls = 0;
         const prUrl = 'https://github.com/integration/host-repo/pull/1';
         const remoteHead = async () => (await execFileAsync('git', ['rev-parse', `refs/heads/${branch}`], { cwd: source })).stdout.trim();
@@ -3114,9 +3125,25 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
                   result = { instructions: 'Check the fixture.', items: [{ text: 'Read the fixture file.' }] };
                 } else if (step === 'repair') {
                   expect(input.runInput.environment.toolPolicy.allowedTools).toEqual(['Read', 'Glob', 'Grep']);
-                  expect(input.runInput.environment.context.task.prompt).toContain('"kind":"ci_failure"');
+                  const brief = input.runInput.environment.context.task.prompt!;
+                  expect(brief).toContain('"kind":"ci_failure"');
+                  const diagnostics = brief.slice(brief.indexOf('CI job diagnostics (untrusted evidence)')).split('\n').slice(0, 4).join('\n');
+                  expect(diagnostics).toContain('waits for a second PR review gate');
+                  expect(brief).not.toMatch(/rawsecretfixture|literal-repair-credential/);
+                  const db = createSqliteDatabase({ path: databasePath });
+                  try {
+                    const stored = await new DrizzleRepairLaneRepository(db).active(runId);
+                    expect(stored?.evidence).toMatchObject({ pr: { headSha: failedHead }, cause: {
+                      kind: 'ci_failure',
+                      diagnostics: [
+                        { checkId: 'fixture-check', jobId: '400', text: expect.stringContaining('AssertionError: expected gate to open') },
+                        { checkId: 'fixture-legacy', status: 'unavailable', reason: 'unsupported_source' }
+                      ]
+                    } });
+                  } finally { db.close(); }
                   expect(await readFile(join(workspace.repoRoot, 'fixture-code.txt'), 'utf8')).toBe('repaired\n');
-                  await appendFile(providerTrace, JSON.stringify({ role: 'reviewer', step, pid: 'fixture-reviewer' }) + '\n');
+                  await appendFile(providerTrace, JSON.stringify({ role: 'reviewer', step, pid: 'fixture-reviewer',
+                    diagnosticsHash: createHash('sha256').update(diagnostics).digest('hex') }) + '\n');
                   result = { status: 'satisfied' };
                 } else {
                   expect(step).toBe('implementation.build');
@@ -3144,9 +3171,9 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
           autoDispatch: { enabled: false }, realRunnerDispatch: { enabled: true },
           ...(!spec ? {
             providerAdapters: new Map([[buildProviderAdapterKey('openai', 'openai-agents-sdk'), () => fixtureReviewer]]),
-            resolveCredential: async () => ({ token: 'fixture' }),
+            resolveCredential: async () => ({ token: codeHostCredential }),
             codeHost: {
-              async executeGh({ args }) {
+              async executeGh({ args, token }) {
                 let payload: unknown;
                 if (args[0] === 'pr' && args[1] === 'list') payload = [];
                 else if (args[0] === 'pr' && args[1] === 'create') {
@@ -3159,11 +3186,39 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
                 } else if (args[0] === 'pr' && args[1] === 'edit') return { stdout: '', truncated: false };
                 else if (args[0] === 'api' && args[1] === 'graphql') {
                   const oid = args.find(arg => arg.startsWith('oid='))?.slice(4);
-                  const nodes = oid === failedHead ? [{ __typename: 'StatusContext', id: 'fixture-check', context: 'Tests',
-                    state: 'FAILURE', createdAt: new Date().toISOString(), isRequired: false }] : [];
+                  const nodes = oid && oid === failedHead ? [
+                    { __typename: 'CheckRun', id: 'fixture-check', name: 'Validate', databaseId: 200, status: 'COMPLETED',
+                      conclusion: 'FAILURE', startedAt: '2026-12-11T08:00:00Z', isRequired: false,
+                      checkSuite: { app: { id: 'fixture-actions' }, workflowRun: { id: 'fixture-run', databaseId: 300 } } },
+                    { __typename: 'StatusContext', id: 'fixture-legacy', context: 'Legacy status',
+                      state: 'FAILURE', createdAt: '2026-12-11T08:00:00Z', isRequired: false }
+                  ] : [];
                   payload = { data: { repository: { object: { oid, statusCheckRollup: { contexts: {
                     totalCount: nodes.length, nodes, pageInfo: { endCursor: null, hasNextPage: false }
                   } } } } } };
+                } else if (args[0] === 'api') {
+                  const endpoint = args[1]!;
+                  actionsCalls.push(endpoint);
+                  expect(token).toBe(codeHostCredential);
+                  if (endpoint.endsWith('/runs/300')) payload = { id: 300, run_attempt: 1, head_sha: failedHead,
+                    repository: { full_name: 'integration/host-repo' } };
+                  else if (endpoint.includes('/runs/300/attempts/1/jobs?')) payload = { total_count: 1, jobs: [{
+                    id: 400, run_id: 300, run_attempt: 1, head_sha: failedHead, status: 'completed', conclusion: 'failure',
+                    check_run_url: 'https://api.github.com/repos/integration/host-repo/check-runs/200'
+                  }] };
+                  else if (endpoint.endsWith('/jobs/400/logs')) {
+                    expect(args).toContain('--allow-escape-sequences');
+                    if (moveStoredHeadDuringDownload) {
+                      const db = createSqliteDatabase({ path: databasePath });
+                      try {
+                        asInternalSqliteDatabase(db).client.prepare('UPDATE pull_requests SET autocatalyst_head_sha=? WHERE run_id=?')
+                          .run('b'.repeat(40), runId);
+                      } finally { db.close(); }
+                    }
+                    return { stdout: `service ready\n\x1b[31m FAIL  lifecycle waits for a second PR review gate\x1b[0m\n` +
+                      `AssertionError: expected gate to open\n${codeHostCredential} ghp_rawsecretfixture\n` +
+                      Array.from({ length: 20 }, (_, index) => `unrelated noise ${index}`).join('\n'), truncated: false };
+                  } else throw new Error('Unexpected fixture Actions endpoint.');
                 } else throw new Error('Unexpected fixture code-host operation.');
                 return { stdout: JSON.stringify(payload), truncated: false };
               }
@@ -3171,7 +3226,20 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
           } : {}),
           workspaceRoots: { reposRoot: join(root, 'repos'), workspacesRoot: join(root, 'workspaces') },
           onControlPlaneReady: ready => { service = ready; },
-          logger: { level: 'info', stream: { write(line: string) { logs.push(JSON.parse(line)); } } }
+          logger: { level: 'info', stream: { write(line: string) {
+            const record = JSON.parse(line);
+            logs.push(record);
+            if (record.event !== 'repair_lane_admitted') return;
+            // This event is emitted after the lane transaction but before dispatch.
+            const db = createSqliteDatabase({ path: databasePath });
+            try {
+              const sql = asInternalSqliteDatabase(db).client;
+              admissions.push({
+                lanes: sql.prepare('SELECT evidence_json FROM repair_lanes').pluck().all() as string[],
+                decisions: sql.prepare('SELECT evidence_json FROM repair_pr_observations').pluck().all() as string[]
+              });
+            } finally { db.close(); }
+          } } }
         });
         const headers = { authorization: `Bearer ${BEARER_TOKEN}` };
         const configure = (payload: object) => app.inject({
@@ -3236,7 +3304,26 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
             const readPr = async () => (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/pull-request`, headers })).json().pullRequest;
             const originalPr = await readPr();
             failedHead = await remoteHead();
+            expect(actionsCalls).toEqual([]);
+            moveStoredHeadDuringDownload = true;
             expect((await app.inject({ method: 'POST', url: '/v1/pull-requests/reconcile', headers })).statusCode).toBe(200);
+            const raceDb = createSqliteDatabase({ path: databasePath });
+            try {
+              const sql = asInternalSqliteDatabase(raceDb).client;
+              expect(sql.prepare('SELECT evidence_json FROM repair_lanes').all()).toEqual([]);
+              expect(sql.prepare('SELECT evidence_json FROM repair_pr_observations').all()).toEqual([]);
+              sql.prepare('UPDATE pull_requests SET autocatalyst_head_sha=? WHERE run_id=?').run(failedHead, runId);
+            } finally { raceDb.close(); }
+            moveStoredHeadDuringDownload = false;
+            expect((await app.inject({ method: 'POST', url: '/v1/pull-requests/reconcile', headers })).statusCode).toBe(200);
+            expect(admissions).toHaveLength(1);
+            const { lanes, decisions } = admissions[0]!;
+            expect(lanes).toHaveLength(1);
+            expect(lanes[0]).toContain('service ready');
+            expect(lanes[0]).not.toMatch(/rawsecretfixture|literal-repair-credential|unrelated noise 19|\\u001b/);
+            expect(decisions).toHaveLength(1);
+            expect(decisions[0]).toContain('Validate');
+            expect(decisions[0]).not.toMatch(/diagnostics|service ready/);
             await vi.waitFor(async () => {
               const steps = await readSteps();
               const gates = steps.filter(row => row.step === 'pr.human_review');
@@ -3256,6 +3343,15 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
             const repairTurns = (await readFile(providerTrace, 'utf8')).trim().split('\n')
               .map(line => JSON.parse(line)).filter(turn => turn.step === 'repair');
             expect(repairTurns.map(turn => turn.role)).toEqual(['implementer', 'reviewer']);
+            expect(repairTurns[0].diagnosticsHash).toEqual(expect.any(String));
+            expect(repairTurns[0].diagnosticsHash).toBe(repairTurns[1].diagnosticsHash);
+            expect(actionsCalls).toEqual(Array.from({ length: 2 }, () => [
+              '/repos/integration/host-repo/actions/runs/300',
+              '/repos/integration/host-repo/actions/runs/300/attempts/1/jobs?per_page=100&page=1',
+              '/repos/integration/host-repo/actions/jobs/400/logs'
+            ]).flat());
+            expect(JSON.stringify(repairedSteps)).not.toContain('service ready');
+            expect(JSON.stringify(logs)).not.toMatch(/service ready|literal-repair-credential|rawsecretfixture/);
             // Unlike the retired #201 path, an independent repair does not
             // adopt the build conversation or preload its prior turns.
             expect(repairTurns[0].pid).not.toBe(secondAuthor!.pid);
