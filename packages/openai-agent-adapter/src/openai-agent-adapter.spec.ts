@@ -2498,9 +2498,12 @@ describe('OpenAI completion boundary diagnostics', () => {
       { id: 'msg_verdict', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: fault === 'sdk_output' ? `invalid JSON ${FAKE_SECRET}` : JSON.stringify(verdict) }] }
     ]), { status: 200, headers: { 'content-type': 'text/event-stream' } })) };
     const profile = makeProfile({ endpoint: { baseUrl: 'https://offline.invalid/v1' } });
+    const submitting = vi.fn();
+    const base = makeSessionInput('two_roots', { repoRoot, scratchRoot });
     const adapter = createOpenAIAgentAdapter({ sandboxWorkspaceBaseDir: path.join(tmp, 'sbx'),
       logger: { info: () => undefined, warn: (_event, fields) => logs.push(fields as Record<string, unknown>), error: (_event, fields) => logs.push(fields as Record<string, unknown>) } });
-    const input: AgentProviderSessionInput = { ...makeSessionInput('two_roots', { repoRoot, scratchRoot }), profile,
+    const input: AgentProviderSessionInput = { ...base, profile,
+      runInput: { ...base.runInput, nativeConversation: { mode: 'fresh_only', verifiedNonPersistence: false, submitting } },
       connection: { profile, credentialResolved: true, createFetchTransport: () => transport, createProcessLaunchConfig: () => { throw new Error('unused'); } },
       telemetryContext: { runId: 'run_1', step: 'implementation.build', role: 'reviewer' },
       // Explicitly choose strict output for the SDK-parser case; build reviewers use final-output capture.
@@ -2512,6 +2515,7 @@ describe('OpenAI completion boundary diagnostics', () => {
     const seen: RunnerEvent[] = [];
     try {
       session = await adapter.startSession(input);
+      expect(submitting).not.toHaveBeenCalled();
       const consume = async () => { for await (const event of session!.events) seen.push(event); };
       if (fault !== 'sdk_output') {
         await consume();
@@ -2528,6 +2532,8 @@ describe('OpenAI completion boundary diagnostics', () => {
         await expect(readFile(path.join(scratchRoot, 'review.json'), 'utf8')).rejects.toThrow();
       }
       expect(transport.fetch).toHaveBeenCalledOnce();
+      expect(submitting).toHaveBeenCalledOnce();
+      expect(submitting.mock.invocationCallOrder[0]!).toBeLessThan(vi.mocked(transport.fetch).mock.invocationCallOrder[0]!);
       expect(JSON.stringify(logs)).not.toContain(FAKE_SECRET);
       expect(JSON.stringify(logs)).not.toContain(FAKE_PROMPT);
     } finally { await session?.close?.(); await rm(tmp, { recursive: true, force: true }); }

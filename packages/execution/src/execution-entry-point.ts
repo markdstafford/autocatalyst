@@ -51,6 +51,8 @@ export interface ExecutionEntryPointInput {
   readonly transportRetry?: number;
   readonly attemptId?: string;
   readonly freshHandoff?: string;
+  /** The reviewed lease owns continuity. With no lease, use only the durable handoff, never scratch memory. */
+  readonly reviewedHistoryOnly?: boolean;
   readonly onAttemptLaunch?: import('./runner.js').RunnerRunInput['onAttemptLaunch'];
   readonly nativeConversation?: import('./native-conversation.js').NativeConversationTurn;
   readonly prepareConversation?: (environment: MaterializedExecutionEnvironment,
@@ -189,7 +191,7 @@ async function* executeAttempt(
 
   const nativeConversation = input.prepareConversation ? await input.prepareConversation(environment) : input.nativeConversation;
   signal?.throwIfAborted();
-  const freshHandoff = (input.prepareConversation && nativeConversation === undefined) ||
+  const freshHandoff = (input.prepareConversation && nativeConversation === undefined && !input.reviewedHistoryOnly) ||
     (nativeConversation?.mode === 'retained' && nativeConversation.resumeId) ||
     (nativeConversation?.mode === 'in_memory' && nativeConversation.resource) ? undefined : input.freshHandoff;
   const runnerEnvironment = freshHandoff ? {
@@ -205,7 +207,8 @@ async function* executeAttempt(
     ...(onAttemptLaunch ? { onAttemptLaunch } : {}),
     ...(input.correlationId !== undefined ? { correlationId: input.correlationId } : {}),
     ...(resolvedCapture !== undefined ? { structuredResultCapture: resolvedCapture } : {}),
-    ...(input.modelMemory !== undefined ? { modelMemory: input.modelMemory } : {})
+    ...(input.reviewedHistoryOnly ? { disableModelMemory: true } :
+      input.modelMemory !== undefined ? { modelMemory: input.modelMemory } : {})
   };
   let streamError: unknown = undefined;
   let closeProtocolError: RunnerProtocolError | undefined;

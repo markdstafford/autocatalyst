@@ -12,6 +12,7 @@ import type {
   Principal
 } from '@autocatalyst/api-contract';
 import type { RunWorkInput, RunWorkResult } from './orchestrator.js';
+import type { BuildHandoffOccurrence } from './implementation-summary.js';
 
 export const reviewedRoleDispatcherContractVersion = 'reviewed-role-dispatcher.v1' as const;
 
@@ -56,6 +57,13 @@ export interface RunRoleWorkInput extends RunWorkInput {
     readonly stillOwns?: () => Promise<boolean>;
   };
   readonly specReview?: SpecReviewSessionInput;
+  /** Set only by the normal build owner, never inferred from the producing step name. */
+  readonly normalBuildConversation?: {
+    readonly forceFresh: boolean;
+    readonly occurrences: readonly BuildHandoffOccurrence[];
+    /** Existing optional round evidence, restricted to this normal build history. */
+    readonly handoffRounds: readonly ConvergenceRoundRecord[];
+  };
   /** Host-only: the spec engine settles live author custody after validating and storing the candidate. */
   readonly deferSpecAuthorConversation?: (settle: (acceptedPath?: string) => Promise<void>) => void;
   readonly ciRepair?: RepairTurnEvidence;

@@ -16,7 +16,7 @@ import type { StoredTestingGuide, TestingGuideRepository } from './domain-reposi
 import { ArchivedRunRecoveryError, RunTransitionConflictError } from './domain-repositories.js';
 import { workflowOwnedSteps } from './run-transition.js';
 import { StaleDispatchError, type CommitDispatchResult } from './dispatch-result-commits.js';
-import { convergenceCheckpointSchema, projectIssueMetadata } from '@autocatalyst/api-contract';
+import { convergenceCheckpointSchema, projectIssueMetadata, type ConvergenceCheckpoint } from '@autocatalyst/api-contract';
 import { randomUUID } from 'node:crypto';
 import { findCurrentRepair, type RepairDecision, type RepairMove, type RepairRepository } from './pr-ci-repair.js';
 import { repairIntegrationStep, repairOccurrence, repairReturn, type RepairAttempt, type RepairLaneStore,
@@ -88,7 +88,8 @@ import { pinDeclaration, priorOccurrence, repairHandoff, verificationCheckpoint,
   verificationSatisfied, verificationSlot, unstartedPhases, type VerificationCheckpoint, type VerificationExecutionPort,
   type VerificationRepairHandoff } from './run-verification.js';
 import { fullGitSha, initialPullRequestBase, publicationAttestation, publicationEpoch, resolveIntegrationBinding, resolvePublicationBinding, resolvePublicationProject, type PublicationGitPort } from './pr-publication.js';
-import { buildCumulativeImplementationSummary, buildImplementationSummaryRoundInputs } from './implementation-summary.js';
+import { buildCumulativeImplementationSummary, buildImplementationSummaryRoundInputs, hasFreshBuildIntent,
+  normalBuildHistory, publicBuildCheckpoint, readBuildHandoffOccurrence } from './implementation-summary.js';
 import {
   detectPullRequestMerges,
   refreshPullRequest,
@@ -293,6 +294,7 @@ export interface ReplyToRunInput {
 
 export interface ReplyToRunResult extends OrchestratedRunResult {
   readonly classification: RunReplyClassification;
+  readonly nextBuildConversation?: 'fresh';
 }
 
 // --- Orchestrator interface ---
@@ -392,6 +394,7 @@ export interface DefaultOrchestratorOptions {
   readonly docs?: DocsDependencies;
   readonly testResults?: TestResultRepository;
   readonly convergenceEngine?: ConvergenceEngine;
+  readonly canCommitFreshBuildConversation?: (scope: { readonly tenant: string; readonly runId: string }) => boolean;
   readonly autoDispatch?: AutoDispatchOptions;
   readonly pullRequestOpenDependencies?: PullRequestOpenWiringDependencies;
 }
@@ -469,6 +472,7 @@ export class DefaultOrchestrator implements Orchestrator {
   readonly #testingGuides: TestingGuideRepository | undefined;
   readonly #testResults: TestResultRepository | undefined;
   readonly #convergenceEngine: ConvergenceEngine | undefined;
+  readonly #canCommitFreshBuildConversation: DefaultOrchestratorOptions['canCommitFreshBuildConversation'];
   readonly #repairEpoch = randomUUID();
   readonly #laneEpoch = `${process.pid}:${randomUUID()}`;
   readonly #repairWakeups = new Set<string>();
@@ -487,6 +491,7 @@ export class DefaultOrchestrator implements Orchestrator {
     this.#events = options.events;
     this.#dispatchQueue = options.dispatchQueue;
     this.#verification = options.verification;
+    this.#canCommitFreshBuildConversation = options.canCommitFreshBuildConversation;
     this.#unitOfWork = options.unitOfWork;
     this.#autoDispatchEnabled = options.autoDispatch?.enabled !== false;
     this.#clock = options.clock;
@@ -551,7 +556,7 @@ export class DefaultOrchestrator implements Orchestrator {
 
     await this.#publishRunStart(state);
 
-    return { run: state.run, runStep: { ...state.runStep, checkpointResult: publicSpecCheckpoint(state.runStep.checkpointResult) } };
+    return { run: state.run, runStep: { ...state.runStep, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(state.runStep.checkpointResult)) } };
   }
 
   async createConversationWithFirstRun(
@@ -685,7 +690,7 @@ export class DefaultOrchestrator implements Orchestrator {
         const result = await this.#applyDirectiveUnderLock(directive, source, decision, docsTransition);
         // The next dispatch needs its persisted checkpoint, including a private spec answer.
         await admit(result);
-        return { ...result, runStep: { ...result.runStep, checkpointResult: publicSpecCheckpoint(result.runStep.checkpointResult) } };
+        return { ...result, runStep: { ...result.runStep, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(result.runStep.checkpointResult)) } };
       }, admit);
     } finally {
       if (this.#runMutationTails.get(key) === tail) this.#runMutationTails.delete(key);
@@ -1237,7 +1242,7 @@ export class DefaultOrchestrator implements Orchestrator {
           const current = await this.#runs.findById(run.id);
           const step = current === null ? null : await this.#openRunStep(current);
           if (current !== null && step !== null) {
-            result = { run: current, runStep: { ...step, checkpointResult: publicSpecCheckpoint(step.checkpointResult) } };
+            result = { run: current, runStep: { ...step, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(step.checkpointResult)) } };
           } else failure = new OrchestratorError('conflict', 'Dispatch source changed.');
         } else {
           failure = error;
@@ -1519,6 +1524,41 @@ export class DefaultOrchestrator implements Orchestrator {
         : undefined;
       const reviewerHistory = collectBuildReviewerHistory(runStep, runSteps.filter(step => !repairOutcomes.has(step.id)),
         finalHumanGuideGateRevisions);
+      let priorCheckpoint: { stepId: string; checkpoint: ConvergenceCheckpoint } | undefined;
+      for (const prior of [...runSteps].reverse()) {
+        if (prior.id === runStep.id || prior.step !== 'implementation.build') continue;
+        const parsed = convergenceCheckpointSchema.safeParse(prior.checkpointResult);
+        if (parsed.success) {
+          priorCheckpoint = { stepId: prior.id, checkpoint: parsed.data };
+          break;
+        }
+      }
+      let readNormalBuildConversation: import('./convergence-engine.js').ConvergenceEngineInput['readNormalBuildConversation'];
+      const repository = this.#runSteps;
+      if (source.runStep && repository && runStep.step === 'implementation.build' &&
+          !claimed && !repairOccurrence(runStep) && !repairOutcomes.has(runStep.id)) {
+        const history = normalBuildHistory(runStep, runSteps, repairs, input.tenant);
+        const earlier = history.flatMap(step => readBuildHandoffOccurrence(step, false) ?? []);
+        // The existing reviewer checkpoint can predate the latest plan or belong to repair.
+        const handoffRounds = priorCheckpoint && history.some(step => step.id === priorCheckpoint.stepId)
+          ? priorCheckpoint.checkpoint.rounds : [];
+        let forceFresh = hasFreshBuildIntent(runStep.checkpointResult);
+        let sawCurrentWork = false;
+        readNormalBuildConversation = async () => {
+          const snapshot = await repository.findById(runStep.id).catch(() => null);
+          const index = runStep.occurrence.index;
+          if (!snapshot || snapshot.runId !== run.id || snapshot.step !== runStep.step || snapshot.occurrence.index !== index) {
+            // An unreadable re-read must not invent earlier work on a first build.
+            if (!sawCurrentWork) sawCurrentWork = readBuildHandoffOccurrence(runStep, true) !== undefined;
+            return { forceFresh, handoffRounds, occurrences: sawCurrentWork ? [...earlier, { index, unavailable: true }] : earlier };
+          }
+          // The successful round checkpoint replaces the initial intent; failed writes do not consume it.
+          forceFresh = hasFreshBuildIntent(snapshot.checkpointResult);
+          const current = readBuildHandoffOccurrence(snapshot, true);
+          sawCurrentWork ||= current !== undefined;
+          return { forceFresh, handoffRounds, occurrences: current ? [...earlier, current] : earlier };
+        };
+      }
       const result = await convergenceEngine.run({
         runId: input.runId,
         run,
@@ -1531,15 +1571,9 @@ export class DefaultOrchestrator implements Orchestrator {
         stillOwns: () => this.#dispatchSourceMatches(source),
         resumedReviewerFeedbackIds: [...reviewerHistory.resumed],
         revisionReviewerFindings: reviewerHistory.revisionFindings,
+        ...(readNormalBuildConversation ? { readNormalBuildConversation } : {}),
         ...(reviewerHistory.settlementCheckpoint ? { retryRevisionSettlement: reviewerHistory.settlementCheckpoint } : {}),
-        ...(() => {
-          for (const prior of [...runSteps].reverse()) {
-            if (prior.id === runStep.id || prior.step !== 'implementation.build') continue;
-            const parsed = convergenceCheckpointSchema.safeParse(prior.checkpointResult);
-            if (parsed.success) return { priorCheckpoint: parsed.data };
-          }
-          return {};
-        })(),
+        ...(priorCheckpoint ? { priorCheckpoint: priorCheckpoint.checkpoint } : {}),
         ...(resolvedWorkspace !== undefined ? { workspace: resolvedWorkspace } : {}),
         ...(humanGuidance ? { humanGuidance } : {}),
         ...(recoveryDiagnostics ? { recoveryDiagnostics } : {}),
@@ -4047,6 +4081,16 @@ export class DefaultOrchestrator implements Orchestrator {
       }
       throw error;
     }
+    let forceFresh = false;
+    if (this.#canCommitFreshBuildConversation && !repairOccurrence(pause.runStep)) {
+      try {
+        const lane = await this.#pullRequestOpenDependencies?.repairLane?.store.active(input.runId);
+        const workflow = await this.#requireWorkflow({ kind: 'existing_run', run: input.run });
+        if (!lane && workflow.transitions['implementation.awaiting_input']?.advance === 'implementation.build') {
+          forceFresh = this.#canCommitFreshBuildConversation({ tenant: input.tenant, runId: input.runId });
+        }
+      } catch { /* An unavailable inspection makes no promise. */ }
+    }
     const moved = await apply({
       runId: input.runId,
       tenant: input.tenant,
@@ -4056,10 +4100,12 @@ export class DefaultOrchestrator implements Orchestrator {
       checkpointResult: { ...pause.checkpoint, pause: { ...pause.checkpoint.pause, humanGuidance: input.request.body } },
       destinationCheckpointResult: {
         resumedFromAwaitingInputStepId: pause.runStep.id,
-        humanGuidance: input.request.body
+        humanGuidance: input.request.body,
+        ...(forceFresh ? { firstBuildConversation: 'fresh' } : {})
       }
     }, { run: input.run, runStep: pause.runStep });
-    return { ...moved, classification: { directive: 'advance', pauseKind: 'convergence_escalation' } };
+    return { ...moved, classification: { directive: 'advance', pauseKind: 'convergence_escalation' },
+      ...(forceFresh && moved.runStep.step === 'implementation.build' ? { nextBuildConversation: 'fresh' } : {}) };
   }
 
   #shouldAutoDispatch(run: Run): boolean {

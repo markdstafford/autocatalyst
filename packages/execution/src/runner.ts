@@ -35,6 +35,7 @@ export interface RunnerRunInput {
   readonly correlationId?: string;
   readonly structuredResultCapture?: StructuredAgentResultCapture;
   readonly modelMemory?: AgentModelMemoryContinuity;
+  readonly disableModelMemory?: boolean;
   readonly nativeConversation?: NativeConversationTurn;
   readonly onAttemptLaunch?: (launch: Pick<RunnerSessionMetadata, 'model' | 'inferenceSettings' | 'startedAt'>) => void;
 }

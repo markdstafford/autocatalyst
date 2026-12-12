@@ -6,10 +6,36 @@ import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import { claudeAgentAdapterId, claudeSubscriptionAdapterId } from '@autocatalyst/claude-agent-adapter';
 import type { MaterializedExecutionEnvironment, ResolvedAgentRunnerProfile } from '@autocatalyst/execution';
-import { allowsRetention, createFreshConversationResolver, reviewedScopeDigest, reviewedWorkspaceProof, type RetentionBuild } from './reviewed-conversation.js';
+import { allowsRetention, canCommitFreshBuildConversation, createFreshConversationResolver, reviewedScopeDigest, reviewedWorkspaceProof, type RetentionBuild } from './reviewed-conversation.js';
+import { ReviewedLiveConversations } from './reviewed-live-conversations.js';
+import { createHash } from 'node:crypto';
 
 const exec = promisify(execFile);
 describe('reviewed conversation admission', () => {
+  it('inspects only the same tenant, run and role without opening or verifying a lease', () => {
+    const live = new ReviewedLiveConversations();
+    const tenant = 'tenant-a';
+    const runId = 'run-a';
+    const key = (role: string) => createHash('sha256').update(JSON.stringify([tenant, runId, 'implementation.build', role])).digest('hex');
+    const verifyWorkspace = vi.fn(async () => true);
+    const open = (role: string) => live.open({ key: key(role), run: runId, generation: 'workspace',
+      compatibility: 'scope', verifyLaunch: verifyWorkspace, verifyWorkspace });
+    try {
+      open('reviewer');
+      expect(canCommitFreshBuildConversation(live, { tenant, runId })).toBe(true);
+      const implementer = open('implementer');
+      expect(canCommitFreshBuildConversation(live, { tenant, runId })).toBe(false);
+      expect(canCommitFreshBuildConversation(live, { tenant: 'tenant-b', runId })).toBe(true);
+      expect(canCommitFreshBuildConversation(live, { tenant, runId: 'run-b' })).toBe(true);
+      const resource = { close: vi.fn() };
+      implementer.turn!.ready(resource);
+      implementer.finish!(true);
+      expect(canCommitFreshBuildConversation(live, { tenant, runId })).toBe(false);
+      expect(verifyWorkspace).not.toHaveBeenCalled();
+      expect(resource.close).not.toHaveBeenCalled();
+      expect(open('implementer').turn?.resource).toBe(resource);
+    } finally { live.close(); }
+  });
   it('uses the verified fresh option only for the exact resolved Claude launch build', async () => {
     const subscriptionBuild = 'subscription:0.3.177:2.1.328:darwin:arm64';
     const env = { PATH: '/fixture/bin' };

@@ -946,7 +946,7 @@ async function materializeWorkspaceForOpenAILocalSandbox(
 // Transport bridge: ProviderFetchTransport -> WHATWG fetch for the OpenAI client
 // ---------------------------------------------------------------------------
 
-function bridgeTransportToFetch(transport: ProviderFetchTransport): typeof fetch {
+function bridgeTransportToFetch(transport: ProviderFetchTransport, submitting?: () => void): typeof fetch {
   const bridged = async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
     let resolvedUrl: string;
     let method: string;
@@ -978,6 +978,7 @@ function bridgeTransportToFetch(transport: ProviderFetchTransport): typeof fetch
       headers,
       ...(body !== undefined && body !== null ? { body } : {})
     };
+    if (submitting && method.toUpperCase() === 'POST' && /\/responses(?:\?|$)/u.test(resolvedUrl)) submitting();
     return transport.fetch(request);
   };
   return bridged as unknown as typeof fetch;
@@ -1452,10 +1453,11 @@ export function createOpenAIAgentAdapter(
       try {
       const endpoint = input.profile.endpoint as { baseUrl?: string; proxyMode?: string };
       const proxyModeRequired = endpoint.proxyMode === 'required';
+      const conversation = input.runInput.nativeConversation;
       const openAIClient = new OpenAI({
         apiKey: 'sk-autocatalyst-transport-bound',
         ...(!proxyModeRequired && isNonEmptyString(endpoint.baseUrl) ? { baseURL: endpoint.baseUrl } : {}),
-        fetch: bridgeTransportToFetch(transport)
+        fetch: bridgeTransportToFetch(transport, conversation?.mode === 'fresh_only' ? conversation.submitting : undefined)
       });
       // OpenAIProvider's `openAIClient` is typed via its own (import-mode)
       // resolution of `openai`; under NodeNext that is nominally distinct from

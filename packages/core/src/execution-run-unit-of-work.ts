@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as retryDelay } from 'node:timers/promises';
-import type { ExecutionContext, IssueCommentContext, JsonValue, Principal } from '@autocatalyst/api-contract';
+import type { ExecutionContext, IssueCommentContext, JsonValue, Principal, SessionUsage } from '@autocatalyst/api-contract';
 import {
   abortable,
   RunnerProtocolError,
@@ -54,8 +54,9 @@ export interface SessionRetryPolicyOptions {
 export interface ReviewedAttemptPort {
   prepare(input: { attemptId: string; fallback: boolean; fallbackFrom?: string; environment: MaterializedExecutionEnvironment; profile?: ResolvedAgentRunnerProfile }): Promise<NativeConversationTurn | undefined>;
   launched?(attemptId: string, launch: Pick<RunnerSessionMetadata, 'model' | 'inferenceSettings' | 'startedAt'> & { issueCommentContext?: IssueCommentContext }): void;
-  finish(input: { attemptId: string; accepted: boolean; checkpoint?: JsonValue; beforeLaunch?: boolean; refusal?: NativeResumeRefusalReason; signal?: AbortSignal }): Promise<void>;
+  finish(input: { attemptId: string; accepted: boolean; checkpoint?: JsonValue; beforeLaunch?: boolean; usage?: SessionUsage; refusal?: NativeResumeRefusalReason; signal?: AbortSignal }): Promise<void>;
   freshHandoff?: string;
+  reviewedHistoryOnly?: boolean;
 }
 
 export interface ExecutionRunUnitOfWorkOptions {
@@ -350,8 +351,9 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
       let attemptId: string | undefined;
       const freshOnly = guideAuthor || docsUpdate || repair || input.run.currentStep === 'pr.finalize';
       let nativeMode: NativeConversationTurn['mode'] | undefined;
-      const finish = async (accepted: boolean, checkpoint?: JsonValue, beforeLaunch?: boolean, refusal?: NativeResumeRefusalReason) => {
+      const finish = async (accepted: boolean, checkpoint?: JsonValue, beforeLaunch?: boolean, refusal?: NativeResumeRefusalReason, usage?: SessionUsage) => {
         if (attemptId && reviewed) await reviewed.finish({ attemptId, accepted: accepted && !signal?.aborted,
+          ...(accepted && usage !== undefined && !signal?.aborted ? { usage } : {}),
           ...(signal ? { signal } : {}),
           ...(checkpoint !== undefined ? { checkpoint } : {}), ...(beforeLaunch ? { beforeLaunch } : {}), ...(refusal ? { refusal } : {}) }).catch(() => undefined);
       };
@@ -367,6 +369,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
           ...(id ? { attemptId: id } : {}),
           ...(reviewed && id ? {
             ...(reviewed.freshHandoff ? { freshHandoff: reviewed.freshHandoff } : {}),
+            ...(reviewed.reviewedHistoryOnly ? { reviewedHistoryOnly: true } : {}),
             onAttemptLaunch: launch => reviewed.launched?.(id, { ...launch, ...issueEvidence }),
             prepareConversation: async (environment: MaterializedExecutionEnvironment, profile?: ResolvedAgentRunnerProfile) => {
               const native = await reviewed.prepare({ attemptId: id, fallback, ...(fallbackFrom ? { fallbackFrom } : {}), environment, ...(profile ? { profile } : {}) });
@@ -494,7 +497,8 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
               ...(meta.toolCallCount !== undefined ? { toolCallCount: meta.toolCallCount } : {})
             }
           );
-          await finish(outcome === 'succeeded' && consumeResult.workResult.directive === 'advance', consumeResult.checkpointResult);
+          await finish(outcome === 'succeeded' && consumeResult.workResult.directive === 'advance', consumeResult.checkpointResult,
+            undefined, undefined, session.usage ?? undefined);
           if (privateSpecResult || reviewed || repair) return { ...consumeResult, sessionId: session.id,
             modelPrincipal: { id: `${meta.model.provider}:${meta.model.model}`, kind: 'model', tenantId: input.tenant } };
         } catch (recordError) {

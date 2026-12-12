@@ -866,6 +866,7 @@ describe('ControlPlaneClient.replyToRun', () => {
       body: JSON.stringify({ kind: 'approve', body: 'Looks good.' })
     }));
     expect(response.classification).toEqual({ directive: 'advance', target: 'artifact' });
+    expect(response).not.toHaveProperty('nextBuildConversation');
   });
 
   it('validates reply requests before sending', async () => {
@@ -889,13 +890,15 @@ describe('ControlPlaneClient.replyToRun', () => {
   it('parses guidance reply responses', async () => {
     const fetch = vi.fn(async () => new Response(JSON.stringify({
       run: replyRun,
-      classification: { directive: 'advance', pauseKind: 'convergence_escalation' }
+      classification: { directive: 'advance', pauseKind: 'convergence_escalation' },
+      nextBuildConversation: 'fresh'
     }), { status: 200, headers: { 'content-type': 'application/json' } }));
     const client = createControlPlaneClient({ baseUrl: 'https://api.test', bearerToken: 'token', fetch });
 
     const response = await client.replyToRun('run_1', { kind: 'guidance', body: 'Use A.' });
 
     expect(response.classification).toMatchObject({ directive: 'advance', pauseKind: 'convergence_escalation' });
+    expect(response.nextBuildConversation).toBe('fresh');
   });
 
   it('rejects invalid reply responses', async () => {

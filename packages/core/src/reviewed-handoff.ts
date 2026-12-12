@@ -1,7 +1,9 @@
+import type { BuildHandoffOccurrence } from './implementation-summary.js';
+
 /** Optional evidence is assembled after the required prompt, never from native history. */
 export interface HandoffEvidence {
   readonly id: string;
-  readonly kind: 'finding' | 'disposition' | 'revision' | 'decision' | 'validation';
+  readonly kind: 'finding' | 'disposition' | 'build_summary' | 'revision' | 'decision' | 'validation';
   readonly feedbackId?: string;
   readonly current: boolean;
   /** Durable occurrence or evidence order, not wall clock. */
@@ -11,7 +13,31 @@ export interface HandoffEvidence {
 }
 
 const compare = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
-const priorities = { finding: 0, disposition: 0, revision: 1, decision: 2, validation: 3 };
+const priorities = { finding: 0, disposition: 0, build_summary: 1, revision: 2, decision: 3, validation: 4 };
+
+export function buildHandoffEvidence(occurrences: readonly BuildHandoffOccurrence[]): HandoffEvidence[] {
+  const evidence = occurrences.flatMap(({ index, summary }): HandoffEvidence[] => {
+    if (!summary) return [];
+    const fields = (label: string, values: readonly string[]) => values
+      .filter(value => value.trim()).map(value => `  ${label}: ${value}`);
+    return [{
+      id: `build-${index}`, kind: 'build_summary', current: false, order: index,
+      text: [
+        `Build occurrence ${index} (historical; not proof of the current tree)`,
+        ...fields('Recorded decisions and changes', [summary.cumulativeSummary]),
+        ...fields('Recorded non-goal', summary.nonGoals),
+        ...fields('Changed paths', summary.changedFiles),
+        ...fields('Historical validation', summary.validationSummary),
+        ...fields('Follow-up', summary.followUps)
+      ].join('\n')
+    }];
+  });
+  if (occurrences.some(occurrence => occurrence.unavailable)) {
+    evidence.push({ id: 'build-history-unavailable', kind: 'build_summary', current: false, order: -1,
+      availability: 'unavailable', text: 'Some prior build work could not be summarized.' });
+  }
+  return evidence;
+}
 
 export function redactReviewedEvidence(text: string): string {
   return text.replace(/\p{Cc}/gu, character => character === '\n' || character === '\t' ? character : ' ')

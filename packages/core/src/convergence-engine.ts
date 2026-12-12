@@ -218,6 +218,10 @@ export interface ConvergenceEngineInput {
   readonly readRepairDiff?: (candidateSha: string) => Promise<string>;
   readonly commitRepairRound?: (round: number) => ReturnType<RunWorkspaceGitPort['commitFiles']>;
   readonly ciRepair?: import('./reviewed-role-dispatcher.js').RepairTurnEvidence;
+  /** Read the durable handoff immediately before each normal implementer dispatch. */
+  readonly readNormalBuildConversation?: () => Promise<NonNullable<
+    import('./reviewed-role-dispatcher.js').RunRoleWorkInput['normalBuildConversation']
+  >>;
   readonly priorCheckpoint?: ConvergenceCheckpoint;
   /** Host-derived settlement evidence from answered build escalation pauses, not prompt history. */
   readonly resumedReviewerFeedbackIds?: readonly string[];
@@ -380,11 +384,18 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
 
       if (input.stillOwns && !await input.stillOwns()) throw new Error('repair_claim_retired');
       if (input.signal?.aborted) return cancelledConvergence;
+      const normalBuildConversation = await input.readNormalBuildConversation?.();
+      if (input.signal?.aborted) return cancelledConvergence;
       const implDispatch: ReviewedRoleDispatchResult = await options.dispatcher.runRole({
         runId: input.runId,
         run: input.run,
         tenant: input.tenant,
         role: 'implementer',
+        ...(normalBuildConversation ? {
+          normalBuildConversation: { ...normalBuildConversation, handoffRounds: [...normalBuildConversation.handoffRounds, ...rounds] },
+          reviewedOccurrence: { id: input.runStep.id, workflow: input.workflow,
+            ...(input.stillOwns ? { stillOwns: input.stillOwns } : {}) }
+        } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
         ...(input.ciRepair !== undefined ? { ciRepair: input.ciRepair } : {}),
         ...(repairEvidence ? { repair: repairEvidence } : {}),

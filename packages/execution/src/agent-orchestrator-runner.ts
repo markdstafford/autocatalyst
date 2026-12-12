@@ -128,13 +128,14 @@ export function createAgentOrchestratorRunner(options: CreateAgentOrchestratorRu
               }
             })
       });
-      const scopedModelMemory = coldSpecReviewer || input.environment.context.run.currentStep === 'pr.finalize' ? undefined : input.modelMemory?.forProvider?.({
+      const { modelMemory, ...withoutModelMemory } = input;
+      const scopedModelMemory = input.disableModelMemory || coldSpecReviewer || input.environment.context.run.currentStep === 'pr.finalize' ? undefined : modelMemory?.forProvider?.({
         providerKind: profile.providerKind,
         adapterId: profile.adapterId,
         profileName: profile.profileName
-      }) ?? input.modelMemory ?? defaultModelMemory();
-      const sessionRunInput =
-        scopedModelMemory !== undefined && scopedModelMemory !== input.modelMemory
+      }) ?? modelMemory ?? defaultModelMemory();
+      const sessionRunInput = input.disableModelMemory ? withoutModelMemory :
+        scopedModelMemory !== undefined && scopedModelMemory !== modelMemory
           ? { ...input, modelMemory: scopedModelMemory }
           : input;
 

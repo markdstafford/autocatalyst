@@ -69,6 +69,68 @@ The opt-in `reviewed-live-conversations.live.spec.ts` uses the production review
 
 **Open verification:** The historic #157/#164 Codex fallback was not reproduced against the actual signed-in provider. The deterministic fixture identifies its intentionally closed child's refusal, not the historical trigger. A full signed-in Autocatalyst run with disposable issue/PR, both providers, a real pause longer than one hour, an actual pre-submit outage, and repair/usage evidence still needs an authorized host. No provider inference or real PR operations were used for the #212 implementation validation.
 
+### Normal build rotation and durable handoff (#251)
+
+- Only the ordinary workflow owner marks an implementer turn as normal build work. An accepted
+  idle lease rotates on the next otherwise compatible normal admission at an exact request size
+  or proven range minimum of at least 150,000 input tokens. The lease is not closed early: the
+  legacy repair owner can still adopt it, and repair settlement clears the size decision. A
+  smaller later request does not hide qualifying evidence. Session totals, pricing estimates,
+  and hints cannot trigger rotation. No retention entry was added.
+- Read `reviewed_conversation_reuse` by attempt ID: `input_evaluated` logs `inputEvidence` and
+  `rotateNext` only after accepted live settlement; selection with `input_budget` repeats the
+  evidence class. `fresh_submitted` and `resume_submitted` come from native prompt boundaries,
+  not the queue or the guidance reply. `no_prior` is not restart evidence.
+- Normal guidance can return `nextBuildConversation: "fresh"` after committing the destination
+  checkpoint's private `firstBuildConversation` intent. It is not a reservation or a submission.
+  The marker survives restart and pre-round verification rework writes, and a completed round
+  checkpoint replaces it. Other replies do not forecast later dispatch.
+- Cold normal implementer launches use the latest durable snapshot of the current occurrence
+  and each earlier normal build after the latest plan. Keep legacy CI repair intervals and
+  marked shared-lane steps out of this projection. Render findings/dispositions first, then
+  newest occurrence summaries, then redundant history. Never treat a prior check or commit
+  as current-tree evidence. A legacy prior checkpoint can remain available to reviewers even
+  if it predates the latest plan or belongs to repair; only eligible prior-checkpoint rounds
+  and current rounds feed optional implementer round evidence. OpenAI Responses scratch handles
+  are not a fallback for a missing reviewed lease; the execution runner suppresses that
+  separate memory channel for this role.
+- Re-run both scripted suites after integrating #246. No #246 ref or landed #246 change was
+  identified in this checkout; this change leaves retry eligibility, Session write order,
+  repair-lane writes, and final-candidate verification unchanged. Provider launch changes
+  attach diagnostics at the existing submission boundary only.
+
+**#251 verification:** Package-local `pnpm exec vitest run` passed the production Codex
+reuse matrix and injected guidance/revision cases in `apps/control-plane/src/integration.spec.ts`
+(13 selected), reviewed admission and Session persistence, spec convergence, legacy repair
+guidance and shared-lane publication, core convergence/accounting/handoff, execution, OpenAPI,
+SDK reply parsing, and scripted Codex/Claude usage/launch checks. The OpenAI mocked-HTTP and
+model-memory cases passed (6 selected). Production source type-check, `git diff --check`, and
+the GitHub issue/PR boundary scripts passed.
+
+Broader checks are not all green in this sandbox. The full SDK client suite could not bind
+loopback for its two live-HTTP fixtures (`EPERM`). The full OpenAI adapter suite had two
+failures in the scratch-only skill fixtures (“passes skill mounts” and “emits runtime skill
+and prompt-shape diagnostics”); rerun those with writable fixture roots. The ESLint execution
+boundary did not return when running `NX_DAEMON=false NX_ISOLATE_PLUGINS=false pnpm test:boundaries`;
+stopped it and ran the two GitHub boundary scripts directly. No live provider or production
+cohort was used. Band crossings, convergence and cost remain operator rollout measurements.
+
+The prepared checkout rechecked the lease, reviewed admission and Session persistence suites,
+18 injected production reuse and reply cases, core convergence, repair, accounting and
+handoff, and execution, OpenAPI and filtered SDK reply suites. Set `TMPDIR` to a writable scratch
+directory for package-local Vitest. For the integration file use
+`pnpm exec vitest run src/integration.spec.ts -t 'production reviewed Codex reuse|run replies integration'`
+from `apps/control-plane`; a broader `session` filter also selected a live-network SSE fixture
+and was stopped. The budget and expiry cases seed a valid pre-plan convergence checkpoint
+to verify that its disposition and path evidence cannot leak into the optional handoff.
+The budget guidance case proves that a reply can commit a fresh continuation while the
+marked resource is still idle, before the eventual `input_budget` submission.
+The Codex wire and usage suites, production source type-check, and five publication cases
+selected with `-t 'repair guidance after restart|local verification|before build conflict|non-required CI|later PR conflict'`
+also passed.
+The combined control-plane run with unfiltered `publication-git.spec.ts` did not return
+and was stopped; this did not re-verify the rest of that suite.
+
 ## Run the isolated Claude native fixture
 
 Run once with `AUTOCATALYST_LIVE_CLAUDE_NON_PERSISTENCE=api_key` and once with `subscription` on an authorized host. Use a clean home on a disposable test account or VM for this fixture. On macOS under an existing desktop account, changing HOME can break Keychain login. To smoke-test the subscription path there, keep the normal home and sign in to a separate CLAUDE_CONFIG_DIR through the official CLI. Set `AUTOCATALYST_CLAUDE_FIXTURE_HOME` to that process's `HOME` and `AUTOCATALYST_CLAUDE_FIXTURE_MODEL` to a model the test account can use. Start with `CLAUDE_CONFIG_DIR` unset, no alternate provider settings or user tools/hooks, and empty project histories in both config directories.
