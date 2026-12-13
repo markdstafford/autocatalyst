@@ -43,7 +43,10 @@ image, or live attestation. Do not enable the shared deployment on the
 strength of deterministic tests or the feasibility prototype.
 
 Deterministic checks: `pnpm nx test control-plane -- verification-vm` tests
-host framing, lease/grant ordering and a fake launcher. From
+host framing, lease/grant ordering, media revalidation and outcome mapping.
+The fake launcher drives real subprocess pipes and cleanup: the forced-kill
+case waits through both five-second grace periods. Set `TMPDIR` to writable
+scratch in a managed agent workspace. From
 `apps/control-plane/verification-vm`, run `python3 -B -m unittest supervisor_test.py`
 to exercise the guest reader and checkout logic. The agent sandbox denies
 `/bin/ps`; the fake launcher test substitutes only the start-token probe.

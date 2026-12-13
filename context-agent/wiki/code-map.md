@@ -299,8 +299,11 @@ Last updated: 2026-12-12 (Normal build implementer conversation rotation, #251).
   with the native executor. `apps/control-plane/verification-vm/` contains the
   Virtualization.framework launcher, Ubuntu supervisor, image recipe and live
   fixtures. The lease's nonce receipt distinguishes a stopped VM from an unknown
-  orphan. Core checks receipt admissibility at reuse and at new publication writes;
-  it does not recertify a previously observed remote side effect.
+  orphan. `verification-vm.spec.ts` covers host outcome mapping, prelaunch media
+  revalidation and teardown holds using the real lease and a fake launcher;
+  `verification-vm-wire.spec.ts` covers framing and media sealing. Core checks
+  receipt admissibility at reuse and at new publication writes; it does not
+  recertify a previously observed remote side effect.
 - `packages/api-contract/src/project-verification.ts` and `verification-activity.ts` define the project declarations and typed Activity and log surfaces. Migration `0020_project_verification.sql` adds the nullable declaration and default-off host opt-in.
 - `packages/core/src/run-recovery.ts` and `control-plane-service.ts` route a handoff to pre-build integration; the Git adapter validates the exact source or resolution parents. Once rework enters build, Resume preserves interrupted edits on the owned idle branch or the build's exact host-recorded commit. The layered engine records the prepared Git object before `run-workspace-git-port.ts` compare-and-swaps the branch, then records completion before reviewer dispatch. Both roles still receive the original diagnostic context. A stopped PR verification upgrade carries its pending Docs gate reference separately from publication refresh evidence.
 - `apps/web/src/runs/verification-evidence.tsx` displays durable evidence and downloads logs through the authenticated SDK. See [host verification and conflict recovery](project-verification.md) for operating constraints.
