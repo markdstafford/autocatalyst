@@ -96,7 +96,7 @@ import type { ResolveCodeHostCredential } from './code-host.js';
 import type { CodeHostRegistry } from './code-host-registry.js';
 import type { RunWorkspaceGitPort } from './run-workspace-git.js';
 import { handlePullRequestOpen, matchesPublication } from './pr-open-handler.js';
-import { admitVerification, declarationPinSchema, pinDeclaration, priorOccurrence, recordVerificationExecution, verificationExecutorMatches, repairHandoff, repairLastCheck, verificationCheckpoint, verificationRecovery, verificationRecoverySchema, verificationReference,
+import { admitVerification, declarationPinSchema, pendingVmVerification, pinDeclaration, priorOccurrence, recordVerificationExecution, verificationExecutorMatches, repairHandoff, repairLastCheck, verificationCheckpoint, verificationRecovery, verificationRecoverySchema, verificationReference,
   verificationSatisfied, verificationSlot, unstartedPhases, type VerificationCheckpoint, type VerificationExecutionPort,
   type VerificationRepairHandoff, type RepairLastCheck } from './run-verification.js';
 import { fullGitSha, initialPullRequestBase, publicationAttestation, publicationEpoch, resolveIntegrationBinding, resolvePublicationBinding, resolvePublicationProject, type PublicationGitPort } from './pr-publication.js';
@@ -1360,8 +1360,9 @@ export class DefaultOrchestrator implements Orchestrator {
               runId: run.id, step: run.currentStep, runStepId: reservation.runStep?.id,
               ...this.#safeCause(error.cause)
             });
-          } else if (await this.hasPendingBuildPause(run).catch(() => false)) {
-            this.#logger?.warn('Build pause transition interrupted.', {
+          } else if (await this.hasPendingBuildPause(run).catch(() => false) ||
+              await this.hasPendingVmVerification(run).catch(() => false)) {
+            this.#logger?.warn('Verification transition interrupted.', {
               runId: run.id, runStepId: reservation.runStep?.id, ...this.#safeCause(error)
             });
           } else if (reservation.automatic) await this.#handleAutoDispatchFailure(run, error, apply);
@@ -1408,6 +1409,10 @@ export class DefaultOrchestrator implements Orchestrator {
 
   async hasPendingBuildPause(run: Run): Promise<boolean> {
     return run.currentStep === 'implementation.build' && !!readBuildPause(await this.#openRunStep(run), run);
+  }
+
+  async hasPendingVmVerification(run: Run): Promise<boolean> {
+    return verificationSlot(run.currentStep)?.integrate === false && !!pendingVmVerification(await this.#openRunStep(run));
   }
 
   /** Re-enter only durable pause intents, not ordinary interrupted model turns. */
@@ -2356,6 +2361,31 @@ export class DefaultOrchestrator implements Orchestrator {
       ...(settled.activity.candidateSha ? { candidateSha: settled.activity.candidateSha } : {}) };
   }
 
+  async #interruptVmVerification(run: Run, step: RunStep, intent: VerificationCheckpoint): Promise<ApplyOrchestratedDirectiveInput> {
+    const held = await (async () => {
+      // Reclaim only the exact occurrence recorded for this retained workspace.
+      // Cleanup must not require a still-admissible VM or live project authorization.
+      const meta = await this.#runWorkspaceMetadata?.findByRunId(run.id);
+      const executor = this.#verification?.executor;
+      return !meta || meta.workspaceHandle !== intent.activity.branch || !executor?.workspaceHeld ||
+        await executor.workspaceHeld(meta.workspaceRepoRoot, step.id);
+    })().catch(() => true);
+    const reason = 'verification_interrupted';
+    this.#logger?.info?.('Interrupted VM verification will not be replayed.', {
+      event: 'verification_slot_interrupted', runId: run.id, runStepId: step.id, placement: intent.activity.placement,
+      reason, hold: held
+    });
+    const { repairHandoff: _handoff, ...checkpoint } = intent;
+    const { testedSha: _tested, reusedFromStepId: _reused, ...activity } = intent.activity;
+    return { runId: run.id, tenant: run.tenant, expectedStepId: step.id, origin: 'system', directive: 'fail', reason,
+      checkpointResult: { ...checkpoint, activity: { ...activity, outcome: 'blocked', reason, timestamp: this.#repairClock(),
+        ...(activity.phases ? { phases: activity.phases.map(phase => phase.status === 'running'
+          ? { ...phase, status: 'canceled' as const } : phase) } : {}),
+        ...(held ? { cleanup: 'inspection_required', executorCleanup: 'inspection_required' } : {})
+      }, ...(held ? { workspaceHold: true } : {}) } as JsonValue
+    };
+  }
+
   async #dispatchVerification(
     source: DispatchSource, apply: Orchestrator['applyDirective'], commit: CommitDispatchResult, signal: AbortSignal,
     lane?: RepairAttempt
@@ -2364,6 +2394,8 @@ export class DefaultOrchestrator implements Orchestrator {
     const slot = verificationSlot(run.currentStep);
     const repository = this.#runSteps;
     if (!step || !slot || !repository) throw new OrchestratorError('persistence_failed', 'Verification occurrence is unavailable.');
+    const intent = pendingVmVerification(step);
+    if (intent) return apply(await this.#interruptVmVerification(run, step, intent));
     const scope = { runId: run.id, tenant: run.tenant };
     const stepId = step.id;
     const deps = this.#pullRequestOpenDependencies;
@@ -2456,9 +2488,12 @@ export class DefaultOrchestrator implements Orchestrator {
     state = { ...state, pin };
     const { declaration } = pin;
     activity.declarationDigest = pin.digest;
+    let expectedCheckpoint = step.checkpointResult;
     const recordRunning = async () => {
-      const written = await commit(() => repository.updateCheckpoint({ ...scope, runStepId: step.id, checkpointResult: state as JsonValue }));
+      const written = await commit(() => repository.updateCheckpoint({ ...scope, runStepId: step.id,
+        checkpointResult: state as JsonValue, expectedCheckpoint, expectedOpen: true }));
       if (!written || signal.aborted) throw new StaleDispatchError();
+      expectedCheckpoint = written.checkpointResult;
     };
     await recordRunning();
 
@@ -2713,6 +2748,8 @@ export class DefaultOrchestrator implements Orchestrator {
       }
     }
     activity.phases = unstartedPhases(declaration);
+    // This write is the execution intent for a VM. Never re-enter it after a
+    // crash, including before the first grant or started acknowledgement.
     activity.executor = selected.executor;
     await recordRunning();
     if (!executor) return block('verification_executor_unavailable');
@@ -3667,7 +3704,10 @@ export class DefaultOrchestrator implements Orchestrator {
           priorOccurrence(await this.#runSteps?.listByRun(run.id) ?? [], step))?.activity.outcome === 'conflict';
         if (attempt.state !== 'publishing' && laneOwnerAlive(attempt.ownerEpoch)) return;
         const receipt = (step.checkpointResult as { kind?: string; receipt?: import('./pr-publication.js').PublicationPushReceipt } | null);
-        if (step.step === 'pr.open' && attempt.evidence.pr?.draft && await lanes?.recoverDraftPublication?.(attempt, this.#repairClock())) {
+        const intent = pendingVmVerification(step);
+        if (intent && attempt.state === 'claimed') {
+          await this.#settleLane(run, step, attempt, await this.#interruptVmVerification(run, step, intent));
+        } else if (step.step === 'pr.open' && attempt.evidence.pr?.draft && await lanes?.recoverDraftPublication?.(attempt, this.#repairClock())) {
           await admit({ run, runStep: step }, true);
         } else if (step.step === 'pr.open' && attempt.state === 'claimed' && receipt?.kind === 'publication_pushed' && receipt.receipt &&
             await lanes?.publishing(attempt, receipt.receipt, this.#repairClock())) await admit({ run, runStep: step }, true);

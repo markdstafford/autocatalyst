@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
@@ -47,8 +47,15 @@ it('retains an interrupted VM until the exact launcher stop receipt and dead own
   const record = join(path, 'owner.json');
   const stopped = join(path, 'vm-stopped-' + nonce);
   try {
-    await mkdir(path);
-    const journal = { ownerPid: dead, group: dead, acquiredAt: new Date().toISOString(),
+    const jobRoot = join(await realpath(root), 'jobs');
+    await mkdir(jobRoot, { mode: 0o700 });
+    const lease = VerificationLease.acquire(path)!;
+    const job = lease.reserveVmJob(jobRoot, 'reserved');
+    const unrelated = join(jobRoot, 'verification-' + randomUUID());
+    await mkdir(unrelated);
+    await writeFile(join(unrelated, 'keep'), 'unrelated');
+    const reserved = JSON.parse(await readFile(record, 'utf8'));
+    const journal = { ...reserved, ownerPid: dead, group: dead, inspectionRequired: true,
       vm: { nonce, occurrence: 'reserved', launcherDigest: 'a'.repeat(64), startToken: 'trusted process start' } };
     await writeFile(record, JSON.stringify(journal));
     expect(verificationLeaseHeld(path)).toBe(true);
@@ -58,6 +65,25 @@ it('retains an interrupted VM until the exact launcher stop receipt and dead own
     await writeFile(record, JSON.stringify({ ...journal, ownerPid: process.pid }));
     expect(verificationLeaseHeld(path)).toBe(true);
     await writeFile(record, JSON.stringify(journal));
-    expect(verificationLeaseHeld(path)).toBe(false);
+    expect(verificationLeaseHeld(path, 'different-occurrence')).toBe(true);
+    await rename(job, job + '-moved');
+    await symlink(unrelated, job);
+    expect(verificationLeaseHeld(path, 'reserved')).toBe(true);
+    await rm(job);
+    await mkdir(job, { mode: 0o700 });
+    expect(verificationLeaseHeld(path, 'reserved')).toBe(true);
+    await rm(job, { recursive: true });
+    await rename(job + '-moved', job);
+    await symlink(unrelated, join(job, 'outside'));
+    await writeFile(join(job, 'system.raw'), 'disposable');
+    expect(verificationLeaseHeld(path, 'reserved')).toBe(false);
+    expect(await readdir(jobRoot)).toEqual([unrelated.split('/').at(-1)]);
+    expect(await readFile(join(unrelated, 'keep'), 'utf8')).toBe('unrelated');
+    // The parent could die after removing its storage but before retiring the
+    // journal. Repeating reconciliation must not need to discover a new job.
+    await mkdir(path);
+    await writeFile(record, JSON.stringify(journal));
+    await writeFile(stopped, dead + ':' + nonce + '\n');
+    expect(verificationLeaseHeld(path, 'reserved')).toBe(false);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

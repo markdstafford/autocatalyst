@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { appendFile, chmod, mkdir, mkdtemp, open, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -108,7 +108,7 @@ it.each([
     const launcher = join(root, 'launcher');
     const program = join(root, 'guest.cjs');
     const jobRoot = join(root, 'jobs');
-    await Promise.all([repoRoot, scratch, jobRoot].map(path => mkdir(path)));
+    await Promise.all([repoRoot, scratch, jobRoot].map(path => mkdir(path, { mode: 0o700 })));
     const git = (...args: string[]) => execFileSync('/usr/bin/git', args, { cwd: repoRoot, encoding: 'utf8' }).trim();
     git('init', '--quiet', '--template=');
     await writeFile(join(repoRoot, 'tracked'), 'payload');
@@ -119,7 +119,7 @@ it.each([
     const escape = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
     await writeFile(launcher, '#!/bin/sh\nexec ' + [process.execPath, program, trace].map(escape).join(' ') + ' 2>' + escape(trace + '.err') + '\n', { mode: 0o700 });
     const artifact = (file: string) => ({ file, digest: 'a'.repeat(64), bytes: 1 });
-    const qualification = { root, jobRoot, id: 'fake', digest: 'b'.repeat(64), launcher: artifact('launcher'),
+    const qualification = { root, jobRoot: await realpath(jobRoot), id: 'fake', digest: 'b'.repeat(64), launcher: artifact('launcher'),
       kernel: artifact('unused'), initrd: artifact('unused'), image: artifact('unused'), policyDigest: 'c'.repeat(64),
       memoryMiB: 1024, cpu: 1, bootSeconds: 10, mediaBytes: 64 * 1024, expandedBytes: 64 * 1024, fileCount: 20
     } as VmQualification;
@@ -180,7 +180,7 @@ it.each([
     const leaseRecord = join(repoRoot, '.git', verificationLeaseName, 'owner.json');
     if (shouldHold) {
       expect(JSON.parse(await readFile(leaseRecord, 'utf8'))).toMatchObject({
-        inspectionRequired: true, vm: { occurrence: 'test' }
+        inspectionRequired: true, vm: { occurrence: 'test' }, vmJob: { occurrence: 'test' }
       });
       expect(await readdir(jobRoot)).toHaveLength(1);
     } else {

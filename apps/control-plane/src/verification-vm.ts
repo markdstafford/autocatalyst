@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -149,7 +149,6 @@ export async function executeVmVerification(input: VerificationExecutionInput, p
   const lease = await Promise.resolve().then(() => VerificationLease.acquire(join(admin, verificationLeaseName))).catch(() => undefined);
   if (!lease) return { outcome: 'blocked', reason: 'verification_process_state_unknown', phases, hold: true };
   let hold = false;
-  let job: string | undefined;
   try {
     const authorize = async () => {
       input.signal.throwIfAborted();
@@ -157,7 +156,7 @@ export async function executeVmVerification(input: VerificationExecutionInput, p
       input.signal.throwIfAborted();
     };
     await authorize();
-    job = await mkdtemp(join(qualification.jobRoot, 'verification-'));
+    const job = lease.reserveVmJob(qualification.jobRoot, input.occurrenceId);
     const pack = join(job, 'snapshot.pack');
     const packLength = await packSnapshot(input, pack, qualification);
     const declaration = join(job, 'declaration.json');
@@ -295,7 +294,6 @@ export async function executeVmVerification(input: VerificationExecutionInput, p
     }
     return blocked(error instanceof Block ? error.code : 'guest_protocol_invalid', hold);
   } finally {
-    try { if (job && !hold) await rm(job, { recursive: true, force: true }); }
-    finally { lease.release(hold); }
+    lease.release(hold);
   }
 }

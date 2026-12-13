@@ -127,8 +127,14 @@ None of these checks boots a guest.
 The VM starts under a host Git administration lease and checkpoints only
 host-admitted phases. The launcher monitors its parent and writes a
 nonce-specific stop receipt after observing Virtualization.framework stop.
-Recovery retires the journal only with the matching receipt and no live
-launcher or owner. On an unproved stop, inspect the tracked launcher,
+Restart settles a pending VM execution intent as `verification_interrupted`,
+with the same candidate, pin and phase evidence. It never turns a stop receipt
+into a pass or issues another grant; an eligible explicit Resume opens a new
+occurrence. A slot with no execution intent still follows ordinary dispatch.
+Recovery checks dead ownership and the exact stop receipt before reclaiming
+the lease-bound job directory; it does not scan the job root or remove logs
+from scratch. A legacy journal without a job binding needs inspection.
+On an unproved stop, inspect the tracked launcher,
 OS start token, occurrence and nonce, not just a PID. Delete a leftover
 private job directory only after confirming the matching VM has stopped.
 Never replay interrupted work or read the disposable system disk for results.

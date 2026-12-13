@@ -1,4 +1,5 @@
-import { access, mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { access, mkdir, mkdtemp, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -9,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { asInternalSqliteDatabase, createDrizzleDomainRepositories, createSqliteDatabase, DrizzleArtifactRepository, DrizzlePullRequestRepository, DrizzleRunRepository } from '@autocatalyst/persistence';
 
 import { createDeploymentVerification } from '../verification-deployment.js';
+import { VerificationLease, verificationLeaseName } from '../verification-lease.js';
 import { readControlPlaneAppConfig } from '../config.js';
 import { createControlPlaneServer, type ControlPlaneServerOptions } from '../server.js';
 import { createControlPlaneClient } from '@autocatalyst/sdk';
@@ -770,6 +772,142 @@ describe('fake mode end-to-end (in-process)', () => {
     expect(visits.map(step => step.id)).toEqual([before?.id]);
     expect(visits[0]?.systemActivity?.[0]).toMatchObject({ outcome: 'passed' });
   }, 45_000);
+
+  it.each(['stopped', 'unproved', 'publication', 'before grant', 'before intent'] as const)(
+    'reconciles VM verification at automatic startup: %s', async scenario => {
+      const deployment = createDeploymentVerification({ sandbox: 'local_ubuntu_vm', hostFallback: 'disabled' }, '/usr/bin:/bin', []);
+      const logKey = randomUUID();
+      let notifyEntered!: () => void;
+      const entered = new Promise<void>(resolve => { notifyEntered = resolve; });
+      let interrupt = scenario !== 'publication' && scenario !== 'before intent';
+      const execute = vi.fn<VerificationExecutionPort['execute']>(async input => {
+        const phases = unstartedPhases(input.declaration);
+        if (!interrupt) return { outcome: 'passed', phases: phases.map(phase => ({ ...phase, status: 'passed' })) };
+        if (scenario !== 'before grant') {
+          const scratch = join(input.repoRoot, '..', 'scratch');
+          await writeFile(join(scratch, 'verification-' + logKey + '.log'), 'retained output\n', { mode: 0o600 });
+          phases[0] = { ...phases[0]!, status: 'passed', exitCode: 0 };
+          phases[1] = { ...phases[1]!, status: 'running', logKey, tail: 'recorded tail' };
+          await input.reportProgress?.(phases);
+        }
+        notifyEntered();
+        if (!input.signal.aborted) await new Promise<void>(resolve => input.signal.addEventListener('abort', () => resolve(), { once: true }));
+        return { outcome: 'canceled', phases };
+      });
+      const verificationExecutor: VerificationExecutionPort = { ...deployment, execute, admit: async () => ({
+        kind: 'eligible', executor: { kind: 'local_ubuntu_vm', hostPlatform: 'darwin', platform: 'linux', architecture: 'arm64',
+          qualificationId: 'restart-test', qualificationDigest: 'a'.repeat(64), imageDigest: 'b'.repeat(64),
+          policyDigest: 'c'.repeat(64), stagedInputDigests: [] }
+      }) };
+      const options = { verificationExecutor, autoDispatch: { enabled: true } };
+      const { app, stateDir } = await startFakeServer(options);
+      const client = sdkFor(app);
+      const project = await createSecretAndProject(app);
+      await client.updateProject(project, { allowUnsandboxedHostVerification: false,
+        verification: [{ name: 'Pinned VM check', platform: 'linux', command: 'check', setup: { command: 'setup' } }] });
+      const runId = await startRunFromIssue(app, project, 1);
+      await waitForStep(app, runId, 'spec.human_review');
+      const slot = scenario === 'publication' ? 'pr.verify' : 'implementation.verify';
+      const original = DrizzleRunRepository.prototype.recordRunStepTransition;
+      const beforeIntent = scenario === 'before intent' ? vi.spyOn(DrizzleRunRepository.prototype, 'recordRunStepTransition')
+        .mockImplementation(async function (this: DrizzleRunRepository, input) {
+          const result = await original.call(this, input);
+          if (input.runId === runId && input.currentStep === slot) throw new Error('fixture crash before dispatch');
+          return result;
+        }) : undefined;
+      try {
+        await approve(app, runId);
+        if (scenario === 'publication') {
+          await waitForStep(app, runId, 'implementation.human_review');
+          await advanceFixtureTarget(stateDir, 'vm-publication-restart.txt');
+          interrupt = true;
+          await approve(app, runId);
+        }
+        await waitForStep(app, runId, slot);
+        if (!beforeIntent) await entered;
+        const workspace = await docsWorkspace(stateDir, runId);
+        const prior = (await client.listRunSteps(runId)).steps.find(step => step.step === slot)!;
+        const readCheckpoint = async () => {
+          const db = createSqliteDatabase({ path: resolveFakeStatePaths(stateDir).databasePath });
+          try { return (await createDrizzleDomainRepositories(db).runSteps.findById(prior.id))?.checkpointResult; }
+          finally { db.close(); }
+        };
+        const beforeCheckpoint = await readCheckpoint();
+        expect(prior.endedAt).toBeNull();
+        await app.close();
+        beforeIntent?.mockRestore();
+        const beforeRestart = execute.mock.calls.length;
+        const jobRoot = join(await realpath(stateDir), 'vm-jobs');
+        await mkdir(jobRoot, { mode: 0o700 });
+        const unrelated = join(jobRoot, 'verification-' + randomUUID());
+        await mkdir(unrelated);
+        await writeFile(join(unrelated, 'keep'), 'other job');
+        const leasePath = join((await workspace.git('rev-parse', '--absolute-git-dir')).stdout.trim(), verificationLeaseName);
+        let job: string | undefined;
+        if (scenario !== 'before intent' && scenario !== 'before grant') {
+          // Stand in for a dead control plane and launcher. Use the real job
+          // binding and real disk/lease recovery, not a mocked hold result.
+          const lease = VerificationLease.acquire(leasePath)!;
+          job = lease.reserveVmJob(jobRoot, prior.id);
+          await writeFile(join(job, 'system.raw'), 'disposable disk');
+          const nonce = randomUUID();
+          const dead = 2_000_000_000;
+          const owner = join(leasePath, 'owner.json');
+          await writeFile(owner, JSON.stringify({ ...JSON.parse(await readFile(owner, 'utf8')), ownerPid: dead, group: dead,
+            vm: { nonce, occurrence: prior.id, launcherDigest: 'd'.repeat(64), startToken: 'fixture start' } }));
+          if (scenario !== 'unproved') await writeFile(join(leasePath, 'vm-stopped-' + nonce), dead + ':' + nonce + '\n');
+        }
+
+        interrupt = false;
+        const restarted = (await startFakeServer(options, stateDir)).app;
+        const resumed = sdkFor(restarted);
+        const visits = async () => (await resumed.listRunSteps(runId)).steps.filter(step => step.step === slot);
+        if (scenario === 'before intent') {
+          await waitForStep(restarted, runId, 'implementation.human_review');
+          expect(execute.mock.calls.slice(beforeRestart).map(([input]) => input.occurrenceId)).toEqual([prior.id]);
+          expect((await visits())[0]?.systemActivity?.[0]).toMatchObject({ outcome: 'passed' });
+          return;
+        }
+        await waitForStep(restarted, runId, 'failed');
+        expect((await getRun(restarted, runId)).failureReason).toBe('verification_interrupted');
+        expect(execute).toHaveBeenCalledTimes(beforeRestart);
+        const stopped = (await visits())[0]!;
+        expect(stopped.id).toBe(prior.id);
+        expect(stopped.endedAt).not.toBeNull();
+        const evidence = stopped.systemActivity?.[0];
+        expect(evidence).toMatchObject({ outcome: 'blocked', reason: 'verification_interrupted',
+          candidateSha: execute.mock.calls.at(-1)?.[0].candidateSha, executor: { kind: 'local_ubuntu_vm' } });
+        expect(evidence).not.toHaveProperty('testedSha');
+        const checkpoint = await readCheckpoint();
+        expect(checkpoint).not.toHaveProperty('repairHandoff');
+        expect(checkpoint).toHaveProperty('pin', (beforeCheckpoint as { pin: unknown }).pin);
+        expect(await readFile(join(unrelated, 'keep'), 'utf8')).toBe('other job');
+        if (scenario !== 'before grant') {
+          expect(evidence).toMatchObject({ phases: [{ status: 'passed', exitCode: 0 },
+            { status: 'canceled', logKey, tail: 'recorded tail' }] });
+          expect(await (await resumed.readVerificationLog(runId, prior.id, 0)).text()).toBe('retained output\n');
+        } else expect(evidence).toMatchObject({ phases: [{ status: 'not_run' }, { status: 'not_run' }] });
+
+        if (scenario === 'unproved') {
+          expect(evidence).toHaveProperty('executorCleanup', 'inspection_required');
+          expect(checkpoint).toHaveProperty('workspaceHold', true);
+          expect(await readFile(join(job!, 'system.raw'), 'utf8')).toBe('disposable disk');
+          await expect(resumed.recoverRun(runId)).rejects.toMatchObject({ status: 409 });
+          expect(execute).toHaveBeenCalledTimes(beforeRestart);
+          return;
+        }
+        if (job) await expect(access(job)).rejects.toMatchObject({ code: 'ENOENT' });
+        await expect(access(leasePath)).rejects.toMatchObject({ code: 'ENOENT' });
+        await resumed.recoverRun(runId);
+        await waitForStep(restarted, runId, scenario === 'publication' ? 'pr.human_review' : 'implementation.human_review');
+        const [originalVisit, freshVisit] = await visits();
+        expect(originalVisit).toEqual(stopped);
+        expect(freshVisit?.id).not.toBe(prior.id);
+        expect(freshVisit?.systemActivity?.[0]).toMatchObject({ outcome: 'passed' });
+        expect(execute.mock.calls.slice(beforeRestart).map(([input]) => input.occurrenceId)).toEqual([freshVisit?.id]);
+      } finally { beforeIntent?.mockRestore(); }
+    }, 45_000
+  );
 
   it('lets a human Resume after inspecting a held process lease, without creating a handoff', async () => {
     const { app, stateDir } = await startFakeServer();

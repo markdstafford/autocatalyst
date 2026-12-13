@@ -11,4 +11,6 @@ superseded_by: null
 
 **Constraints:** Commands and Git run outside the run mutation lock. The host commit is fenced by the reserved open occurrence. Logs are scratch artifacts, not receipts. Authorization is live even though declarations are pinned.
 
+**VM restart:** Persisting the selected VM in a running verify checkpoint is the execution intent, even before any phase starts. A new dispatcher closes that exact intent as interrupted rather than overwriting it. Shared repair recovery settles the dead claim through the repair transaction; Resume can open a new occurrence but cannot certify the interrupted one.
+
 **Rejected:** A separate repair queue or phase log as the source of a receipt — neither belongs to this feature or proves a guarded terminal command outcome.

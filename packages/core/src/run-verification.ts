@@ -44,7 +44,7 @@ export interface VerificationExecutionPort {
   admit?(input: VerificationAdmissionInput): Promise<VerificationAdmission>;
   execute(input: VerificationExecutionInput): Promise<VerificationExecutionResult>;
   readLog(repoRoot: string, logKey: string): Promise<Buffer | null>;
-  workspaceHeld?(repoRoot: string): Promise<boolean>;
+  workspaceHeld?(repoRoot: string, occurrenceId?: string): Promise<boolean>;
 }
 export type VerificationExecutionResult = {
   readonly phases: VerificationPhaseEvidence[];
@@ -162,6 +162,16 @@ export function verificationCheckpoint(step: RunStep | undefined | null): Verifi
   if (!parsed.success || parsed.data.activity.key !== step?.id ||
       parsed.data.activity.placement !== verificationSlot(step.step)?.placement) return undefined;
   return parsed.data;
+}
+
+/** The selected VM is the durable execution intent, written before execute,
+ * after candidate custody checks and the decision not to reuse a prior result. */
+export function pendingVmVerification(step: RunStep | undefined | null): VerificationCheckpoint | undefined {
+  if (!step || step.endedAt !== null || verificationSlot(step.step)?.integrate !== false) return undefined;
+  const checkpoint = verificationCheckpoint(step);
+  return checkpoint?.activity.kind === 'project_verification' && checkpoint.activity.outcome === 'running' &&
+    checkpoint.activity.executor?.kind === 'local_ubuntu_vm'
+    ? checkpoint : undefined;
 }
 
 export function repairHandoff(step: RunStep): VerificationRepairHandoff | undefined {

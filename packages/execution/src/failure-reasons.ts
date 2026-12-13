@@ -104,6 +104,7 @@ export const knownFailureReasonCodes = [
   'verification_evidence_unavailable',
   'verification_scratch_unavailable',
   'verification_process_state_unknown',
+  'verification_interrupted',
   'verification_log_unavailable',
   'verification_checkout_or_log_unavailable',
 ] as const;

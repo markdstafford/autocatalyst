@@ -2651,7 +2651,8 @@ export async function createControlPlaneServer(
         return null;
       }
       // Without a recorded workspace there is nothing to recover or fence.
-      if (await docsStore.pending({ runId: run.id, tenant: run.tenant }) || await orchestrator.hasPendingBuildPause(run)) return null;
+      if (await docsStore.pending({ runId: run.id, tenant: run.tenant }) || await orchestrator.hasPendingBuildPause(run) ||
+          await orchestrator.hasPendingVmVerification(run)) return null;
       const repairs = await repairRepository.listByRun(run.id, run.tenant);
       if (repairs.some(row => row.workspaceHold || row.currentStepId !== null)) return null;
       if (await repairLaneRepository.active(run.id) || await repairLaneRepository.held(run.id)) return null;

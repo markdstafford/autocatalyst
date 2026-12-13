@@ -230,10 +230,10 @@ export function createNativeVerification(toolchainPath: string): VerificationExe
         finally { lease.release(hold); }
       }
     },
-    async workspaceHeld(repoRoot) {
+    async workspaceHeld(repoRoot, occurrenceId) {
       try {
-        return verificationLeaseHeld(join(await gitDirectory(repoRoot), verificationLeaseName));
-      } catch { return false; }
+        return verificationLeaseHeld(join(await gitDirectory(repoRoot), verificationLeaseName), occurrenceId);
+      } catch { return occurrenceId !== undefined; }
     },
     async readLog(repoRoot, logKey) {
       if (!/^[a-f0-9-]{36}$/u.test(logKey)) return null;
