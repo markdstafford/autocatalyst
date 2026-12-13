@@ -1,3 +1,5 @@
+import { candidateRefusalDetailsSchema, type CandidateRefusalDetails } from '@autocatalyst/api-contract';
+export type { CandidateRefusalDetails } from '@autocatalyst/api-contract';
 import { runDocDiffProposalPath, runDocDiffProposalSchema, type RunDocDiffProposal } from '@autocatalyst/api-contract';
 import {
   runTestingGuideResultsPath, runTestResultsPath, runTestResultsResponseSchema, saveTestingGuideResultsRequestSchema,
@@ -218,6 +220,12 @@ export type RunEventsResponse = { readonly kind: 'response'; readonly response: 
 export class ControlPlaneClientError extends Error {
   readonly status: number;
   readonly response: ErrorResponse;
+
+  get candidateRefusal(): CandidateRefusalDetails | undefined {
+    if (this.status !== 409 || this.response.error.code !== 'conflict') return undefined;
+    const parsed = candidateRefusalDetailsSchema.safeParse(this.response.error.details);
+    return parsed.success ? parsed.data : undefined;
+  }
 
   constructor(status: number, response: ErrorResponse) {
     super(response.error.message);

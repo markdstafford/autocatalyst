@@ -144,6 +144,7 @@ export function repairLastCheck(checkpoint: unknown): RepairLastCheck | undefine
 
 export const verificationCheckpointSchema = z.object({
   kind: z.literal('verification_slot'),
+  exactCandidate: z.unknown().optional(),
   repair: repairOccurrenceSchema.optional(),
   lastCheck: repairLastCheckSchema.optional(),
   activity: verificationActivitySchema,

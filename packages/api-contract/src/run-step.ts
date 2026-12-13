@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { candidateActionSchema, candidateActivitySchema, candidateRefusalDetailsSchema } from './exact-candidate.js';
 
 import { verificationShaSchema } from './verification-activity.js';
 import { testEditEvidenceSchema } from './repair-test-edit-evidence.js';
@@ -60,6 +61,9 @@ export const runStepSchema = z.object({
     return parsed.success ? parsed.data : undefined;
   }, testEditEvidenceSchema.optional()),
 
+  candidateAction: candidateActionSchema.optional(),
+  candidateUnavailable: z.object({ details: candidateRefusalDetailsSchema, message: z.string() }).strict().optional(),
+  candidateActivity: candidateActivitySchema.optional(),
   prCiCoverage: prCiCoverageSchema.optional()
 }).strict();
 

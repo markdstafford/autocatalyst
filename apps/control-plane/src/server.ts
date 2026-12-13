@@ -1932,8 +1932,8 @@ export async function createControlPlaneServer(
         if (workInput.run.currentStep === 'pr.finalize') {
           try {
             const runSteps = await domainRepos.runSteps.listByRun(workInput.runId);
-            let cumulativeSummary: CumulativeImplementationSummary | undefined;
-            for (const step of [...runSteps].reverse()) {
+            let cumulativeSummary: CumulativeImplementationSummary | undefined = workInput.exactCandidateSummary;
+            for (const step of cumulativeSummary ? [] : [...runSteps].reverse()) {
               if (step.step === 'implementation.build' && step.checkpointResult !== null) {
                 const checkpoint = step.checkpointResult as { cumulativeSummary?: unknown };
                 const candidate = checkpoint?.cumulativeSummary;
@@ -2652,7 +2652,7 @@ export async function createControlPlaneServer(
       }
       // Without a recorded workspace there is nothing to recover or fence.
       if (await docsStore.pending({ runId: run.id, tenant: run.tenant }) || await orchestrator.hasPendingBuildPause(run) ||
-          await orchestrator.hasPendingVmVerification(run)) return null;
+          await orchestrator.hasPendingVmVerification(run) || await orchestrator.hasAdmittedExactCandidate(run)) return null;
       const repairs = await repairRepository.listByRun(run.id, run.tenant);
       if (repairs.some(row => row.workspaceHold || row.currentStepId !== null)) return null;
       if (await repairLaneRepository.active(run.id) || await repairLaneRepository.held(run.id)) return null;

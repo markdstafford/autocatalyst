@@ -389,7 +389,7 @@ export function createScriptedDetailClient(init?: { run?: Run }): ScriptedDetail
       if (replyError !== undefined) {
         throw replyError;
       }
-      const directive = request.kind === 'approve' || request.kind === 'guidance' ? 'advance' : 'revise';
+      const directive = request.kind === 'approve' || request.kind === 'guidance' || request.kind === 'accept_candidate' ? 'advance' : 'revise';
       return { run, classification: { directive } } as RunReplyResponse;
     },
     recoverRun: notImplemented('recoverRun'),

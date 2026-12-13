@@ -28,6 +28,7 @@ export class SpecFreezeError extends Error {
 export interface SpecFreezeInput {
   readonly run: Run;
   readonly workspaceRepoRoot: string;
+  readonly requireIdempotent?: true;
 }
 
 export interface SpecFreezeDependencies {
@@ -48,6 +49,17 @@ function expectedKindForRun(run: Run): 'feature_spec' | 'enhancement_spec' | nul
   if (run.workKind === 'feature') return 'feature_spec';
   if (run.workKind === 'enhancement') return 'enhancement_spec';
   return null;
+}
+
+/** Reproduce the same byte transform from the parent blob, never from the frozen child. */
+export function renderSpecFreeze(existingContents: string, shippedAt: string): string | null {
+  const frontmatter = parseSpecFrontmatter(existingContents);
+  if (frontmatter.status === 'complete') return null;
+  const header = /^---\n[\s\S]*?\n---(?:\n|$)/u.exec(existingContents);
+  return renderCommittedSpecMarkdown({
+    frontmatter: { ...frontmatter, status: 'complete', last_updated: shippedAt.slice(0, 10) },
+    body: header ? existingContents.slice(header[0].length) : existingContents
+  });
 }
 
 export async function freezeRunSpecForPullRequest(
@@ -83,38 +95,22 @@ export async function freezeRunSpecForPullRequest(
     throw new SpecFreezeError('Failed to read spec file for freeze.', { cause });
   }
 
-  // Step 3: parse frontmatter and preserve body.
-  let existingFrontmatter;
-  try {
-    existingFrontmatter = parseSpecFrontmatter(existingContents);
-  } catch (cause) {
-    throw new SpecFreezeError('Failed to parse spec frontmatter for freeze.', { cause });
-  }
-  const frontmatterMatch = /^---\n[\s\S]*?\n---(?:\n|$)/u.exec(existingContents);
-  const body = frontmatterMatch !== null
-    ? existingContents.slice(frontmatterMatch[0].length)
-    : existingContents;
-
-  // Step 4: render updated frontmatter with shipped status.
   const shippedAt = clock();
-  if (existingFrontmatter.status === 'complete') {
+  let updatedContents: string | null;
+  try {
+    updatedContents = renderSpecFreeze(existingContents, shippedAt);
+  } catch (cause) {
+    throw new SpecFreezeError('Failed to render frozen spec markdown.', { cause });
+  }
+  if (updatedContents === null) {
     if (artifact.cachedStatus !== 'published') {
       await artifacts.updateCachedStatus({ artifactId: artifact.id, cachedStatus: 'published', updatedAt: shippedAt });
     }
     return { artifactPath: relativePath, shippedAt, commitSha: null };
   }
-  const today = shippedAt.slice(0, 10);
-  const updatedFrontmatter = {
-    ...existingFrontmatter,
-    status: 'complete' as const,
-    last_updated: today
-  };
 
-  let updatedContents: string;
-  try {
-    updatedContents = renderCommittedSpecMarkdown({ frontmatter: updatedFrontmatter, body });
-  } catch (cause) {
-    throw new SpecFreezeError('Failed to render frozen spec markdown.', { cause });
+  if (input.requireIdempotent) {
+    throw new SpecFreezeError('The retained spec is not already shipped; a replay cannot write another freeze.');
   }
 
   // Step 5: write the updated spec file.

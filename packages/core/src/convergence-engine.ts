@@ -1,5 +1,7 @@
-import { verificationShaSchema } from '@autocatalyst/api-contract';
-import { buildPauseContinuation } from './build-pause-verification.js';
+import { convergenceCheckpointSchema, verificationShaSchema } from '@autocatalyst/api-contract';
+import { buildCumulativeImplementationSummary, buildImplementationSummaryRoundInputs, summarizeChangedPaths } from './implementation-summary.js';
+import { readCompletedBuildReview } from './exact-candidate.js';
+import { buildPauseBasis, buildPauseContinuation } from './build-pause-verification.js';
 import { guardConvergenceFeedback, commitConvergenceEffect, type CommitDispatchResult } from './dispatch-result-commits.js';
 import type { SpecConvergenceInput, SpecConvergenceResult } from './spec-convergence.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -44,7 +46,7 @@ import type { RunStepDefinition, RunStepId } from './run-step-catalog.js';
 import type { RunWorkflowDefinition, RunDirective } from './run-workflows.js';
 import type { ResolvedStepConvergencePolicy } from './convergence-policy.js';
 import { getStepConvergencePolicy } from './convergence-policy.js';
-import type { CancelledWorkResult, RunWorkResult, WorkspaceContext } from './orchestrator.js';
+import type { CancelledWorkResult, RunWorkInput, RunWorkResult, WorkspaceContext } from './orchestrator.js';
 
 export function findingSignature(finding: ReviewerFinding): string {
   const normalized = (s: string) => s.trim().toLowerCase().replace(/\s+/g, ' ');
@@ -241,6 +243,7 @@ export interface ConvergenceEngineInput {
   /** Historical reviewer findings beyond a human-gate revision; never automatic settlement authority. */
   readonly revisionReviewerFindings?: ReadonlyMap<string, ReviewerFindingContext>;
   readonly retryRevisionSettlement?: ConvergenceCheckpoint;
+  readonly pinBuildReview?: (sha: string, reviewAttemptId: string) => Promise<RunWorkInput['publicationReview']>;
   readonly stillOwns?: () => Promise<boolean>;
 }
 
@@ -337,6 +340,9 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
     let lastImplementerLastPosition: string | undefined;
     let lastReviewerLastPosition: string | undefined;
     let escalation: ConvergenceEscalationReason | undefined;
+    let completed: Pick<ConvergenceCheckpoint, 'completedBuildReview' | 'cumulativeSummary'> = {};
+    const basis = buildPauseBasis(input.runStep.checkpointResult);
+    let lastHostCommit: { sha: string; round: number } | undefined;
 
     // ---- Construct feedbackLifecycle deps if possible ----------------------
     const feedback = guardConvergenceFeedback(options.feedback, input.commitResult);
@@ -369,6 +375,27 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
           severity: 'blocker' as const
         }));
       }
+    }
+
+    // The terminal reviewer result was committed before any normal advance or
+    // diagnostic pause. Restart closes the same round; it does not start a writer.
+    const saved = input.pinBuildReview && readCompletedBuildReview(input.runStep, input.run, true);
+    if (saved) {
+      const checkpoint = convergenceCheckpointSchema.parse(input.runStep.checkpointResult);
+      if (!await input.pinBuildReview?.(saved.candidateSha, saved.attemptId) ||
+          (input.stillOwns && !await input.stillOwns())) {
+        return { workResult: { directive: 'fail', reason: 'verification_candidate_changed' }, checkpointResult: checkpoint };
+      }
+      if (checkpoint.outcome === 'converged') {
+        if (feedbackLifecycleDeps) await addressOpenFeedbackForRunTarget({
+          runId: input.runId, target: 'implementation', actor: input.run.owner,
+          body: 'Addressed during implementation revision.'
+        }, feedbackLifecycleDeps);
+        return { workResult: { directive: 'advance' }, checkpointResult: checkpoint };
+      }
+      return { workResult: input.workflow.transitions['implementation.build']?.needs_input
+        ? { directive: 'needs_input', question: `Convergence escalated: ${checkpoint.outcome}` }
+        : { directive: 'fail', reason: 'workflow_escalation_edge_missing' }, checkpointResult: checkpoint };
     }
 
     let humanGuidance: string | undefined = input.humanGuidance;
@@ -612,12 +639,19 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
       }
       if (input.stillOwns && !await input.stillOwns()) throw new Error('repair_claim_retired');
       if (input.signal?.aborted) return cancelledConvergence;
+      const reviewAttemptId = randomUUID();
+      const hostCommit = verificationShaSchema.safeParse(commitResult.commitSha);
+      if (hostCommit.success) lastHostCommit = { sha: hostCommit.data, round: roundNumber };
+      const candidate = hostCommit.success || commitResult.commitSha === null ? lastHostCommit?.sha ?? basis?.sha : undefined;
+      const reviewPin = !input.repair && !input.ciRepair && basis && candidate
+        ? await input.pinBuildReview?.(candidate, reviewAttemptId) : undefined;
       const reviewerPauseDiagnostics = await input.readBuildPauseDiagnostics?.();
       const reviewDispatch: ReviewedRoleDispatchResult = await dispatchRole({
         runId: input.runId,
         run: input.run,
         tenant: input.tenant,
         role: 'reviewer',
+        ...(reviewPin ? { publicationReview: reviewPin } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
         ...(input.ciRepair !== undefined ? { ciRepair: input.ciRepair } : {}),
         ...(repairEvidence ? { repair: repairEvidence } : {}),
@@ -747,6 +781,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
           ...(finding.externalId !== undefined ? { externalId: finding.externalId } : {}),
           ...(finding.anchor !== undefined ? { anchor: finding.anchor } : {}),
           blocking,
+          source: 'reviewer',
           signature: sig
         });
         roundFindingContexts.push(findingContextFromFeedback(fb, finding));
@@ -799,7 +834,28 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
       const checkpointOutcome: ConvergenceOutcome = noBlocking
         ? 'converged'
         : (escalation ?? 'max_rounds');
-      const checkpoint = buildCheckpoint({
+      const ownedPin = outcome !== 'continue' && reviewPin && candidate && basis && !input.signal?.aborted &&
+        (!input.stillOwns || await input.stillOwns()) && await input.pinBuildReview?.(candidate, reviewAttemptId);
+      if (ownedPin && candidate && basis && ownedPin.treeSha === reviewPin?.treeSha &&
+          persisted.feedback.length === findings.length) {
+        const summary = buildCumulativeImplementationSummary({
+          rounds: buildImplementationSummaryRoundInputs(rounds),
+          completedAt: (options.clock ?? (() => new Date().toISOString()))()
+        });
+        completed = {
+          completedBuildReview: {
+            version: 1, runId: input.runId, tenant: input.tenant, buildStepId: input.runStep.id,
+            round: roundNumber, candidateSha: candidate, basis, source: lastHostCommit ? 'host_commit' : 'starting_commit',
+            ...(lastHostCommit ? { commitRound: lastHostCommit.round } : {}),
+            attemptId: reviewAttemptId, role: 'reviewer', verdict: reviewerResult.status,
+            findingIds: roundFindings.map(finding => finding.feedbackId),
+            ...(reviewDispatch.sessionId ? { sessionId: reviewDispatch.sessionId } : {})
+          },
+          cumulativeSummary: { ...summary, cumulativeSummary: summary.cumulativeSummary ||
+            summarizeChangedPaths(summary.changedFiles) || 'No file changes recorded in these reviewed rounds.' }
+        };
+      }
+      const checkpoint = { ...buildCheckpoint({
         step: input.stepDefinition.id,
         maxRounds,
         routes,
@@ -808,7 +864,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
         openFeedbackIds: collectOpenFeedbackIds(rounds, accumulatedDeclinedSignatures),
         lastImplementerLastPosition,
         lastReviewerLastPosition
-      });
+      }), ...completed };
       if (input.signal?.aborted) return cancelledConvergence;
       if (input.repair && input.recordRepairReview) {
         await input.recordRepairReview(checkpoint);
@@ -823,6 +879,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
             : { ...checkpoint, ...buildPauseContinuation(input.runStep.checkpointResult) }) as unknown as JsonValue
         }));
       } catch (err) {
+        if (completed.completedBuildReview) throw err;
         options.logger?.warn('convergence checkpoint persistence failed', {
           runId: input.runId,
           step: input.stepDefinition.id,
@@ -858,7 +915,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
 
     // Loop exited without converging — escalate.
     const finalOutcome: ConvergenceOutcome = escalation ?? 'max_rounds';
-    const checkpoint = buildCheckpoint({
+    const checkpoint = { ...buildCheckpoint({
       step: input.stepDefinition.id,
       maxRounds,
       routes,
@@ -867,7 +924,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
       openFeedbackIds: collectOpenFeedbackIds(rounds, accumulatedDeclinedSignatures),
       lastImplementerLastPosition,
       lastReviewerLastPosition
-    });
+    }), ...completed };
 
     // Decide directive for escalation: prefer 'needs_input' when the workflow allows it.
     const transitions = input.workflow.transitions as Record<string, Partial<Record<RunDirective, RunStepId>> | undefined>;

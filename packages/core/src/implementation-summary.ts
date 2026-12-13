@@ -34,12 +34,13 @@ export function hasFreshBuildIntent(value: JsonValue | null): boolean {
 
 export function publicBuildCheckpoint(value: JsonValue | null): JsonValue | null {
   const fields = checkpointObject(value);
-  if (!fields || !['firstBuildConversation', 'buildPauseBasis', 'buildPauseCommitSha', 'buildPauseVerification'].some(key => Object.hasOwn(fields, key))) return value;
+  if (!fields || !['firstBuildConversation', 'buildPauseBasis', 'buildPauseCommitSha', 'buildPauseVerification', 'completedBuildReview'].some(key => Object.hasOwn(fields, key))) return value;
   const publicFields = { ...fields };
   delete publicFields['buildPauseBasis'];
   delete publicFields['buildPauseCommitSha'];
   delete publicFields['buildPauseVerification'];
   delete publicFields['firstBuildConversation'];
+  delete publicFields['completedBuildReview'];
   return publicFields;
 }
 

@@ -51,6 +51,7 @@ interface Options {
   readonly selectedRun: Run | undefined;
   readonly selectedSteps: readonly RunStep[] | undefined;
   readonly startRunOpen: boolean;
+  readonly candidateBusy?: boolean;
   revealPane(): void;
   refreshDetail(): void;
   fallbackFocus(): HTMLElement | null;
@@ -122,7 +123,7 @@ export function useRunActions(options: Options) {
     return {
       run,
       startRunOpen: latest.current.startRunOpen,
-      runActionsBusy: owner.pending.has(run.id),
+      runActionsBusy: owner.pending.has(run.id) || (run.id === latest.current.selectedRun?.id && latest.current.candidateBusy === true),
       hasStepCandidates: runStepCandidates(run, steps).length > 0
     };
   }
@@ -306,6 +307,7 @@ export function useRunActions(options: Options) {
   const targetRun = invocation === undefined ? undefined : list.findRun(invocation.runId);
   return {
     menuItems, openMenu, outcome, dismiss, pending,
+    selectedPending: options.selectedRun !== undefined && owner.pending.has(options.selectedRun.id),
     rename: (run: Run, opener: HTMLElement) => start('rename-run', run.id, opener),
     undo: () => {
       if (outcome?.undo !== undefined) start('unarchive-run', outcome.undo.id, activeElement(), outcome.undo);

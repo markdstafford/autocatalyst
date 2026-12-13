@@ -148,7 +148,7 @@ export function createReviewedExecutionDispatcher(
       try {
         const result = await unitOfWork.runWithCheckpoint(augmentedInput);
         workResult = result.workResult;
-        if (input.specReview || input.reviewedOccurrence || input.repair) recorded = { ...(result.sessionId ? { sessionId: result.sessionId } : {}),
+        if (input.specReview || input.reviewedOccurrence || input.repair || input.publicationReview) recorded = { ...(result.sessionId ? { sessionId: result.sessionId } : {}),
           ...(result.modelPrincipal ? { modelPrincipal: result.modelPrincipal } : {}),
           ...(result.repairSessionFailure ? { repairSessionFailure: result.repairSessionFailure } : {}) };
         checkpointResult = result.checkpointResult;

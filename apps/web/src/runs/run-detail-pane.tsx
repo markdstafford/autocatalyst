@@ -17,7 +17,7 @@
  * bridge; when the overlay is open the footer is covered, so those controls move into the
  * overlay and the bridge clears.
  */
-import type { Run } from '@autocatalyst/api-contract';
+import type { Run, RunStep } from '@autocatalyst/api-contract';
 import { Maximize2 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 
@@ -51,6 +51,7 @@ import { Tooltip } from '../ui/tooltip.js';
 import { TabPanel, Tabs } from '../ui/tabs.js';
 
 export interface RunDetailPaneProps {
+  readonly operatorActionPending?: boolean;
   /** The selected run, or undefined in the no-runs state. Read from the list state. */
   readonly run: Run | undefined;
   readonly detail: RunDetailState;
@@ -66,6 +67,7 @@ export interface RunDetailPaneProps {
 const EMPTY_PANE_BAR = <div data-testid="pane-bar" className="h-pane-bar shrink-0 border-b border-border px-3" />;
 
 export function RunDetailPane({
+  operatorActionPending,
   run,
   detail,
   currentPrincipalId, currentPrincipalIsHuman, runActions, actionOutcome, titleEditor, onRename
@@ -97,7 +99,7 @@ export function RunDetailPane({
         </>
       ) : (
         <RunDetailBody run={run} detail={detail} currentPrincipalId={currentPrincipalId} currentPrincipalIsHuman={currentPrincipalIsHuman}
-          runActions={runActions} actionOutcome={actionOutcome} titleEditor={titleEditor} onRename={onRename} />
+          operatorActionPending={operatorActionPending === true} runActions={runActions} actionOutcome={actionOutcome} titleEditor={titleEditor} onRename={onRename} />
       )}
     </aside>
   );
@@ -109,10 +111,11 @@ interface RunDetailBodyProps extends Pick<RunDetailPaneProps, 'runActions' | 'ac
   readonly currentPrincipalId: string | undefined;
   readonly currentPrincipalIsHuman: boolean | undefined;
   readonly onRename: RunDetailPaneProps['onRename'];
+  readonly operatorActionPending: boolean;
 }
 
 function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuman, runActions,
-  actionOutcome, titleEditor, onRename }: RunDetailBodyProps): ReactNode {
+  actionOutcome, titleEditor, onRename, operatorActionPending }: RunDetailBodyProps): ReactNode {
   const [keptTabId, setKeptTabId] = useState<RunDetailTabId>('summary');
   const [overlay, setOverlay] = useState<{ runId: string; tab: 'spec' | 'acceptance' }>();
   const expandRef = useRef<HTMLElement>(null);
@@ -282,8 +285,14 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
             <div className="space-y-2">
               {detail.guidancePause.kind !== 'spec' && detail.guidancePause.verification
                 ? <VerificationEvidence step={detail.guidancePause.verification} readLog={detail.readVerificationLog} /> : null}
-              <GuidanceReply key={detail.guidancePause.stepId} pause={detail.guidancePause} answer={detail.answerGuidance} />
+              <fieldset disabled={detail.candidateBusy}>
+                <GuidanceReply key={detail.guidancePause.stepId} pause={detail.guidancePause} answer={detail.answerGuidance} />
+              </fieldset>
             </div>
+          ) : null}
+          {detail.exactCandidateStep && currentPrincipalIsHuman !== false ? (
+            <ExactCandidatePanel key={detail.exactCandidateStep.id} step={detail.exactCandidateStep}
+              disabled={operatorActionPending || detail.candidateBusy === true || detail.guidanceBusy === true} detail={detail} />
           ) : null}
         </div>
         <Tabs
@@ -400,7 +409,57 @@ function GuidanceReply({ pause, answer }: {
       <p className="text-sm">{pause.kind === 'spec' ? `Spec ${pause.role === 'implementer' ? 'author' : 'reviewer'} asks:` : pause.kind === 'repair' ? 'CI repair needs guidance:' : 'Build needs guidance:'} {pause.question}</p>
       <Textarea aria-label={pause.kind === 'spec' ? 'Answer spec question' : pause.kind === 'repair' ? 'Give CI repair guidance' : 'Give build guidance'} value={body} onChange={event => setBody(event.target.value)} rows={2} />
       {error ? <p role="alert" className="text-sm text-red">{error}</p> : null}
-      <Button type="submit" disabled={busy || !body.trim()}>Send answer</Button>
+      <Button type="submit" disabled={busy || !body.trim()}>{pause.kind === 'build' ? 'Send guidance' : 'Send answer'}</Button>
     </form>
   );
+}
+
+function ExactCandidatePanel({ step, detail, disabled }: { step: RunStep; detail: RunDetailState; disabled: boolean }) {
+  const [confirmed, setConfirmed] = useState(false);
+  const [selected, setSelected] = useState<Record<string, boolean>>({});
+  const [notes, setNotes] = useState<Record<string, string>>({});
+  const [status, setStatus] = useState<{ text: string; error?: boolean }>();
+  const action = step.candidateAction;
+  if (!action) return step.candidateUnavailable ? <p className="text-sm text-subtext">{step.candidateUnavailable.message}</p> : null;
+  const accepting = action.kind === 'accept_candidate';
+  const findings = accepting ? action.eligibleFindingIds : [];
+  const settlements = findings.filter(id => selected[id]).map(feedbackId => ({ feedbackId, reason: notes[feedbackId]?.trim() ?? '' }));
+  const blocked = accepting && (action.requiredFindingIds.some(id => !selected[id]) || action.nonWaivableBlockingFindingIds.length > 0);
+  const title = (id: string) => detail.candidateFeedback?.find(item => item.id === id)?.title ?? id;
+  return <form className="mt-3 space-y-2 text-sm" onSubmit={event => {
+    event.preventDefault();
+    if (!confirmed || disabled || blocked || settlements.some(item => !item.reason) || !detail.submitCandidate) return;
+    setStatus({ text: 'Submitting exact candidate decision…' });
+    setConfirmed(false);
+    void detail.submitCandidate(step.id, settlements).then(result => {
+      if (result.status === 'ok') setStatus({ text: 'Decision recorded. Verification will continue through the normal workflow.' });
+      else setStatus({ text: decisionErrorInfo(result.error).message, error: true });
+    });
+  }}>
+    <p className="font-medium">{accepting ? 'Accept reviewed candidate and verify' : 'Resume through verification'}</p>
+    {!accepting ? <p>Stopped step: {action.stoppedStep}</p> : null}
+    <p>Branch: <code>{action.branch}</code></p>
+    <p>Build-reviewed commit: <code className="break-all">{action.buildReviewedSha}</code></p>
+    <p>Review: <code className="break-all">{action.buildReviewStepId}</code> · round {action.buildReviewRound}</p>
+    <p>Retained head to verify: <code className="break-all">{action.candidateSha}</code></p>
+    {action.proofKind === 'spec_freeze' ? <p>The host proved the shipped-spec update. Fresh checks will run on the retained head.</p> : null}
+    <p className="text-subtext">The offer is based on saved evidence. Live workspace and remote state are checked on submission.</p>
+    <fieldset disabled={disabled} className="space-y-2">
+      {findings.map(id => <div key={id} className="space-y-1">
+        <label className="flex gap-2"><input type="checkbox" checked={selected[id] === true}
+          onChange={event => setSelected(previous => ({ ...previous, [id]: event.target.checked }))} />
+          Accept without a fix: {title(id)} {accepting && action.requiredFindingIds.includes(id) ? '(required)' : ''}</label>
+        {selected[id] ? <Textarea aria-label={`Reason for ${title(id)}`} rows={2} maxLength={4000} value={notes[id] ?? ''}
+          onChange={event => setNotes(previous => ({ ...previous, [id]: event.target.value }))} /> : null}
+      </div>)}
+      {accepting && action.nonWaivableBlockingFindingIds.length > 0 ? <p>Cannot settle here: {action.nonWaivableBlockingFindingIds.map(title).join(', ')}</p> : null}
+      {accepting && findings.length > 0 ? <p>Unselected warnings and informational findings stay open for implementation review.</p> : null}
+      <label className="flex gap-2"><input type="checkbox" checked={confirmed}
+        onChange={event => setConfirmed(event.target.checked)} /> Confirm this exact retained head</label>
+      <Button type="submit" disabled={!confirmed || blocked || settlements.some(item => !item.reason)}>
+        {accepting ? 'Accept reviewed candidate and verify' : 'Resume through verification'}
+      </Button>
+    </fieldset>
+    {status ? <p role={status.error ? 'alert' : 'status'}>{status.text}</p> : null}
+  </form>;
 }

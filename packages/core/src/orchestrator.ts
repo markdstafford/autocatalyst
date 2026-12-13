@@ -1,4 +1,9 @@
 import {
+  CandidateRefusal, candidateAction, candidateFields, candidateFindings, completeExactPrObservation, exactCandidate, publicCandidateCheckpoint,
+  readCompletedBuildReview, selectExactCandidate, verifyOriginalFreeze, type ExactCandidate
+} from './exact-candidate.js';
+import { parseSpecFrontmatter } from './spec-frontmatter.js';
+import {
   buildPauseBasis, buildPauseBinding, buildPauseCheckpoint, buildPauseContinuation, buildPauseDiagnostics,
   linkedBuildPause, readBuildPause, readBuildPausePin, verifyBuildPause,
   type BuildPauseJournal
@@ -23,7 +28,7 @@ import { assignTestingGuideItemIds, authorTestingGuide } from './testing-guide.j
 import { failedTestingItemFeedbackBody, patchTestingGuideItems, readWorkingTestingGuidePass, testingGuidePassView } from './testing-guide-results.js';
 import { TestingGuidePassConflictError, type TestingGuidePassDecision, type TestResultRepository } from './domain-repositories.js';
 import type { StoredTestingGuide, TestingGuideRepository } from './domain-repositories.js';
-import { ArchivedRunRecoveryError, RunTransitionConflictError } from './domain-repositories.js';
+import { ArchivedRunRecoveryError, ExactCandidateDecisionConflictError, RunTransitionConflictError } from './domain-repositories.js';
 import { workflowOwnedSteps } from './run-transition.js';
 import { StaleDispatchError, type CommitDispatchResult } from './dispatch-result-commits.js';
 import { convergenceCheckpointSchema, projectIssueMetadata, type ConvergenceCheckpoint } from '@autocatalyst/api-contract';
@@ -102,9 +107,9 @@ import { handlePullRequestOpen, matchesPublication } from './pr-open-handler.js'
 import { admitVerification, declarationPinSchema, pendingVmVerification, pinDeclaration, priorOccurrence, recordVerificationExecution, verificationExecutorMatches, repairHandoff, repairLastCheck, verificationCheckpoint, verificationRecovery, verificationRecoverySchema, verificationReference,
   verificationSatisfied, verificationSlot, unstartedPhases, type VerificationCheckpoint, type VerificationExecutionPort,
   type VerificationRepairHandoff, type RepairLastCheck } from './run-verification.js';
-import { fullGitSha, initialPullRequestBase, publicationAttestation, publicationEpoch, resolveIntegrationBinding, resolvePublicationBinding, resolvePublicationProject, type PublicationGitPort } from './pr-publication.js';
+import { fullGitSha, initialPullRequestBase, publicationAttestation, publicationAttestationSchema, publicationEpoch, resolveIntegrationBinding, resolvePublicationBinding, resolvePublicationProject, type PublicationGitPort } from './pr-publication.js';
 import { buildCumulativeImplementationSummary, buildImplementationSummaryRoundInputs, hasFreshBuildIntent,
-  normalBuildHistory, publicBuildCheckpoint, readBuildHandoffOccurrence } from './implementation-summary.js';
+  normalBuildHistory, publicBuildCheckpoint, readBuildHandoffOccurrence, readStoredBuildSummary } from './implementation-summary.js';
 import {
   detectPullRequestMerges,
   refreshPullRequest,
@@ -188,6 +193,7 @@ export interface RunWorkInput {
   readonly testingGuideCorrection?: string;
   readonly repairReapproval?: string;
   readonly publicationReview?: import('./pr-finalize.js').PublicationReviewSnapshot;
+  readonly exactCandidateSummary?: import('./implementation-summary.js').CumulativeImplementationSummary;
 }
 
 export type CancelledWorkResult = { readonly directive: 'cancelled' };
@@ -236,6 +242,8 @@ type DraftApprovalProof = { review: DraftReview; project: Project; docsBasis?: D
 export interface ApplyOrchestratedDirectiveInput {
   readonly [draftApprovalProof]?: DraftApprovalProof;
   readonly [repairEditClaim]?: RepairAttempt;
+  readonly candidateAcceptance?: import('./domain-repositories.js').ExactCandidateAcceptance;
+  readonly exactPrAttachment?: import('./domain-repositories.js').ExactPrAttachment;
   readonly openDraft?: true;
   readonly refreshDraftReview?: true;
   readonly draftPullRequest?: DraftPullRequestTransition;
@@ -362,6 +370,10 @@ export interface Orchestrator {
   dispatch(input: DispatchRunInput): Promise<OrchestratedRunResult>;
   tick(input: TickInput): Promise<TickResult>;
   replyToRun(input: ReplyToRunInput): Promise<ReplyToRunResult>;
+  candidateOffer?(run: Run, steps: readonly RunStep[]): Promise<Pick<RunStep, 'candidateAction' | 'candidateUnavailable'>>;
+  recoverExactCandidate?(input: OperatorTransitionInput & {
+    failedStepId: string; candidateSha: string
+  }): Promise<RecoverFailedRunResult>;
   resumeRepair?(input: OperatorTransitionInput): Promise<OrchestratedRunResult | null>;
   workspaceHeld?(input: DispatchRunInput): Promise<boolean>;
   detectMerges(tenant: string, admitCiRepair?: boolean): Promise<PullRequestStatusReconciliationResult>;
@@ -457,6 +469,16 @@ function unwrapCause(error: unknown): unknown {
     return error.cause;
   }
   return undefined;
+}
+
+// The checkpoint fences two connections; this set distinguishes a live
+// same-process dispatch from a retired local claim without inferring ownership from a session ID.
+const liveExactClaims = new Set<string>();
+
+function exactClaimIsLive(claim: NonNullable<ExactCandidate['claim']>) {
+  if (claim.pid === process.pid) return liveExactClaims.has(claim.token);
+  try { process.kill(claim.pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
 }
 
 class TestingGuideAdvanceInterrupted extends Error {
@@ -732,7 +754,7 @@ export class DefaultOrchestrator implements Orchestrator {
         const result = await this.#applyDirectiveUnderLock(directive, source, decision, docsTransition);
         // The next dispatch needs its persisted checkpoint, including a private spec answer.
         await admit(result);
-        return { ...result, runStep: { ...result.runStep, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(withoutTestEditEvidence(result.runStep.checkpointResult)))) } };
+        return { ...result, runStep: { ...result.runStep, checkpointResult: publicCandidateCheckpoint(publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(withoutTestEditEvidence(result.runStep.checkpointResult))))) } };
       }, admit);
     } finally {
       if (this.#runMutationTails.get(key) === tail) this.#runMutationTails.delete(key);
@@ -1126,12 +1148,39 @@ export class DefaultOrchestrator implements Orchestrator {
     const origin = input.origin ?? 'runner';
     const revisionDraftReview = fromStep === 'implementation.human_review' && input.directive === 'revise' && origin === 'human' && existing.earlyDraftPullRequest
       ? draftReview(source?.runStep ?? await this.#openRunStep(existing)) : undefined;
-    const checkpoint = approvedDraft ? { verificationStepId: approvedDraft.verificationStepId, draftReview: approvedDraft, draftApproved: true }
+    const initialExact = exactCandidate(source?.runStep ?? await this.#openRunStep(existing), existing);
+    const activeExact = initialExact ? exactCandidate(await this.#openRunStep(existing), existing) ?? initialExact : undefined;
+    const continuedExact = exactCandidate(source?.runStep && input.checkpointResult !== undefined
+      ? { ...source.runStep, checkpointResult: input.checkpointResult } : undefined, existing) ?? activeExact;
+    const carryExact = continuedExact && input.directive === 'advance' && [
+      'implementation.integrate', 'implementation.verify', 'implementation.testing_guide', 'implementation.human_review',
+      'pr.integrate', 'pr.verify', 'pr.finalize'
+    ].includes(fromStep) && candidateFields(input.destinationCheckpointResult)['kind'] !== 'docs_producer';
+    const { claim: _closedClaim, ...nextExact } = continuedExact ?? {};
+    const destinationCheckpoint = carryExact
+      ? { ...candidateFields(input.destinationCheckpointResult), exactCandidate: nextExact } : input.destinationCheckpointResult;
+    const currentPublication = fromStep === 'pr.open' && (input.directive === 'fail' || input.directive === 'revise') ? await this.#openRunStep(existing) : undefined;
+    let checkpoint = approvedDraft ? { verificationStepId: approvedDraft.verificationStepId, draftReview: approvedDraft, draftApproved: true }
       : fromStep === 'implementation.human_review' && input.directive === 'revise' &&
       origin === 'human' && input.principal?.kind === 'human' ? {
         ...implementationRevisionMarker,
         ...(revisionDraftReview ? { draftReview: revisionDraftReview } : {})
       } : input.checkpointResult;
+    if (checkpoint !== undefined && currentPublication) {
+      const previous = candidateFields(currentPublication.checkpointResult);
+      checkpoint = { ...candidateFields(checkpoint),
+        ...(previous['publicationReadOnly'] === true ? { publicationReadOnly: true } : {}),
+        ...(previous['publicationEffectPending'] === true ? { publicationEffectPending: true } : {}),
+        ...(previous['receipt'] && !candidateFields(checkpoint)['receipt'] ? { receipt: previous['receipt'] } : {}) };
+    }
+    if (activeExact && input.directive === 'fail') this.#logger?.warn('Exact candidate continuation stopped.', {
+      event: 'exact_candidate_stopped', runId: existing.id, runStepId: source?.runStep?.id ?? input.expectedStepId,
+      sourceStepId: activeExact.sourceStepId, reviewedSha: activeExact.buildReviewedSha, retainedSha: activeExact.candidateSha,
+      code: normalizedFailureReason
+    });
+    if (activeExact && checkpoint !== undefined && input.reason !== 'spec_freeze_failed') {
+      checkpoint = { ...candidateFields(checkpoint), exactCandidate: continuedExact! };
+    }
     if (origin === 'system' && (fromStep === 'pr.finalize' || fromStep === 'pr.open') &&
         checkpoint !== null && typeof checkpoint === 'object' && !Array.isArray(checkpoint) &&
         'kind' in checkpoint && checkpoint.kind === 'publication_stop' && 'code' in checkpoint) {
@@ -1239,13 +1288,15 @@ export class DefaultOrchestrator implements Orchestrator {
         ...(input.refreshPublication ? { refreshPublication: true, ...(this.#verification ? { verifyPublicationRefresh: true } : {}) } : {}),
         ...(input.reopenVerifiedDocs ? { reopenVerifiedDocs: true } : {}),
         ...(input.openDraft ? { openDraft: true } : {}),
+        ...(input.candidateAcceptance ? { candidateAcceptance: input.candidateAcceptance } : {}),
+        ...(input.exactPrAttachment ? { exactPrAttachment: input.exactPrAttachment } : {}),
         ...(approvedDraft ? { expectedDraftReview: approvedDraft } : {}),
         ...(input.draftPullRequest ? { draftPullRequest: input.draftPullRequest } : {}),
         ...(finalizerReturn || input.refreshDraftReview ? { refreshDraftReview: true } : {}),
         ...(input.publicationProvenance !== undefined ? { publicationProvenance: input.publicationProvenance } : {}),
         ...(checkpoint !== undefined ? { checkpointResult: checkpoint } : {}),
         ...(finalizerReturn ? { destinationCheckpointResult: { draftEpochReset: true } } :
-          input.destinationCheckpointResult !== undefined ? { destinationCheckpointResult: input.destinationCheckpointResult } : {}),
+          destinationCheckpoint !== undefined ? { destinationCheckpointResult: destinationCheckpoint } : {}),
         ...(normalizedFailureReason !== undefined ? { reason: normalizedFailureReason } : {}),
         ...(this.#clock !== undefined ? { clock: this.#clock } : {})
       });
@@ -1349,7 +1400,7 @@ export class DefaultOrchestrator implements Orchestrator {
             return reservation.controller = new AbortController();
           });
           try {
-            return await this.#dispatchReserved(input, reservation, apply, commit, commitTransition, controller.signal);
+            return await this.#dispatchClaimedExact(input, reservation, apply, commit, commitTransition, controller.signal);
           } finally {
             if (reservation.controller === controller) delete reservation.controller;
           }
@@ -1361,7 +1412,7 @@ export class DefaultOrchestrator implements Orchestrator {
           const current = await this.#runs.findById(run.id);
           const step = current === null ? null : await this.#openRunStep(current);
           if (current !== null && step !== null) {
-            result = { run: current, runStep: { ...step, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(withoutTestEditEvidence(step.checkpointResult)))) } };
+            result = { run: current, runStep: { ...step, checkpointResult: publicCandidateCheckpoint(publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(withoutTestEditEvidence(step.checkpointResult))))) } };
           } else failure = new OrchestratorError('conflict', 'Dispatch source changed.');
         } else {
           failure = error;
@@ -1421,6 +1472,10 @@ export class DefaultOrchestrator implements Orchestrator {
     return run.currentStep === 'implementation.build' && !!readBuildPause(await this.#openRunStep(run), run);
   }
 
+  async hasAdmittedExactCandidate(run: Run): Promise<boolean> {
+    return exactCandidate(await this.#openRunStep(run), run) !== undefined;
+  }
+
   async hasPendingVmVerification(run: Run): Promise<boolean> {
     return verificationSlot(run.currentStep)?.integrate === false && !!pendingVmVerification(await this.#openRunStep(run));
   }
@@ -1434,6 +1489,39 @@ export class DefaultOrchestrator implements Orchestrator {
       void this.dispatch({ runId: run.id, tenant: run.tenant }).catch(error => {
         this.#logger?.warn('Build pause recovery deferred.', { runId: run.id, ...this.#safeCause(error) });
       });
+    }
+  }
+
+  async #dispatchClaimedExact(input: DispatchRunInput, source: DispatchSource, apply: Orchestrator['applyDirective'],
+    commit: CommitDispatchResult, commitTransition: CommitDispatchTransition, signal: AbortSignal) {
+    const { run, runStep } = source;
+    const proof = exactCandidate(runStep, run);
+    if (!proof || !runStep || !this.#runSteps) return this.#dispatchReserved(input, source, apply, commit, commitTransition, signal);
+    if (proof.claim) {
+      if (exactClaimIsLive(proof.claim)) throw new StaleDispatchError();
+      // VM recovery already knows how to settle an interrupted intent and its lease.
+      if (pendingVmVerification(runStep)) return this.#dispatchReserved(input, source, apply, commit, commitTransition, signal);
+      // Keep the interrupted occurrence's receipts and effect markers. A new decision
+      // must resolve them; a restarted dispatcher never repeats the claimed effect.
+      return apply({ ...input, expectedStepId: runStep.id, origin: 'system', directive: 'fail',
+        reason: runStep.step === 'pr.open' && !candidateFields(runStep.checkpointResult)['publicationReadOnly']
+          ? 'publication_unproved' : 'candidate_unproved' });
+    }
+    const token = randomUUID();
+    liveExactClaims.add(token);
+    try {
+      const claimed = await commit(() => this.#runSteps!.updateCheckpoint({
+        runId: run.id, tenant: run.tenant, runStepId: runStep.id, expectedOpen: true, expectedCheckpoint: runStep.checkpointResult,
+        checkpointResult: { ...candidateFields(runStep.checkpointResult), exactCandidate: { ...proof, claim: { token, pid: process.pid } } }
+      }));
+      if (!claimed || signal.aborted) throw new StaleDispatchError();
+      if (runStep.step === 'implementation.testing_guide') {
+        const refusal = await this.#checkCandidatePins(run, proof);
+        if (refusal) return await apply({ ...input, expectedStepId: runStep.id, origin: 'system', directive: 'fail', reason: refusal });
+      }
+      return await this.#dispatchReserved(input, { ...source, runStep: claimed }, apply, commit, commitTransition, signal);
+    } finally {
+      liveExactClaims.delete(token);
     }
   }
 
@@ -1744,6 +1832,22 @@ export class DefaultOrchestrator implements Orchestrator {
         commitResult: commit,
         signal,
         stillOwns: () => this.#dispatchSourceMatches(source),
+        ...(!claimed && !repairOccurrence(runStep) && buildPauseBasis(runStep.checkpointResult) ? {
+          pinBuildReview: async (sha: string, attemptId: string) => {
+            const binding = await this.#verificationBinding(run).catch(() => null);
+            const git = this.#pullRequestOpenDependencies?.publicationGit;
+            if (!binding || !git?.readTree || buildPauseBinding(binding.project.id, binding.workspace) !==
+                buildPauseBasis(runStep.checkpointResult)?.binding || await git.workspaceHeld?.(binding.workspace) ||
+                await this.#verification?.executor?.workspaceHeld?.(binding.workspace.workspaceRepoRoot) ||
+                await git.readCandidate(binding.workspace) !== sha) return undefined;
+            const earlierIntegration = [...runSteps].reverse().find(row => row.step === 'implementation.integrate_before_build' &&
+              row.occurrence.index < runStep.occurrence.index && verificationCheckpoint(row)?.activity.outcome === 'integrated');
+            const target = verificationCheckpoint(priorOccurrence(runSteps, runStep))?.activity.targetSha ??
+              verificationCheckpoint(earlierIntegration)?.activity.targetSha ?? await git.readTarget(binding.workspace);
+            const treeSha = await git.readTree(binding.workspace, sha);
+            return target && treeSha ? { occurrenceId: attemptId, candidateSha: sha, targetSha: target, treeSha } : undefined;
+          }
+        } : {}),
         resumedReviewerFeedbackIds: [...reviewerHistory.resumed],
         revisionReviewerFindings: reviewerHistory.revisionFindings,
         ...(readNormalBuildConversation ? { readNormalBuildConversation } : {}),
@@ -1776,7 +1880,7 @@ export class DefaultOrchestrator implements Orchestrator {
       const convergenceClock = this.#clock ?? (() => new Date().toISOString());
       const buildCheckpoint = { ...result.checkpointResult, ...buildPauseContinuation(boundBuild?.checkpointResult) };
       let enrichedCheckpoint: unknown = buildCheckpoint;
-      if (result.checkpointResult.rounds.length > 0) {
+      if (!result.checkpointResult.cumulativeSummary && result.checkpointResult.rounds.length > 0) {
         try {
           const cumulativeSummary = buildCumulativeImplementationSummary({
             rounds: buildImplementationSummaryRoundInputs(result.checkpointResult.rounds),
@@ -1827,6 +1931,7 @@ export class DefaultOrchestrator implements Orchestrator {
 
     const prDeps = this.#pullRequestOpenDependencies;
     const publication = run.currentStep === 'pr.finalize' ? prDeps?.publicationGit : undefined;
+    const exactFinalize = run.currentStep === 'pr.finalize' ? exactCandidate(source.runStep, run) : undefined;
     let verifiedForPublication: string | undefined;
     let integrated: { workspace: Awaited<ReturnType<typeof resolvePublicationBinding>>['workspace']; sourceSha: string; targetSha: string; headSha: string } | undefined;
     let finalizationStepId: string | undefined;
@@ -1841,6 +1946,14 @@ export class DefaultOrchestrator implements Orchestrator {
         refreshCount: epoch.count, sourcePushed: epoch.sourcePushed, ...details
       }
     });
+    const stopExactFinalization = (code: string) => apply({
+      ...input, origin: 'system', directive: 'fail', reason: code,
+      checkpointResult: { kind: 'exact_candidate_stop', code }
+    });
+    if (exactFinalize) {
+      const refusal = await this.#checkCandidatePins(run, exactFinalize);
+      if (refusal) return stopExactFinalization(refusal);
+    }
     if (run.currentStep === 'pr.finalize') {
       const workflow = await this.#requireWorkflow({ kind: 'existing_run', run });
       if (!claimed && workflow.transitions['implementation.human_review']?.advance === 'docs.update') {
@@ -1888,6 +2001,9 @@ export class DefaultOrchestrator implements Orchestrator {
         const prior = priorOccurrence(history, current);
         const verified = verificationCheckpoint(prior)?.activity;
         const laneReceipt = repairOccurrence(prior);
+        if (exactFinalize && (prior?.step !== 'pr.verify' || verified?.outcome === 'reused' ||
+            !verificationSatisfied(verified) || verified?.candidateSha !== exactFinalize.currentSha ||
+            verified.targetSha !== exactFinalize.targetSha)) return stopExactFinalization('candidate_unproved');
         if (prior?.step !== 'pr.verify' || !verificationSatisfied(verified) || verified?.repository !== workspace.repository ||
             verified.base !== workspace.base || verified.branch !== workspace.branch || !verified.sourceSha || !verified.targetSha || !verified.candidateSha ||
             (claimed && (verificationReference(current) !== prior.id || laneReceipt?.laneId !== claimed.laneId ||
@@ -1899,6 +2015,7 @@ export class DefaultOrchestrator implements Orchestrator {
           return apply({ ...input, expectedStepId: current.id, origin: 'system', directive: 'revise', refreshPublication: true });
         }
         if (await publication.readCandidate(workspace) !== verified.candidateSha) {
+          if (exactFinalize) return stopExactFinalization('candidate_changed');
           return publicationStop('pr_publication_candidate_changed', { ...evidence, safeReason: 'candidate_changed' });
         }
         integrated = { workspace, sourceSha: verified.sourceSha, targetSha: verified.targetSha, headSha: verified.candidateSha };
@@ -1939,7 +2056,11 @@ export class DefaultOrchestrator implements Orchestrator {
     const treeSha = integrated && publication?.readTree
       ? await publication.readTree(integrated.workspace, integrated.headSha) : undefined;
     if (treeSha === null) return publicationStop('pr_integration_workspace_unavailable', { safeReason: 'tree_unavailable' });
+    const reviewedBuild = exactFinalize && await this.#runSteps?.findById(exactFinalize.buildReviewStepId);
+    const reviewedSummary = reviewedBuild && readStoredBuildSummary(reviewedBuild);
+    if (exactFinalize && !reviewedSummary) return stopExactFinalization('candidate_unproved');
     const baseWorkInput: RunWorkInput = { runId: input.runId, run, tenant: input.tenant, signal,
+      ...(reviewedSummary ? { exactCandidateSummary: reviewedSummary } : {}),
       ...(integrated && finalizationStepId ? { publicationReview: {
         occurrenceId: finalizationStepId, candidateSha: integrated.headSha, targetSha: integrated.targetSha,
         ...(treeSha ? { treeSha } : {})
@@ -1953,6 +2074,13 @@ export class DefaultOrchestrator implements Orchestrator {
       ? { ...baseWorkInput, toolPolicyMode: 'read_only', ...(repairReapproval ? { repairReapproval } : {}) }
       : baseWorkInput;
     if (signal.aborted) throw new StaleDispatchError();
+    if (exactFinalize) {
+      const refusal = await this.#checkCandidatePins(run, exactFinalize);
+      if (refusal) return stopExactFinalization(refusal);
+      if (!verifiedForPublication || !await this.#verificationWriteAllowed(run, verifiedForPublication, exactFinalize.currentSha)) {
+        return stopExactFinalization('verification_executor_unavailable');
+      }
+    }
     const result = await unitOfWork.run(workInput);
     if (result.directive === 'cancelled' || signal.aborted || !await this.#dispatchSourceMatches(source)) throw new StaleDispatchError();
     if (boundBuild && result.directive === 'needs_input' &&
@@ -2002,7 +2130,10 @@ export class DefaultOrchestrator implements Orchestrator {
           });
         }
         const parsed = finalized.value;
-        const invalidateCandidate = () => apply({
+        const invalidateCandidate = () => exactFinalize
+          ? apply({ ...input, directive: 'fail', origin: 'system', reason: 'candidate_changed',
+            checkpointResult: { kind: 'exact_candidate_stop', code: 'candidate_changed' } })
+          : apply({
           runId: run.id, tenant: run.tenant, origin: 'system', directive: 'advance',
           ...(finalizationStepId !== undefined ? { expectedStepId: finalizationStepId } : {}),
           checkpointResult: { kind: 'publication_candidate_invalidated',
@@ -2058,6 +2189,15 @@ export class DefaultOrchestrator implements Orchestrator {
         // Freeze failure becomes a `fail` directive with reason `spec_freeze_failed` so the
         // run never advances to pr.open with an unfrozen spec.
         let publishSha = integrated?.headSha;
+        let freezeDescriptor: { version: 1; artifactPath: string; shippedAt: string } | undefined;
+        if (exactFinalize) {
+          const refusal = await this.#checkCandidatePins(run, exactFinalize);
+          if (refusal) return apply({ ...input, directive: 'fail', origin: 'system', reason: refusal,
+            checkpointResult: { kind: 'exact_candidate_stop', code: refusal } });
+          if (!verifiedForPublication || !await this.#verificationWriteAllowed(run, verifiedForPublication, exactFinalize.currentSha)) {
+            return apply({ ...input, directive: 'fail', origin: 'system', reason: 'verification_executor_unavailable' });
+          }
+        }
         const isSpecBearingWorkflow = run.workKind === 'feature' || run.workKind === 'enhancement';
         if ((!claimed?.evidence.pr || claimed.evidence.pr.draft) && isSpecBearingWorkflow && this.#specFreezeDependencies !== undefined) {
           if (this.#resolveWorkspaceContext === undefined) {
@@ -2081,8 +2221,23 @@ export class DefaultOrchestrator implements Orchestrator {
             });
           }
           try {
+            if (exactFinalize && (exactFinalize.originalFreezeStepId || exactFinalize.prPin)) {
+              const path = await this.#artifactFreezePath(run);
+              const blob = path && integrated && await publication?.readBlob?.(integrated.workspace, integrated.headSha, path);
+              if (!blob || parseSpecFrontmatter(blob).status !== 'complete') {
+                return apply({ ...input, directive: 'fail', origin: 'system', reason: exactFinalize.prPin ? 'pr_binding_changed' : 'candidate_unproved' });
+              }
+            } else if (finalizationStepId && this.#runSteps) {
+              // Distinguish a technical stop before any freeze effect from an interrupted write.
+              const active = await this.#runSteps.findById(finalizationStepId);
+              if (!active || active.endedAt !== null) throw new StaleDispatchError();
+              await this.#runSteps.updateCheckpoint({ runId: run.id, tenant: run.tenant, runStepId: active.id,
+                expectedOpen: true, expectedCheckpoint: active.checkpointResult,
+                checkpointResult: { ...candidateFields(active.checkpointResult), freezeWriteStarted: true } });
+            }
             const freeze = await this.#freezeRunSpecForPullRequest(
-              { run, workspaceRepoRoot: workspaceForFreeze.workspaceRepoRoot },
+              { run, workspaceRepoRoot: workspaceForFreeze.workspaceRepoRoot,
+                ...(exactFinalize?.prPin || exactFinalize?.originalFreezeStepId ? { requireIdempotent: true } : {}) },
               this.#specFreezeDependencies
             );
             if (integrated !== undefined) {
@@ -2090,6 +2245,12 @@ export class DefaultOrchestrator implements Orchestrator {
                 return invalidateCandidate();
               }
               publishSha = freeze.commitSha ?? integrated.headSha;
+              if (freeze.commitSha) freezeDescriptor = {
+                version: 1, artifactPath: freeze.artifactPath, shippedAt: freeze.shippedAt
+              };
+              if (freeze.commitSha && (exactFinalize?.originalFreezeStepId || exactFinalize?.prPin)) {
+                return apply({ ...input, directive: 'fail', origin: 'system', reason: 'pr_binding_changed' });
+              }
             }
           } catch (cause) {
             const safeCode = cause instanceof SpecFreezeError ? cause.code : 'spec_freeze_failed';
@@ -2102,7 +2263,7 @@ export class DefaultOrchestrator implements Orchestrator {
               directive: 'fail',
               tenant: input.tenant,
               reason: 'spec_freeze_failed',
-              ...(frozenSourceSha ? { checkpointResult: { kind: 'publication_freeze_recovery', frozenSourceSha } } : {}),
+              checkpointResult: frozenSourceSha ? { kind: 'publication_freeze_recovery', frozenSourceSha } : source.runStep?.checkpointResult ?? null,
               origin: 'runner'
             });
           }
@@ -2119,7 +2280,9 @@ export class DefaultOrchestrator implements Orchestrator {
                 repository: integrated.workspace.repository, branch: integrated.workspace.branch,
                 base: integrated.workspace.base, targetSha: integrated.targetSha, reviewedSha: integrated.headSha, publishSha,
                 ...(verifiedForPublication ? { verificationStepId: verifiedForPublication } : {}),
-                ...(treeSha ? { reviewedTree: treeSha, reviewOccurrenceId: finalizationStepId! } : {})
+                ...(treeSha ? { reviewedTree: treeSha, reviewOccurrenceId: finalizationStepId! } : {}),
+                ...(freezeDescriptor ? { freeze: freezeDescriptor } : {}),
+                ...(exactFinalize?.originalFreezeStepId ? { originalFreezeStepId: exactFinalize.originalFreezeStepId } : {})
               },
               integration: { sourceSha: integrated.sourceSha, refreshCount: epoch.count }
             } : {})
@@ -2413,6 +2576,7 @@ export class DefaultOrchestrator implements Orchestrator {
     const history = [...await repository.listByRun(run.id)].sort((a, b) => a.occurrence.index - b.occurrence.index);
     const previous = priorOccurrence(history, step);
     const lastStopped = previous?.step === 'failed' ? priorOccurrence(history, previous) : undefined;
+    const exact = exactCandidate(step, run);
     const existing = verificationCheckpoint(step);
     const recovery = verificationRecoverySchema.safeParse(existing?.recovery ?? (step.checkpointResult as { recovery?: unknown } | null)?.recovery ?? step.checkpointResult);
     const position = repairOccurrence(step);
@@ -2423,7 +2587,7 @@ export class DefaultOrchestrator implements Orchestrator {
       row.id === (lastEdit.checkpointResult as { candidateOriginStepId?: string } | null)?.candidateOriginStepId &&
       row.occurrence.index <= lastEdit.occurrence.index && repairOccurrence(row)?.laneId === lane?.laneId &&
       repairOccurrence(row)?.position === 'edit' && repairHostCommits(row.checkpointResult).at(-1)?.sha === lastCheck?.expectedSha);
-    const publicationInput = !lane && slot.placement === 'pr_finalization'
+    const publicationInput = !exact && !lane && slot.placement === 'pr_finalization'
       ? existing?.publicationInput ?? (slot.integrate ? step.checkpointResult : verificationCheckpoint(previous)?.publicationInput ?? step.checkpointResult)
       : undefined;
     const draftInput = checkpointFields(step.checkpointResult);
@@ -2433,6 +2597,7 @@ export class DefaultOrchestrator implements Orchestrator {
         kind: slot.integrate ? 'target_integration' : 'project_verification',
         placement: slot.placement, key: step.id, timestamp: step.startedAt, outcome: 'running'
       },
+      ...(exact ? { exactCandidate: exact } : {}),
       ...(position ? { repair: position } : {}),
       ...(lastCheck ? { lastCheck } : {}),
       ...(publicationInput != null ? { publicationInput } : {}),
@@ -2471,6 +2636,10 @@ export class DefaultOrchestrator implements Orchestrator {
     const executor = this.#verification?.executor;
     if (lane && (step.checkpointResult as { lastCheck?: unknown } | null)?.lastCheck !== undefined && !lastCheck) {
       return block('verification_integration_stale');
+    }
+    if (exact) {
+      const refusal = await this.#checkCandidatePins(run, exact);
+      if (refusal) return block(refusal);
     }
     if (lastCheck && (!lane || !lastEdit || !commitOrigin || lastCheck.laneId !== lane.laneId || lastCheck.attempt !== lane.ordinal ||
         this.#repairCommittedHead(lastEdit.checkpointResult) !== lastCheck.expectedSha || lane.candidateSha !== lastCheck.expectedSha ||
@@ -2624,7 +2793,8 @@ export class DefaultOrchestrator implements Orchestrator {
         const returned = previous.checkpointResult as { kind?: string; head?: string } | null;
         if (returned?.kind === 'docs_pr_return' && fullGitSha.safeParse(returned.head).success) expectedSource = returned.head;
       }
-      if (!lane && slot.placement === 'pr_finalization') {
+      if (exact) expectedSource = exact.currentSha;
+      if (!exact && !lane && slot.placement === 'pr_finalization') {
         try { expectedSource = (await expectedForPr()) ?? expectedSource; }
         catch { return block('verification_publication_custody_unavailable'); }
       }
@@ -2637,9 +2807,10 @@ export class DefaultOrchestrator implements Orchestrator {
       }
       if (signal.aborted || !await this.#dispatchSourceMatches(source)) throw new StaleDispatchError();
       if (expectedSource !== undefined) activity.sourceSha = expectedSource;
+      let pinRefusal: 'target_changed' | 'remote_head_changed' | 'publication_unproved' | undefined;
       const integrated = await git.integrate(workspace, expectedSource, {
         signal,
-        ...(lastCheck ? { exactCandidate: true } : {}),
+        ...(lastCheck || exact?.mustKeepHead ? { exactCandidate: true } : {}),
         ...(lane && position?.position === 'before' ? {
           retainConflictFor: this.#laneMergeOwner(lane),
           ...(lane.ordinal === 1 && lane.evidence.cause.kind === 'local' && lane.evidence.cause.handoff.trigger === 'merge_conflict'
@@ -2647,20 +2818,36 @@ export class DefaultOrchestrator implements Orchestrator {
         } : {}),
         async pin(sourceSha, targetSha) {
           if (signal.aborted) return false;
+          if (exact) {
+            const live = await git.observeExactRefs?.(workspace);
+            pinRefusal = !live ? 'publication_unproved' : live.target !== exact.targetSha || targetSha !== exact.targetSha
+              ? 'target_changed' : live.source !== exact.remoteSha ? 'remote_head_changed' : undefined;
+            if (pinRefusal || sourceSha !== exact.currentSha) return false;
+          }
           Object.assign(activity, { sourceSha, targetSha });
+          if (exact) {
+            await recordRunning();
+            return true;
+          }
           return (await commit(() => repository.updateCheckpoint({ ...scope, runStepId: stepId, checkpointResult: state as JsonValue }))) !== undefined;
         }
       });
+      if (pinRefusal) return block(pinRefusal);
       if (integrated.kind === 'workspace_unavailable') {
+        if (exact) {
+          const reason = integrated.hold ? 'workspace_held' : await this.#checkCandidatePins(run, exact) ??
+            (integrated.candidateChanged ? 'candidate_changed' : 'workspace_unavailable');
+          return block(reason, reason === 'workspace_held');
+        }
         if (integrated.sourceSha) activity.sourceSha = integrated.sourceSha;
         if (integrated.targetSha) activity.targetSha = integrated.targetSha;
         return block(integrated.hold ? 'verification_workspace_held' : integrated.candidateChanged
           ? 'verification_candidate_changed' : 'verification_workspace_unavailable', integrated.hold);
       }
       activity.sourceSha = integrated.sourceSha;
-      if (integrated.kind === 'target_unverified') return block('verification_target_unavailable');
+      if (integrated.kind === 'target_unverified') return block(exact ? 'publication_unproved' : 'verification_target_unavailable');
       activity.targetSha = integrated.targetSha;
-      if (integrated.kind === 'target_changed' || (lastCheck && integrated.kind !== 'integrated')) return block('verification_target_changed');
+      if (integrated.kind === 'target_changed' || (lastCheck && integrated.kind !== 'integrated')) return block(exact ? 'target_changed' : 'verification_target_changed');
       if (lastCheck && integrated.kind === 'integrated' && integrated.headSha !== lastCheck.expectedSha) return block('verification_candidate_changed');
       if (integrated.kind === 'conflict') {
         activity.paths = integrated.paths.slice(0, 100);
@@ -2686,6 +2873,14 @@ export class DefaultOrchestrator implements Orchestrator {
         }, integrated.cleanup !== 'restored');
       }
       activity.candidateSha = integrated.headSha;
+      if (exact) {
+        state = { ...state, exactCandidate: { ...exact, currentSha: integrated.headSha, mustKeepHead: true } };
+        const refusal = await this.#checkCandidatePins(run, exact, integrated.headSha);
+        if (refusal) return block(refusal);
+        // A completed host integration receipt survives an interrupted transition.
+        activity.outcome = 'integrated';
+        await recordRunning();
+      }
       return finish('integrated');
     }
 
@@ -2703,6 +2898,7 @@ export class DefaultOrchestrator implements Orchestrator {
         integration.declarationDigest !== activity.declarationDigest || !integration.candidateSha ||
         !integration.sourceSha || !integration.targetSha) {
       if (workspaceHeld) return block('verification_workspace_held', true);
+      if (exact) return block('candidate_unproved');
       return apply({ ...scope, expectedStepId: step.id, origin: 'system', directive: 'revise',
         checkpointResult: { ...state, activity: { ...activity, outcome: 'blocked', reason: 'verification_integration_stale' } } as JsonValue,
         ...(publicationInput != null ? { destinationCheckpointResult: publicationInput as JsonValue } : {})
@@ -2733,7 +2929,7 @@ export class DefaultOrchestrator implements Orchestrator {
     const start = await admissionInput(candidateSha);
     const selected = await admitVerification(executor, start);
     if (selected.kind === 'blocked') return admissionBlock(selected);
-    if (!lane && slot.placement === 'pr_finalization') {
+    if (!exact && !lane && slot.placement === 'pr_finalization') {
       const carried = publicationInput as { kind?: string; docsPublication?: unknown } | null;
       const docs = docsPublicationSchema.safeParse(carried?.kind === 'docs_publication_refresh' ? carried.docsPublication : publicationInput);
       const frozen = [...history].reverse().map(row => publicationAttestation(row, workspace)).find(attestation =>
@@ -2768,6 +2964,7 @@ export class DefaultOrchestrator implements Orchestrator {
     await recordRunning();
     if (!executor) return block('verification_executor_unavailable');
     const custodyCurrent = async () => {
+      if (exact && await this.#checkCandidatePins(run, exact, candidateSha, true)) return false;
       const current = await this.#verificationBinding(run).catch(() => null);
       return current?.project.id === project.id && current.workspace.remote === workspace.remote &&
         current.workspace.repository === workspace.repository && current.workspace.base === binding.workspace.base &&
@@ -2793,6 +2990,10 @@ export class DefaultOrchestrator implements Orchestrator {
     if (result.executorCleanup) activity.executorCleanup = result.executorCleanup;
     if (signal.aborted || result.outcome === 'canceled') throw new StaleDispatchError();
     if (result.hold) return block('verification_process_state_unknown', true);
+    if (exact) {
+      const refusal = await this.#checkCandidatePins(run, exact, candidateSha);
+      if (refusal) return block(refusal);
+    }
     if (result.outcome === 'blocked') {
       if (result.noLaunch) activity.noLaunch = result.noLaunch;
       return block(result.reason);
@@ -3107,6 +3308,12 @@ export class DefaultOrchestrator implements Orchestrator {
           events: this.#events,
           applyDirective: apply,
           withResultCommit: commitTransition,
+          ...(exactCandidate(source.runStep, run) ? {
+            checkExactPins: (head: string, pushed?: true) => {
+              const proof = exactCandidate(source.runStep, run)!;
+              return this.#checkCandidatePins(run, pushed ? { ...proof, remoteSha: head } : proof, head);
+            }
+          } : {}),
           clock: this.#clock ?? (() => new Date().toISOString()),
           runWorkspaceGit: prDeps.runWorkspaceGit ?? noopRunWorkspaceGit,
           ...(prDeps.publicationGit !== undefined ? { publicationGit: prDeps.publicationGit } : {}),
@@ -4447,7 +4654,241 @@ export class DefaultOrchestrator implements Orchestrator {
     });
   }
 
+  async #candidateSelection(run: Run, steps: readonly RunStep[], kind: ExactCandidate['action'], id?: string) {
+    // Scope/state/occurrence are checked before any Git or provider read.
+    const deps = this.#pullRequestOpenDependencies;
+    const scope = { runId: run.id, tenant: run.tenant };
+    const active = await deps?.repairLane?.store.active(run.id);
+    const legacy = await deps?.repair?.repository.listByRun(run.id, run.tenant) ?? [];
+    const failure = [...steps].sort((a, b) => b.occurrence.index - a.occurrence.index)
+      .find(row => row.step === 'failed' && row.endedAt === null);
+    const stopped = failure && priorOccurrence(steps, failure);
+    const selected = selectExactCandidate(run, steps, kind, id, {
+      repair: Boolean(active || legacy.some(row => ['queued', 'running', 'awaiting_human', 'publishing'].includes(row.state) ||
+        (stopped && (row.outcomeStepId === stopped.id || row.repairStepId === stopped.id)))),
+      docs: Boolean(await this.#docs?.store.pending(scope)),
+      recordedPr: Boolean(await deps?.pullRequests.findByRun(run.id))
+    });
+    const workflow = await this.#requireWorkflow({ kind: 'existing_run', run });
+    if (!workflow.steps.includes(selected.entry) || (selected.entry === 'pr.integrate' && workflow.variant === 'docs_v1')) {
+      throw new CandidateRefusal('candidate_ineligible');
+    }
+    return selected;
+  }
+
+  async candidateOffer(run: Run, steps: readonly RunStep[]): Promise<Pick<RunStep, 'candidateAction' | 'candidateUnavailable'>> {
+    if (run.currentStep !== 'implementation.awaiting_input' && run.currentStep !== 'failed') return {};
+    try {
+      const selection = await this.#candidateSelection(run, steps, run.currentStep === 'failed' ? 'resume_candidate' : 'accept_candidate');
+      const meta = await this.#runWorkspaceMetadata?.findByRunId(run.id);
+      if (!meta) throw new CandidateRefusal('workspace_unavailable');
+      const feedback = run.terminal ? [] : await this.#candidateFeedback(run);
+      return { candidateAction: candidateAction(selection, meta.workspaceHandle, feedback, steps) };
+    } catch (cause) {
+      if (!(cause instanceof CandidateRefusal)) throw cause;
+      return { candidateUnavailable: { details: cause.details, message: cause.message } };
+    }
+  }
+
+  async #candidateFeedback(run: Run) {
+    const feedback = this.#feedbackLifecycleDependencies?.feedback;
+    if (!feedback) throw new CandidateRefusal('candidate_unproved');
+    return (await feedback.listByRun(run.id)).filter(item => item.tenant === run.tenant && item.target === 'implementation');
+  }
+
+  async #artifactFreezePath(run: Run) {
+    if (run.workKind !== 'feature' && run.workKind !== 'enhancement') return undefined;
+    const kind = run.workKind === 'feature' ? 'feature_spec' : 'enhancement_spec';
+    const artifact = await this.#specFreezeDependencies?.artifacts.findByRunAndKind({ runId: run.id, kind });
+    return artifact?.runId === run.id && artifact.tenant === run.tenant && artifact.canonicalRecord === 'file' &&
+      /^context-human\/specs\/(?:enhancement|feature)-[^/]+\.md$/u.test(artifact.location) ? artifact.location : undefined;
+  }
+
+  async #prepareExactCandidate(input: OperatorTransitionInput, kind: ExactCandidate['action'], id: string, sha: string,
+    acceptedFindings: ExactCandidate['acceptedFindings']) {
+    if (input.principal.kind !== 'human') throw new OrchestratorError('forbidden', 'Only human operators may continue an exact candidate.');
+    const run = await this.#runs.findById(input.runId);
+    if (!run || run.tenant !== input.tenant) throw new OrchestratorError('missing_run', 'Run not found.');
+    const history = await this.#runSteps?.listByRun(run.id) ?? [];
+    const selection = await this.#candidateSelection(run, history, kind, id);
+    const deps = this.#pullRequestOpenDependencies;
+    const git = deps?.publicationGit;
+    if (!this.#verification || !deps || !git?.inspectExactWorkspace || !git.observeExactRefs || !this.#runWorkspaceMetadata) {
+      throw new CandidateRefusal('workspace_unavailable');
+    }
+    const binding = await this.#verificationBinding(run).catch(() => null);
+    if (!binding) throw new CandidateRefusal('workspace_unavailable');
+    const workspace = binding.workspace;
+    const digest = buildPauseBinding(binding.project.id, workspace);
+    const local = await git.inspectExactWorkspace(workspace);
+    if (digest !== selection.review.basis.binding) throw new CandidateRefusal('candidate_unproved');
+    if (selection.freeze) {
+      if (local.kind === 'workspace_unavailable') throw new CandidateRefusal('workspace_unavailable');
+      const path = await this.#artifactFreezePath(run);
+      if (!path || !await verifyOriginalFreeze(git, workspace, selection.freeze.attestation, path)) throw new CandidateRefusal('candidate_unproved');
+    }
+    if (await deps.repairLane?.store.held(run.id) ||
+        (await deps.repair?.repository.listByRun(run.id, run.tenant))?.some(row => row.workspaceHold)) {
+      throw new CandidateRefusal('workspace_held');
+    }
+    if (local.kind !== 'clean') throw new CandidateRefusal(local.kind);
+    if (sha !== selection.candidateSha || local.sha !== selection.candidateSha) throw new CandidateRefusal('candidate_changed');
+
+    const feedback = kind === 'accept_candidate' ? await this.#candidateFeedback(run) : [];
+    const findings = candidateFindings(selection, history, feedback);
+    const selected = new Set(acceptedFindings.map(f => f.feedbackId));
+    if (acceptedFindings.some(f => !findings.eligibleFindingIds.includes(f.feedbackId))) throw new CandidateRefusal('feedback_changed');
+    const blockers = [...findings.nonWaivableBlockingFindingIds, ...findings.requiredFindingIds.filter(id => !selected.has(id))];
+    if (blockers.length) throw new CandidateRefusal('feedback_gate_blocked', undefined, blockers);
+
+    const refs = await git.observeExactRefs(workspace);
+    if (!refs) throw new CandidateRefusal('publication_unproved');
+    const prior = selection.previousDecision;
+    const target = selection.targetSha ?? prior?.targetSha;
+    if (target && refs.target !== target) throw new CandidateRefusal('target_changed');
+    if (prior ? refs.source !== prior.remoteSha : refs.source !== null && (!selection.late || refs.source !== sha)) {
+      throw new CandidateRefusal('remote_head_changed');
+    }
+    const transport = await resolvePublicationBinding(run, { ...deps, runWorkspaceMetadata: this.#runWorkspaceMetadata }).catch(() => null);
+    if (!transport || transport.target.provider !== 'github' || buildPauseBinding(transport.project.id, transport.workspace) !== digest) {
+      throw new CandidateRefusal('publication_unproved');
+    }
+    let port;
+    try { port = deps.codeHosts.get(transport.target.provider); }
+    catch { throw new CandidateRefusal('publication_unproved'); }
+    const providerInput = { target: transport.target, credential: transport.credential };
+    const branch = await port.findByBranch({ ...providerInput, headBranch: workspace.branch, baseBranch: workspace.base, unique: true })
+      .catch(() => { throw new CandidateRefusal('publication_unproved'); });
+    let prPin: ExactCandidate['prPin'];
+    if (branch) {
+      if ((!selection.late && !prior?.prPin) || (prior && !prior.prPin)) throw new CandidateRefusal('publication_unproved');
+      const read = await port.read({ ...providerInput, number: branch.number }).catch(() => { throw new CandidateRefusal('publication_unproved'); });
+      if (read && !completeExactPrObservation(read)) throw new CandidateRefusal('publication_unproved');
+      if (!read || read.number !== branch.number || read.url.toLowerCase() !== branch.url.toLowerCase() ||
+          read.draft !== false || !matchesPublication(read, workspace, sha, transport.target.provider) ||
+          (prior?.prPin && (prior.prPin.number !== read.number || prior.prPin.url.toLowerCase() !== read.url.toLowerCase()))) {
+        throw new CandidateRefusal('pr_binding_changed');
+      }
+      if (refs.source !== sha) throw new CandidateRefusal('remote_head_changed');
+      if (await deps.pullRequests.findCanonicalOwner?.(run.tenant, read.url)) throw new CandidateRefusal('pr_binding_changed');
+      prPin = { number: read.number, url: read.url };
+    } else if (prior?.prPin || refs.source !== null) {
+      throw new CandidateRefusal(prior?.prPin ? 'pr_binding_changed' : 'publication_unproved');
+    }
+    const proof: ExactCandidate = {
+      version: 1, action: kind, actorId: input.principal.id, decidedAt: this.#repairClock(),
+      tenant: run.tenant, runId: run.id, sourceStepId: selection.open.id, stoppedStepId: selection.stopped.id,
+      buildReviewStepId: selection.build.id, buildReviewRound: selection.review.round, buildReviewedSha: selection.review.candidateSha,
+      candidateSha: sha, currentSha: sha, branch: workspace.branch, repository: workspace.repository, base: workspace.base, proofKind: selection.freeze ? 'spec_freeze' : 'direct',
+      ...(selection.freeze ? { originalFreezeStepId: selection.freeze.stepId } : {}), binding: digest, targetSha: refs.target,
+      remoteSha: refs.source, mustKeepHead: Boolean(prPin || selection.freeze || selection.targetSha), ...(prPin ? { prPin } : {}), acceptedFindings,
+      acceptedFindingIds: [...selected], leftOpenFindingIds: findings.eligibleFindingIds.filter(id => !selected.has(id))
+    };
+    return { run, selection, feedback, proof, compare: {
+      tenant: run.tenant, ...(run.terminal ? { failureReason: run.failureReason ?? null } : {}),
+      steps: history.map(({ id, endedAt, checkpointResult }) => ({ id, endedAt, checkpointResult }))
+    } };
+  }
+
+  async #acceptExactCandidate(input: ReplyToRunInput, request: Extract<RunReplyRequest, { kind: 'accept_candidate' }>): Promise<ReplyToRunResult> {
+    const { run, selection, feedback, proof, compare } = await this.#prepareExactCandidate(input, 'accept_candidate',
+      request.pauseStepId, request.candidateSha, request.acceptedFindings);
+    try {
+      const moved = await this.#withRunMutation(input, async apply => {
+        const active = await this.#runs.findById(run.id);
+        const open = active && await this.#openRunStep(active);
+        if (active?.archivedAt || active?.currentStep === 'canceled' || active?.currentStep === 'done') {
+          throw new CandidateRefusal('candidate_ineligible');
+        }
+        if (active?.currentStep !== 'implementation.awaiting_input' || open?.id !== selection.open.id) throw new CandidateRefusal('stale_pause');
+        const checkpoint = { ...candidateFields(selection.open.checkpointResult), exactCandidate: proof };
+        return apply({
+          runId: run.id, tenant: run.tenant, expectedStepId: selection.open.id, directive: 'advance', origin: 'human', principal: input.principal,
+          candidateAcceptance: { compare, feedback, selected: request.acceptedFindings, actor: input.principal },
+          checkpointResult: checkpoint, destinationCheckpointResult: { exactCandidate: proof }
+        }, { run: active, runStep: open });
+      });
+      this.#logExactDecision(proof, moved.runStep.id);
+      return { ...moved, classification: { directive: 'advance', target: 'implementation', pauseKind: 'convergence_escalation' } };
+    } catch (err) {
+      for (let cause: unknown = err; cause instanceof Error; cause = cause.cause) {
+        if (cause instanceof ExactCandidateDecisionConflictError) {
+          const { details } = cause;
+          throw new CandidateRefusal(details.code, undefined, details.code === 'feedback_gate_blocked' ? details.blockingFeedbackIds : []);
+        }
+      }
+      if (this.#transitionConflict(err)) throw new CandidateRefusal('stale_pause');
+      throw err;
+    }
+  }
+
+  async recoverExactCandidate(input: OperatorTransitionInput & { failedStepId: string; candidateSha: string }) {
+    const { run, selection, proof, compare } = await this.#prepareExactCandidate(input, 'resume_candidate',
+      input.failedStepId, input.candidateSha, []);
+    const entry = getRunStepDefinition(selection.entry)!;
+    try {
+      const moved = await this.reopenFailedRun({
+        runId: run.id, reDispatchStep: selection.entry, expectedFailedOccurrenceId: selection.open.id,
+        candidateCompare: compare, runStep: buildEntryRunStep(entry, proof.decidedAt),
+        destinationCheckpointResult: { exactCandidate: proof }
+      }, run.tenant);
+      this.#logExactDecision(proof, moved.runStep.id);
+      return moved;
+    } catch (err) {
+      if (err instanceof ArchivedRunRecoveryError) throw new CandidateRefusal('candidate_ineligible');
+      if (err instanceof RunTransitionConflictError || this.#transitionConflict(err)) {
+        const current = await this.#runs.findById(run.id);
+        throw new CandidateRefusal(current?.archivedAt || current?.currentStep === 'canceled' || current?.currentStep === 'done'
+          ? 'candidate_ineligible' : 'stale_failure');
+      }
+      throw err;
+    }
+  }
+
+  #logExactDecision(proof: ExactCandidate, occurrenceId: string) {
+    this.#logger?.info?.('Exact candidate decision committed.', {
+      event: 'exact_candidate_admitted', runId: proof.runId, sourceStepId: proof.sourceStepId,
+      runStepId: occurrenceId, reviewedSha: proof.buildReviewedSha, retainedSha: proof.candidateSha, action: proof.action
+    });
+  }
+
+  async #checkCandidatePins(run: Run, proof: ExactCandidate, head = proof.currentSha, insideVerifier = false) {
+    const deps = this.#pullRequestOpenDependencies;
+    const git = deps?.publicationGit;
+    const binding = await this.#verificationBinding(run).catch(() => null);
+    if (!git?.inspectExactWorkspace || !git.observeExactRefs || !binding) return 'workspace_unavailable' as const;
+    const workspace = binding.workspace;
+    const build = await this.#runSteps?.findById(proof.buildReviewStepId);
+    const review = readCompletedBuildReview(build ?? undefined, run);
+    if (buildPauseBinding(binding.project.id, workspace) !== proof.binding || workspace.repository !== proof.repository ||
+        workspace.base !== proof.base || review?.basis.binding !== proof.binding || review.candidateSha !== proof.buildReviewedSha ||
+        review.round !== proof.buildReviewRound) return 'candidate_unproved' as const;
+    if (await deps?.repairLane?.store.active(run.id)) return 'repair_recovery_required' as const;
+    if (await deps?.pullRequests.findByRun(run.id)) return 'publication_unproved' as const;
+    const scope = { runId: run.id, tenant: run.tenant };
+    if (await this.#docs?.store.pending(scope) || await deps?.repairLane?.store.held(run.id) ||
+        (await deps?.repair?.repository.listByRun(run.id, run.tenant))?.some(row => row.workspaceHold)) return 'workspace_held' as const;
+    // Authorization is also called inside the normal executor's own verification lease.
+    const local = await git.inspectExactWorkspace(workspace, insideVerifier ? { insideVerifier: true } : undefined);
+    if (local.kind !== 'clean') return local.kind;
+    if (local.sha !== head) return 'candidate_changed' as const;
+    if (proof.originalFreezeStepId) {
+      const original = await this.#runSteps?.findById(proof.originalFreezeStepId);
+      const attestation = publicationAttestationSchema.safeParse(candidateFields(original?.checkpointResult)['attestation']);
+      const path = await this.#artifactFreezePath(run);
+      if (original?.runId !== run.id || original.endedAt === null || !attestation.success ||
+          attestation.data.reviewedSha !== proof.buildReviewedSha || attestation.data.publishSha !== head || !path ||
+          !await verifyOriginalFreeze(git, workspace, attestation.data, path)) return 'candidate_unproved' as const;
+    }
+    const refs = await git.observeExactRefs(workspace);
+    if (!refs) return 'publication_unproved' as const;
+    if (refs.target !== proof.targetSha) return 'target_changed' as const;
+    if (refs.source !== proof.remoteSha) return 'remote_head_changed' as const;
+    return undefined;
+  }
+
   async replyToRun(input: ReplyToRunInput): Promise<ReplyToRunResult> {
+    if (input.request.kind === 'accept_candidate') return this.#acceptExactCandidate(input, input.request);
     const prRef = 'prReviewStepId' in input.request ? input.request.prReviewStepId : undefined;
     const before = await this.#runs.findById(input.runId);
     if (prRef !== undefined || (before?.currentStep === 'pr.human_review' && this.#pullRequestOpenDependencies?.repairLane)) {
@@ -4811,7 +5252,7 @@ export class DefaultOrchestrator implements Orchestrator {
 
   async #replyToDocs(input: ReplyToRunInput & { run: Run }, apply: ApplyLockedDirective): Promise<ReplyToRunResult> {
     const { request, principal, run, runId, tenant } = input;
-    if (request.kind === 'guidance') throw this.#docsConflict('stale_docs_review');
+    if (request.kind === 'guidance' || request.kind === 'accept_candidate') throw this.#docsConflict('stale_docs_review');
     const { step, proposal, checkpoint } = await this.#activeDocsReview(run, request.docsReview, principal);
     const reference = { proposalId: proposal.id, gateStepId: step.id };
     if (request.kind === 'feedback' && (request.anchor !== undefined || !request.title.trim() || !request.body.trim())) {

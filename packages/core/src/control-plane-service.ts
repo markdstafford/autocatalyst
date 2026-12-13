@@ -1,3 +1,4 @@
+import { CandidateRefusal, projectCandidateActivity, publicCandidateCheckpoint } from './exact-candidate.js';
 import { buildPauseReference, readBuildPause } from './build-pause-verification.js';
 import { projectTestEditEvidence, withoutTestEditEvidence } from './repair-test-edit-checkpoint.js';
 import { publicBuildCheckpoint } from './implementation-summary.js';
@@ -804,7 +805,14 @@ export class DefaultControlPlaneService implements ControlPlaneService {
 
     const persisted = await this.#runSteps.listByRun(input.runId);
     const steps = this.#prActivity === undefined ? persisted : await this.#prActivity(run, persisted);
+    const candidateOffer = await this.#orchestrator.candidateOffer?.(run, persisted);
+    const candidateSurface = candidateOffer?.candidateAction || candidateOffer?.candidateUnavailable
+      ? [...persisted].sort((a, b) => b.occurrence.index - a.occurrence.index)
+        .find(row => row.step === run.currentStep && row.endedAt === null) : undefined;
     return { steps: steps.map(step => {
+      const proof = projectCandidateActivity(step, run);
+      const exact = { ...(proof ? { candidateActivity: proof } : {}),
+        ...(step.id === candidateSurface?.id ? candidateOffer : {}) };
       const checkpoint = verificationCheckpoint(step);
       const slot = verificationSlot(step.step);
       if (slot) {
@@ -817,7 +825,7 @@ export class DefaultControlPlaneService implements ControlPlaneService {
           ? { repairPosition: position } : {}) };
         const canceled = activity.outcome === 'running' && step.endedAt !== null &&
           steps.some(next => next.occurrence.index === step.occurrence.index + 1 && next.step === 'canceled');
-        return { ...step, checkpointResult: null, systemActivity: [...step.systemActivity ?? [],
+        return { ...step, ...exact, checkpointResult: null, systemActivity: [...step.systemActivity ?? [],
           canceled ? { ...activity, outcome: 'canceled' as const, ...(activity.phases ? {
             phases: activity.phases.map(phase => phase.status === 'running'
               ? { ...phase, status: 'canceled' as const, termination: 'canceled' as const } : phase)
@@ -836,9 +844,9 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       const ref = verificationReference(step);
       const confirmedHead = fullGitSha.safeParse((step.checkpointResult as { confirmedHeadSha?: unknown } | null)?.confirmedHeadSha);
       const testEditEvidence = projectTestEditEvidence(step);
-      return { ...step, ...(testEditEvidence ? { testEditEvidence } : {}), ...(pauseRef ? { buildPauseVerificationStepId: pauseRef } : {}),
+      return { ...step, ...exact, ...(testEditEvidence ? { testEditEvidence } : {}), ...(pauseRef ? { buildPauseVerificationStepId: pauseRef } : {}),
         ...(pauseEvidence ? { systemActivity: [...step.systemActivity ?? [], pauseEvidence] } : {}),
-        ...(draft ? { draftReview: draft } : {}), ...(activity ? { draftActivity: activity } : {}), ...(confirmedHead.success ? { confirmedHeadSha: confirmedHead.data } : {}), checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(withoutTestEditEvidence(step.checkpointResult)))), ...(ref ? { verificationStepId: ref } : {}) };
+        ...(draft ? { draftReview: draft } : {}), ...(activity ? { draftActivity: activity } : {}), ...(confirmedHead.success ? { confirmedHeadSha: confirmedHead.data } : {}), checkpointResult: publicCandidateCheckpoint(publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(withoutTestEditEvidence(step.checkpointResult))))), ...(ref ? { verificationStepId: ref } : {}) };
     }) };
   }
 
@@ -1565,6 +1573,18 @@ export class DefaultControlPlaneService implements ControlPlaneService {
     const principal = requireNonModelPrincipal(input.principal);
     const run = await this.#runs.findById(input.runId);
     if (run === null || run.tenant !== input.tenant) throw new ControlPlaneServiceError('not_found', `Run '${input.runId}' not found.`);
+    if (input.request.kind === 'accept_candidate') {
+      if (principal.kind !== 'human') throw new ControlPlaneServiceError('forbidden', 'Only human operators may accept an exact candidate.');
+      try {
+        const result = await this.#orchestrator.replyToRun({ runId: run.id, tenant: run.tenant, principal, request: input.request });
+        return runReplyResponseSchema.parse({
+          run: mapRunToApiRun(result.run, await this.#resolveRunContext(result.run)), classification: result.classification
+        });
+      } catch (error) {
+        if (error instanceof CandidateRefusal) throw new ControlPlaneServiceError('conflict', error.message, { details: error.details });
+        throw error;
+      }
+    }
     const docsReply = run.currentStep === 'docs.human_review' || ('docsReview' in input.request && input.request.docsReview !== undefined);
     if (docsReply) {
       if (run.currentStep === 'docs.human_review' && input.request.kind === 'feedback' && input.request.docsReview &&
@@ -1725,6 +1745,30 @@ export class DefaultControlPlaneService implements ControlPlaneService {
     const run = await this.#runs.findById(input.runId);
     if (run === null || run.tenant !== input.tenant) {
       throw new ControlPlaneServiceError('not_found', `Run '${input.runId}' not found.`);
+    }
+
+    if ('candidateRecovery' in input.request) {
+      const principal = requireNonModelPrincipal(input.principal);
+      const recover = this.#orchestrator.recoverExactCandidate;
+      if (principal.kind !== 'human') throw new ControlPlaneServiceError('forbidden', 'Only human operators may recover an exact candidate.');
+      if (!recover) throw persistenceFailed('Exact candidate recovery is not configured.');
+      let reopened;
+      try {
+        reopened = await recover.call(this.#orchestrator, { runId: run.id, tenant: run.tenant, principal, ...input.request.candidateRecovery });
+      } catch (error) {
+        if (error instanceof CandidateRefusal) throw new ControlPlaneServiceError('conflict', error.message, { details: error.details });
+        if (isActiveRunConflictError(error)) throw new ControlPlaneServiceError('active_run_conflict', 'Another run is active on this topic.');
+        throw error;
+      }
+      try {
+        await this.#events?.append({ scope: { runId: run.id, tenant: run.tenant }, event: createRunRecoveryEvent({
+          runId: run.id, tenant: run.tenant, mode: 'resume', baseKind: 'run_branch', provisioningOutcome: 'present',
+          reDispatchStep: reopened.run.currentStep, run: withDerivedWaitingOn(reopened.run),
+          runStep: { ...reopened.runStep, checkpointResult: null }
+        }) });
+      } catch { /* Recovery has already committed. */ }
+      await this.#orchestrator.admitForDispatch({ runId: run.id, tenant: run.tenant }).catch(() => undefined);
+      return runRecoveryResponseSchema.parse({ run: mapRunToApiRun(reopened.run, await this.#resolveRunContext(reopened.run)), mode: 'resume' });
     }
 
     // Only a failed terminal run can be recovered.
@@ -1921,7 +1965,7 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       throw persistenceFailed(`Unknown re-dispatch step '${plan.reDispatchStep}'.`);
     }
     const startedAt = new Date().toISOString();
-    const failedOccurrence = steps.find(step => step.step === 'failed' && step.endedAt === null);
+    const failedOccurrence = ordered.find(step => step.step === 'failed' && step.endedAt === null);
     const carriedRecovery = acceptedSource ? { originStepId: stoppedStep.id, expectedSource: acceptedSource,
       ...(handoff?.trigger === 'merge_conflict' ? { adoptedResolutionSha: acceptedSource } : {}) } :
       continuing && buildSource ? { ...continuing, expectedSource: buildSource } : continuing;
