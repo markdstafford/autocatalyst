@@ -7,6 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { integrationLeaseName, processGroupExists, VerificationLease, verificationLeaseHeld, verificationLeaseName } from './verification-lease.js';
 import { fullGitSha, type PublicationGitPort, type PublicationReviewSnapshot, type PublicationWorkspace } from '@autocatalyst/core';
 
+import { captureTestEditEvidence } from './repair-test-edit-git.js';
+
 const exec = promisify(execFile);
 const timeoutMs = 25_000;
 export const publicationReviewDirectoryPrefix = 'publication-review-';
@@ -177,7 +179,7 @@ export async function materializePublicationReviewSnapshot(input: {
 }
 
 export function createPublicationGit(workspacesRoot: string, reposRoot?: string): PublicationGitPort {
-  async function git(input: PublicationWorkspace, args: readonly string[], remote = false, authorize?: () => Promise<boolean>, checkedBinding = false, lease?: VerificationLease, signal?: AbortSignal): Promise<string> {
+  async function gitContext(input: PublicationWorkspace, remote: boolean) {
     const [root, cwd] = await Promise.all([realpath(input.workspaceRootOverride ?? workspacesRoot), realpath(input.workspaceRepoRoot)]);
     const contained = relative(root, cwd);
     if (contained === '' || contained === '..' || contained.startsWith(`..${sep}`)) throw new Error('publication_workspace_outside_root');
@@ -215,19 +217,28 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
       }
       config.push('-c', 'protocol.ext.allow=never', '-c', 'http.followRedirects=false');
     }
-    const local = async (command: readonly string[]) =>
-      (await exec('/usr/bin/git', [...config, ...command], { cwd, env, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 })).stdout;
-    if (!checkedBinding && reposRoot !== undefined) {
+    return { cwd, env, config };
+  }
+
+  async function verifyGitBinding(input: PublicationWorkspace, local: (args: readonly string[]) => Promise<string>) {
+    if (reposRoot !== undefined) {
       if (!/^[a-z\d_.-]+\/[a-z\d_.-]+$/iu.test(input.repository) ||
           input.repository.split('/').some(part => part === '.' || part === '..')) throw new Error('publication_repository_invalid');
       const trusted = resolve(await realpath(reposRoot), input.repository, '.git');
       const actual = (await local(['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim();
       if (await realpath(actual) !== trusted || !(await lstat(trusted)).isDirectory()) throw new Error('publication_repository_changed');
     }
-    const localConfig = checkedBinding ? [] : (await local(['config', '--local', '--no-includes', '--name-only', '--list'])).split('\n');
+    const localConfig = (await local(['config', '--local', '--no-includes', '--name-only', '--list'])).split('\n');
     if (localConfig.some(key => /^(?:include(?:if)?\.|filter\.|merge\..*\.driver$|url\.|diff\..*\.(?:command|textconv)$|remote\..*\.(?:uploadpack|receivepack)$|(?:http\..*\.|http\.)proxy$|gpg\.(?:program|openpgp\.program|ssh\.program|x509\.program)$|core\.(?:askpass|worktree|attributesfile|gitproxy|alternaterefscommand)$|extensions\.worktreeconfig$)/iu.test(key))) {
       throw new Error('publication_workspace_unsafe_config');
     }
+  }
+
+  async function git(input: PublicationWorkspace, args: readonly string[], remote = false, authorize?: () => Promise<boolean>, checkedBinding = false, lease?: VerificationLease, signal?: AbortSignal): Promise<string> {
+    const { cwd, env, config } = await gitContext(input, remote);
+    const local = async (command: readonly string[]) =>
+      (await exec('/usr/bin/git', [...config, ...command], { cwd, env, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 })).stdout;
+    if (!checkedBinding) await verifyGitBinding(input, local);
     if (authorize !== undefined && !await authorize()) throw new Error('repair_claim_retired');
     return lease ? leasedGit(lease, [...config, ...args], cwd, env, signal) : local(args);
   }
@@ -297,6 +308,16 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
   const readCandidate: PublicationGitPort['readCandidate'] = async input => candidate(input).catch(() => null);
   return {
     readCandidate,
+    captureRepairTestEdits(input, comparisons, signal) {
+      return captureTestEditEvidence(comparisons, signal, async read => {
+        const { cwd, env, config } = await gitContext(input, false);
+        const local = (args: readonly string[]) => read([...config, ...args], cwd, env);
+        const text = async (args: readonly string[]) => (await local(args)).toString('utf8');
+        await verifyGitBinding(input, text);
+        if ((await text(['rev-parse', '--show-toplevel'])).trimEnd() !== cwd) throw new Error('publication_workspace_unbound');
+        return local;
+      });
+    },
     async repairReviewDiff(input, sourceSha, candidateSha) {
       if (await readCandidate(input) !== candidateSha) return '';
       return (await git(input, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames',
@@ -325,7 +346,7 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
         return { commitSha, changedFileCount: paths.length, changedFilePaths: paths };
       } finally { lease.release(held || lease.groupIsLive()); }
     },
-    async completeRepairMerge(input, owner, protectedPaths = []) {
+    async completeRepairMerge(input, owner, protectedPaths = [], observe) {
       const key = retainedKey(input, owner);
       const merge = retained.get(key);
       if (!merge) return null;
@@ -351,6 +372,7 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
             [head, merge.source, merge.target].join(' ')) return null;
         retained.delete(key);
         merge.lease.release(false);
+        observe?.({ sourceSha: merge.source, targetSha: merge.target, paths: merge.paths });
         return head;
       } catch { return null; }
     },

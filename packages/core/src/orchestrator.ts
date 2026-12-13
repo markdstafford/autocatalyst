@@ -31,6 +31,9 @@ import { randomUUID } from 'node:crypto';
 import { findCurrentRepair, type RepairDecision, type RepairMove, type RepairRepository } from './pr-ci-repair.js';
 import { repairHostCommits, repairIntegrationStep, repairOccurrence, repairReturn, type RepairAttempt, type RepairHostCommit, type RepairLaneStore,
   type RepairPosition } from './repair-lane.js';
+import { noCommittedRepairEdit, validatedTestEditEvidence, withoutTestEditEvidence } from './repair-test-edit-checkpoint.js';
+import { testEditEvidenceLimits, type TestEditEvidence, type TestEditReason } from '@autocatalyst/api-contract';
+import type { RepairMergeProvenance, RepairTestEditComparison } from './pr-publication.js';
 import { loadRepairPromptEvidence } from './repair-prompt-evidence.js';
 import { executeRepair, recoverRepairAttempt, type RepairWorkerDependencies } from './pr-repair-worker.js';
 import { enrichCiFailure, readPullRequest } from './pr-lifecycle.js';
@@ -227,10 +230,12 @@ export interface CreateOrchestratedConversationInput {
 }
 
 const draftApprovalProof = Symbol('draftApprovalProof');
+const repairEditClaim = Symbol('repairEditClaim');
 type DraftApprovalProof = { review: DraftReview; project: Project; docsBasis?: DocsBasis };
 
 export interface ApplyOrchestratedDirectiveInput {
   readonly [draftApprovalProof]?: DraftApprovalProof;
+  readonly [repairEditClaim]?: RepairAttempt;
   readonly openDraft?: true;
   readonly refreshDraftReview?: true;
   readonly draftPullRequest?: DraftPullRequestTransition;
@@ -592,7 +597,7 @@ export class DefaultOrchestrator implements Orchestrator {
 
     await this.#publishRunStart(state);
 
-    return { run: state.run, runStep: { ...state.runStep, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(state.runStep.checkpointResult)) } };
+    return { run: state.run, runStep: { ...state.runStep, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(withoutTestEditEvidence(state.runStep.checkpointResult))) } };
   }
 
   async createConversationWithFirstRun(
@@ -727,7 +732,7 @@ export class DefaultOrchestrator implements Orchestrator {
         const result = await this.#applyDirectiveUnderLock(directive, source, decision, docsTransition);
         // The next dispatch needs its persisted checkpoint, including a private spec answer.
         await admit(result);
-        return { ...result, runStep: { ...result.runStep, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(result.runStep.checkpointResult))) } };
+        return { ...result, runStep: { ...result.runStep, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(withoutTestEditEvidence(result.runStep.checkpointResult)))) } };
       }, admit);
     } finally {
       if (this.#runMutationTails.get(key) === tail) this.#runMutationTails.delete(key);
@@ -994,6 +999,11 @@ export class DefaultOrchestrator implements Orchestrator {
     const lanes = this.#pullRequestOpenDependencies?.repairLane;
     if (lanes) {
       const active = await lanes.store.active(existing.id);
+      const editClaim = input[repairEditClaim];
+      if (editClaim && (!active || active.laneId !== editClaim.laneId || active.ordinal !== editClaim.ordinal ||
+          active.stepId !== editClaim.stepId || active.state !== editClaim.state || active.ownerEpoch !== editClaim.ownerEpoch)) {
+        throw new StaleDispatchError();
+      }
       const canAdmitLocalRepair = input.origin === 'system' && input.directive === 'fail' &&
         input.expectedStepId !== undefined && this.#verification && verificationSlot(fromStep);
       const occurrence = source?.runStep ?? (active || canAdmitLocalRepair ? await this.#openRunStep(existing) : null);
@@ -1035,7 +1045,7 @@ export class DefaultOrchestrator implements Orchestrator {
         if (!['claimed', 'publishing'].includes(active.state) || !source?.runStep || input.origin === 'human') {
           throw new OrchestratorError('conflict', 'Repair owns this occurrence.');
         }
-        return this.#settleLane(existing, occurrence, active, input);
+        return this.#settleLane(existing, occurrence, editClaim ?? active, input);
       }
       if (canAdmitLocalRepair && occurrence && input.expectedStepId === occurrence.id && !repairOccurrence(occurrence)) {
         const handoff = repairHandoff({ ...occurrence, endedAt: this.#repairClock(), checkpointResult: input.checkpointResult ?? null });
@@ -1351,7 +1361,7 @@ export class DefaultOrchestrator implements Orchestrator {
           const current = await this.#runs.findById(run.id);
           const step = current === null ? null : await this.#openRunStep(current);
           if (current !== null && step !== null) {
-            result = { run: current, runStep: { ...step, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(step.checkpointResult))) } };
+            result = { run: current, runStep: { ...step, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(withoutTestEditEvidence(step.checkpointResult)))) } };
           } else failure = new OrchestratorError('conflict', 'Dispatch source changed.');
         } else {
           failure = error;
@@ -1493,7 +1503,7 @@ export class DefaultOrchestrator implements Orchestrator {
     if (verificationSlot(run.currentStep)) return this.#dispatchVerification(source, apply, commit, signal, claimed);
     if (run.currentStep === 'repair') {
       if (!claimed || !laneWiring) throw new StaleDispatchError();
-      return this.#dispatchLaneEdit(source, claimed, laneWiring, apply, commit, commitTransition, signal);
+      return this.#dispatchLaneEdit(source, claimed, laneWiring, commit, commitTransition, signal);
     }
 
 
@@ -3345,7 +3355,7 @@ export class DefaultOrchestrator implements Orchestrator {
   }
 
   async #dispatchLaneEdit(source: DispatchSource, lane: RepairAttempt, wiring: { store: RepairLaneStore; engine: ConvergenceEngine },
-    apply: Orchestrator['applyDirective'], commit: CommitDispatchResult, commitTransition: CommitDispatchTransition, signal: AbortSignal) {
+    commit: CommitDispatchResult, commitTransition: CommitDispatchTransition, signal: AbortSignal) {
     const { run, runStep } = source;
     const git = this.#pullRequestOpenDependencies?.publicationGit;
     const binding = await this.#verificationBinding(run).catch(() => null);
@@ -3355,8 +3365,26 @@ export class DefaultOrchestrator implements Orchestrator {
     const retained = integration?.outcome === 'conflict';
     const conflicts = retained ? integration.paths : undefined;
     const args = { runId: run.id, tenant: run.tenant, origin: 'system' as const };
+    const stillOwns = async () => {
+      if (!runStep || signal.aborted || !await this.#dispatchSourceMatches(source)) return false;
+      const current = await wiring.store.active(run.id);
+      return !signal.aborted && current?.laneId === lane.laneId && current.ordinal === lane.ordinal &&
+        current.stepId === runStep.id && current.state === 'claimed' && current.ownerEpoch === lane.ownerEpoch;
+    };
+    const requireOwnership = async () => { if (!await stillOwns()) throw new StaleDispatchError(); };
+    const entry = checkpointFields(runStep?.checkpointResult ?? null);
+    const entryScope = repairOccurrence(runStep);
+    const freshEdit = entryScope?.laneId === lane.laneId && entryScope.attempt === lane.ordinal &&
+      entryScope.position === 'edit' && entry['kind'] !== 'repair_edit' && !('hostCommits' in entry) && !('testEditEvidence' in entry);
+    // Only this live dispatch can attest that it never entered the host commit callback.
+    const closeBeforeCommit = (reason: string) => commitTransition(async applyLocked => {
+      await requireOwnership();
+      return applyLocked({ ...args, [repairEditClaim]: lane, directive: 'fail', reason, ...(freshEdit ? { checkpointResult: {
+        ...entry, kind: 'repair_edit', hostCommits: [], testEditEvidence: noCommittedRepairEdit
+      } } : {}) });
+    });
     if (!runStep || !binding || !git?.commitRepairEdits || !lane.candidateSha || !integration) {
-      return apply({ ...args, directive: 'fail', reason: retained ? 'repair_workspace_held' : 'repair_workspace_unavailable' });
+      return closeBeforeCommit(retained ? 'repair_workspace_held' : 'repair_workspace_unavailable');
     }
     const workspace = lane.evidence.pr ? { ...binding.workspace, base: lane.evidence.pr.base } : binding.workspace;
     const placement = repairOccurrence(previous);
@@ -3373,6 +3401,10 @@ export class DefaultOrchestrator implements Orchestrator {
     let unfinished = retained;
     let candidateSha = lane.candidateSha;
     const hostCommits: RepairHostCommit[] = [];
+    let mergeComparison: RepairTestEditComparison['merge'];
+    let mergeCommit: RepairHostCommit | undefined;
+    let journalUnreconciled = !freshEdit;
+    let requiredWriteFailed = false;
     const priorEdits = history.filter(row => row.runId === run.id && row.endedAt !== null &&
       row.occurrence.index < runStep.occurrence.index && repairOccurrence(row)?.laneId === lane.laneId &&
       repairOccurrence(row)?.position === 'edit').sort((a, b) => a.occurrence.index - b.occurrence.index);
@@ -3382,13 +3414,6 @@ export class DefaultOrchestrator implements Orchestrator {
       .find(sha => sha !== undefined) ?? candidateSha;
     const sessionFailures: JsonValue[] = [];
     let lastSessionReason: string | undefined;
-    const stillOwns = async () => {
-      if (signal.aborted || !await this.#dispatchSourceMatches(source)) return false;
-      const current = await wiring.store.active(run.id);
-      return !signal.aborted && current?.laneId === lane.laneId && current.ordinal === lane.ordinal &&
-        current.stepId === runStep.id && current.state === 'claimed' && current.ownerEpoch === lane.ownerEpoch;
-    };
-    const requireOwnership = async () => { if (!await stillOwns()) throw new StaleDispatchError(); };
     const heldByVerifier = () => this.#verification?.executor.workspaceHeld?.(workspace.workspaceRepoRoot);
     const checkClean = async () => !await git.workspaceHeld?.(workspace) && !await heldByVerifier() &&
       await git.readCandidate(workspace) === candidateSha;
@@ -3410,7 +3435,10 @@ export class DefaultOrchestrator implements Orchestrator {
     });
     const recordEdit = async () => {
       await requireOwnership();
-      const written = await wiring.store.recordEdit(lane, snapshot() as unknown as JsonValue);
+      const written = await wiring.store.recordEdit(lane, snapshot() as unknown as JsonValue).catch(error => {
+        requiredWriteFailed = true;
+        throw error;
+      });
       if (!written) throw new StaleDispatchError();
     };
     try {
@@ -3421,7 +3449,7 @@ export class DefaultOrchestrator implements Orchestrator {
         const pr = await this.#pullRequestOpenDependencies?.pullRequests.findByRun(run.id);
         if (!transport || !pr || pr.id !== pinned.id || pr.publicationStage !== 'draft' || pr.state !== 'open' ||
             pr.draft?.headSha !== pinned.headSha || await git.readSource(workspace) !== pinned.headSha) {
-          return apply({ ...args, directive: 'fail', reason: retained ? 'repair_workspace_held' : 'repair_remote_changed' });
+          return closeBeforeCommit(retained ? 'repair_workspace_held' : 'repair_remote_changed');
         }
         const read = { target: transport.binding.target, credential: transport.binding.credential, number: pr.number, deadlineMs: Date.now() + 15_000 };
         const origin = lane.evidence.cause;
@@ -3434,21 +3462,22 @@ export class DefaultOrchestrator implements Orchestrator {
         if (!observed?.facts || !matchesDraftIdentity(observed.facts, transport.binding, pr) ||
             observed.facts.draft !== true || observed.facts.state !== 'open' || observed.facts.headSha !== pinned.headSha ||
             (origin.kind === 'ci_failure' && observed.failures === null)) {
-          return apply({ ...args, directive: 'fail', reason: retained ? 'repair_workspace_held' : 'repair_remote_changed' });
+          return closeBeforeCommit(retained ? 'repair_workspace_held' : 'repair_remote_changed');
         }
         if (origin.kind === 'ci_failure' && !observed.failures?.some(check =>
           checks.includes(check.name) && (!filter || filter.includes(check.name)) &&
           origin.checks.some(failure => failure.name === check.name))) {
-          if (retained) return apply({ ...args, directive: 'fail', reason: 'repair_workspace_held' });
+          if (retained) return closeBeforeCommit('repair_workspace_held');
           return commitTransition(async () => {
             await requireOwnership();
             return this.#moveLane(run, { attempt: lane, state: 'succeeded', nextStep: 'implementation.integrate',
-              candidateSha, initial: { draftSource: candidateSha }, checkpoint: { ...snapshot(), draftRepairCleared: true } }, 'revise');
+              candidateSha, initial: { draftSource: candidateSha }, checkpoint: { ...snapshot(), draftRepairCleared: true,
+                ...(freshEdit ? { testEditEvidence: noCommittedRepairEdit } : {}) } }, 'revise');
           });
         }
         await requireOwnership();
         if (lane.returnStep !== 'pr.finalize' && !await this.#ownsDraftOperation(source, transport)) {
-          return apply({ ...args, directive: 'fail', reason: retained ? 'repair_workspace_held' : 'repair_remote_changed' });
+          return closeBeforeCommit(retained ? 'repair_workspace_held' : 'repair_remote_changed');
         }
       }
       if (!integrationOwnsCandidate || (!retained && !await checkClean())) {
@@ -3519,8 +3548,13 @@ export class DefaultOrchestrator implements Orchestrator {
           commitRepairRound: async (round) => {
             await requireOwnership();
             const parentSha = candidateSha;
-            const committed = unfinished ? await (async () => {
-              const resolution = await git.completeRepairMerge?.(workspace, mergeOwner, protectedPaths);
+            const resolvingMerge = unfinished;
+            let mergeProof: RepairMergeProvenance | undefined;
+            const beforeCommitUnreconciled = journalUnreconciled;
+            // A thrown Git operation may have committed before reporting failure.
+            journalUnreconciled = true;
+            const committed = resolvingMerge ? await (async () => {
+              const resolution = await git.completeRepairMerge?.(workspace, mergeOwner, protectedPaths, proof => { mergeProof = proof; });
               if (!resolution) throw new Error('repair_resolution_invalid');
               unfinished = false;
               return { commitSha: resolution, changedFileCount: conflicts?.length ?? 0, changedFilePaths: [...(conflicts ?? [])] };
@@ -3528,9 +3562,18 @@ export class DefaultOrchestrator implements Orchestrator {
             if (committed.commitSha) {
               candidateSha = committed.commitSha;
               candidateOriginStepId = runStep.id;
-              hostCommits.push({ round, sha: candidateSha, parentSha });
+              const provenance = { round, sha: candidateSha, parentSha };
+              hostCommits.push(provenance);
               await recordEdit();
+              if (resolvingMerge) {
+                mergeCommit = provenance;
+                mergeComparison = mergeProof && mergeProof.sourceSha === integration.sourceSha &&
+                  mergeProof.targetSha === integration.targetSha && conflicts?.length === mergeProof.paths.size &&
+                  conflicts.every(path => mergeProof!.paths.has(path))
+                  ? { paths: conflicts, targetSha: mergeProof.targetSha } : {};
+              }
             }
+            journalUnreconciled = beforeCommitUnreconciled;
             cleanup = await prepareCleanup();
             return committed;
           }
@@ -3544,10 +3587,37 @@ export class DefaultOrchestrator implements Orchestrator {
       }
     } catch (cause) {
       if (cause instanceof StaleDispatchError || !await stillOwns()) throw new StaleDispatchError();
+      if (requiredWriteFailed) throw cause;
       rejected = true;
       reason = cause instanceof RunnerProtocolError && cause.code === 'runner_close_failed'
         ? cause.code : cause == null ? undefined : safeFailureReasonFromError(cause);
     }
+    // Only durable host provenance is used. Git IO stays outside the close lock; the
+    // live owner/source fence below is rechecked after capture and before attachment.
+    await requireOwnership();
+    let evidence: TestEditEvidence | undefined;
+    const unavailable = (reason: TestEditReason): TestEditEvidence => ({
+      version: 1, coverage: 'unavailable', reasons: [reason],
+      ranges: hostCommits.map(range => ({ ...range, coverage: 'unavailable', reasons: [reason], paths: [] }))
+    });
+    if (journalUnreconciled) evidence = unavailable('journal_unreconciled');
+    else if (!hostCommits.length) evidence = noCommittedRepairEdit;
+    else if (!git.captureRepairTestEdits) evidence = unavailable('range_unavailable');
+    else {
+      const timeout = AbortSignal.timeout(testEditEvidenceLimits.timeoutMs);
+      try {
+        evidence = await git.captureRepairTestEdits(workspace, hostCommits.map(range =>
+          range === mergeCommit ? { ...range, merge: mergeComparison! } : range), AbortSignal.any([signal, timeout]));
+      } catch {
+        evidence = unavailable(timeout.aborted ? 'capture_timeout' : 'diff_error');
+      }
+    }
+    await requireOwnership();
+    const checkedEvidence = validatedTestEditEvidence(evidence, hostCommits);
+    if (!checkedEvidence || checkedEvidence.reasons.length) this.#logger?.warn('Repair test evidence incomplete.', {
+      event: 'repair_test_evidence_incomplete', runId: run.id, runStepId: runStep.id,
+      reasons: checkedEvidence?.reasons ?? ['invalid_record']
+    });
     return commitTransition(async applyLocked => {
       await requireOwnership();
       const clean = !unsafe && writerDrained && await (async () => {
@@ -3568,11 +3638,12 @@ export class DefaultOrchestrator implements Orchestrator {
       const reviewRequired = rejected && (needsVerdict || latestFindings.some(finding => finding.blocking));
       const checkpointResult = {
         ...snapshot(), reviewRequired,
+        ...(checkedEvidence ? { testEditEvidence: checkedEvidence } : {}),
         ...(rejected || !clean ? {
           reason: failureReason, ...(clean ? { cleanup: 'restored' } : { workspaceHold: true })
         } : {})
       };
-      return applyLocked({ ...args, expectedStepId: runStep.id, checkpointResult: checkpointResult as unknown as JsonValue,
+      return applyLocked({ ...args, [repairEditClaim]: lane, expectedStepId: runStep.id, checkpointResult: checkpointResult as unknown as JsonValue,
         ...(rejected || !clean ? { directive: 'fail', reason: failureReason } : { directive: 'advance' }) });
     });
   }

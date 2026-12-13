@@ -1,3 +1,4 @@
+import { runStepListResponseSchema, type TestEditEvidence } from '@autocatalyst/api-contract';
 import type { TestingGuideRepository } from './domain-repositories.js';
 import { describe, expect, it, vi } from 'vitest';
 import type {
@@ -656,6 +657,30 @@ describe('DefaultControlPlaneService.listRunSteps', () => {
     const service = makeService({ runSteps });
     const result = await service.listRunSteps({ principal, tenant: 'tenant_1', runId: 'run_1' });
     expect(result.steps).toEqual([step]);
+  });
+
+  it('projects only valid evidence from closed repair edit checkpoints, without the generic copy', async () => {
+    const repair = { laneId: 'fixture-lane', attempt: 1, position: 'edit' };
+    const comparison = { round: 1, parentSha: 'a'.repeat(40), sha: 'b'.repeat(40) };
+    const evidence: TestEditEvidence = { version: 1, coverage: 'complete', reasons: [], ranges: [
+      { ...comparison, coverage: 'complete', reasons: [], paths: [] }
+    ] };
+    const checkpoint = { kind: 'repair_edit', repair, hostCommits: [comparison], testEditEvidence: evidence };
+    const steps = [
+      makeRunStep({ step: 'repair', endedAt: timestamp, checkpointResult: checkpoint }),
+      makeRunStep({ step: 'repair', endedAt: timestamp, checkpointResult: { ...checkpoint, testEditEvidence: { ...evidence, version: 2 } } }),
+      makeRunStep({ step: 'repair', endedAt: timestamp, checkpointResult: { ...checkpoint, hostCommits: [] } }),
+      makeRunStep({ step: 'repair', endedAt: timestamp, checkpointResult: { kind: 'repair_edit', repair, hostCommits: [comparison] } }),
+      makeRunStep({ step: 'repair', checkpointResult: checkpoint }),
+      makeRunStep({ step: 'implementation.build', endedAt: timestamp, checkpointResult: checkpoint })
+    ];
+    const runSteps = makeFakeRunStepRepo({ listByRun: vi.fn().mockResolvedValue(steps) });
+    const service = makeService({ runSteps });
+    const result = await service.listRunSteps({ principal, tenant: 'tenant_1', runId: 'run_1' });
+    expect(runStepListResponseSchema.safeParse(result).success).toBe(true);
+    expect(result.steps.map(step => step.testEditEvidence)).toEqual([evidence, undefined, undefined, undefined, undefined, undefined]);
+    for (const step of result.steps) expect(step.checkpointResult).not.toHaveProperty('testEditEvidence');
+    expect(steps[0]?.checkpointResult).toMatchObject({ testEditEvidence: evidence });
   });
 
   it('throws not_found when the run is missing', async () => {

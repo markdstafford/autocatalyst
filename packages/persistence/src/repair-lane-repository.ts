@@ -493,6 +493,7 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
       }
       const candidate = input.candidateSha ?? current.candidateSha;
       const state = input.retry ? 'failed' : input.state;
+      // The closed source owns optional edit evidence; never pass it to a new occurrence.
       const next = advance(tx,source.step,input.nextStep,now,input.checkpoint,
         input.position ? marker(current.laneId,current.ordinal+(input.retry ? 1 : 0),input.position,input.initial) : input.initial,
         input.failure?.reason);
