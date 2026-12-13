@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import { claudeAgentAdapterId, claudeSubscriptionAdapterId } from '@autocatalyst/claude-agent-adapter';
-import type { MaterializedExecutionEnvironment, ResolvedAgentRunnerProfile } from '@autocatalyst/execution';
-import { allowsRetention, canCommitFreshBuildConversation, createFreshConversationResolver, reviewedScopeDigest, reviewedWorkspaceProof, type RetentionBuild } from './reviewed-conversation.js';
+import { agentSandboxMappingRevision, type MaterializedExecutionEnvironment, type ResolvedAgentRunnerProfile } from '@autocatalyst/execution';
+import { allowsRetention, canCommitFreshBuildConversation, createFreshConversationResolver, reviewedExecutionCompatibility, reviewedScopeDigest, reviewedWorkspaceProof, type RetentionBuild } from './reviewed-conversation.js';
 import { ReviewedLiveConversations } from './reviewed-live-conversations.js';
 import { createHash } from 'node:crypto';
 
@@ -36,6 +36,26 @@ describe('reviewed conversation admission', () => {
       expect(open('implementer').turn?.resource).toBe(resource);
     } finally { live.close(); }
   });
+  it('fences an otherwise identical retained opt-in conversation after a mapping revision bump', () => {
+    const digest = (revision: number) => reviewedExecutionCompatibility({
+      skills: [], capabilities: {} as MaterializedExecutionEnvironment['capabilities'],
+      toolPolicy: { allowedTools: ['shell'], workspaceRoots: ['/fixture/repo'],
+        agentSandbox: { network: 'off', allowLocalBinding: true }, agentSandboxMapping: { revision } }
+    }, { adapter: 'codex-app-server', runtime: 'codex:0.171.0:darwin:arm64' });
+    const live = new ReviewedLiveConversations();
+    const verify = async () => true;
+    const scope = { key: 'build/implementer', run: 'run', generation: 'repo', verifyLaunch: verify, verifyWorkspace: verify };
+    const original = live.open({ ...scope, compatibility: digest(agentSandboxMappingRevision) });
+    const old = { close: vi.fn() };
+    original.turn!.ready(old);
+    original.finish!(true);
+    const next = live.open({ ...scope, compatibility: digest(agentSandboxMappingRevision + 1) });
+    expect(next.reason).toBe('scope_changed');
+    expect(next.turn?.resource).toBeUndefined();
+    expect(old.close).toHaveBeenCalledOnce();
+    live.close();
+  });
+
   it('uses the verified fresh option only for the exact resolved Claude launch build', async () => {
     const subscriptionBuild = 'subscription:0.3.177:2.1.328:darwin:arm64';
     const env = { PATH: '/fixture/bin' };

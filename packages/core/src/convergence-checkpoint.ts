@@ -9,6 +9,7 @@ export type ConvergenceEscalationPauseCheckpoint = {
     /** Older pause markers can lack a question. */
     readonly question?: string;
     readonly humanGuidance?: string;
+    readonly buildPauseVerificationStepId?: string;
   };
 };
 
@@ -131,7 +132,8 @@ export function collectBuildReviewerHistory(
       const checkpoint = readBuild(source);
       if (link.endedAt !== child.startedAt || typeof answer?.pause.humanGuidance !== 'string' ||
           pauseMarker?.abandonedBySetStep === true ||
-          (checkpoint?.outcome !== 'max_rounds' && checkpoint?.outcome !== 'oscillation')) break;
+          (checkpoint?.outcome !== 'max_rounds' && checkpoint?.outcome !== 'oscillation' &&
+            !(checkpoint?.outcome === 'needs_input' && answer.pause.buildPauseVerificationStepId === source.id))) break;
 
       // Round snapshots replace the initial resume marker. The answered pause and
       // exact adjacent transitions remain as durable evidence of the link.

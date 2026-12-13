@@ -1,3 +1,5 @@
+import { verificationShaSchema } from '@autocatalyst/api-contract';
+import { buildPauseContinuation } from './build-pause-verification.js';
 import { guardConvergenceFeedback, commitConvergenceEffect } from './dispatch-result-commits.js';
 import { runSpecConvergence } from './spec-convergence.js';
 import type {
@@ -205,6 +207,7 @@ function verifiedRevisionFindings(
 interface AltitudeLoopState {
   startedRound: boolean;
   reworkSourceSha: string | undefined;
+  buildPauseCommitSha?: string;
   readonly allRounds: ConvergenceRoundRecord[];
   readonly acceptedCheckpoints: AltitudeCheckpointRef[];
   lastImplementerLastPosition: string | undefined;
@@ -414,10 +417,12 @@ export function createLayeredConvergenceEngine(
       state.startedRound = true;
       if (input.stillOwns && !await input.stillOwns()) throw new Error('repair_claim_retired');
       // 1) Implementer dispatch
+      const implementerPauseDiagnostics = await input.readBuildPauseDiagnostics?.();
       const implReviewContext: ReviewContext = {
         previousRounds: [...(input.priorCheckpoint?.rounds ?? []), ...state.allRounds],
         routingDistinct: routes.routingInfo.distinct,
         ...(revisionFindings.length > 0 ? { revisionFindings } : {}),
+        ...(implementerPauseDiagnostics ? { buildPauseDiagnostics: implementerPauseDiagnostics } : {}),
         ...(input.recoveryDiagnostics ? { recoveryDiagnostics: input.recoveryDiagnostics } : {}),
         ...(state.allRounds.length === 0 && input.humanGuidance !== undefined
           ? { humanGuidance: input.humanGuidance }
@@ -469,11 +474,14 @@ export function createLayeredConvergenceEngine(
       if (input.stillOwns && !await input.stillOwns()) throw new Error('repair_claim_retired');
       if (input.signal?.aborted) return cancelled;
       if (implDispatch.workResult.directive === 'needs_input') {
-        if (input.ciRepair !== undefined && resolvedWorkspace !== undefined) {
-          await options.git.commitFiles({
-            runId: input.runId, workspaceRepoRoot: resolvedWorkspace.workspaceRepoRoot,
+        const workspace = resolvedWorkspace;
+        if (input.ciRepair !== undefined && workspace !== undefined) {
+          const receipt = await commitConvergenceEffect(input.commitResult, () => options.git.commitFiles({
+            runId: input.runId, workspaceRepoRoot: workspace.workspaceRepoRoot,
             message: 'chore: checkpoint CI repair for guidance', allowEmpty: true
-          });
+          }));
+          const sha = verificationShaSchema.safeParse(receipt?.commitSha);
+          if (sha.success) state.buildPauseCommitSha = sha.data;
         }
         state.lastImplementerLastPosition =
           implDispatch.lastPosition ?? state.lastImplementerLastPosition;
@@ -565,12 +573,15 @@ export function createLayeredConvergenceEngine(
                 }),
                 ...(normalBuildConversation?.forceFresh && state.allRounds.length === 0
                   ? { firstBuildConversation: 'fresh' } : {}),
+                ...buildPauseContinuation(input.runStep.checkpointResult),
                 ...(!applied ? { preparedReworkSha: candidateSha } : {})
               } as unknown as JsonValue
             });
           }
         } } : {})
       })) ?? { commitSha: null, changedFileCount: 0, changedFilePaths: [] };
+      const pauseSha = verificationShaSchema.safeParse(commitResult.commitSha);
+      if (pauseSha.success) state.buildPauseCommitSha = pauseSha.data;
       if (rework && commitResult.commitSha) state.reworkSourceSha = commitResult.commitSha;
 
       // Update cumulative altitude tracking so no-op rounds can re-run deterministic checks.
@@ -623,6 +634,7 @@ export function createLayeredConvergenceEngine(
           } : undefined;
       if (input.stillOwns && !await input.stillOwns()) throw new Error('repair_claim_retired');
       if (input.signal?.aborted) return cancelled;
+      const reviewerPauseDiagnostics = await input.readBuildPauseDiagnostics?.();
       const reviewDispatch: ReviewedRoleDispatchResult = await options.dispatcher.runRole({
         runId: input.runId,
         run: input.run,
@@ -637,6 +649,8 @@ export function createLayeredConvergenceEngine(
           previousRounds: [...(input.priorCheckpoint?.rounds ?? []), ...state.allRounds],
           routingDistinct: routes.routingInfo.distinct,
           ...(revisionReview ? { revisionReview } : {}),
+          ...(reviewerPauseDiagnostics ? { buildPauseDiagnostics: reviewerPauseDiagnostics } : {}),
+          ...(input.humanGuidance && reviewerPauseDiagnostics ? { humanGuidance: input.humanGuidance } : {}),
           ...(input.recoveryDiagnostics ? { recoveryDiagnostics: input.recoveryDiagnostics } : {}),
           altitudeContext: {
             altitude,
@@ -904,7 +918,7 @@ export function createLayeredConvergenceEngine(
           runStepId: input.runStep.id,
           runId: input.runId,
           tenant: input.tenant,
-          checkpointResult: snapshot as unknown as JsonValue
+          checkpointResult: { ...snapshot, ...buildPauseContinuation(input.runStep.checkpointResult) } as unknown as JsonValue
         }));
       } catch (err) {
         options.logger?.warn('layered convergence checkpoint persistence failed', {
@@ -1044,7 +1058,8 @@ export function createLayeredConvergenceEngine(
           acceptedCheckpoints: state.acceptedCheckpoints,
           reworkSourceSha: state.reworkSourceSha
         });
-        return { workResult: altResult.workResult, checkpointResult: checkpoint };
+        return { workResult: altResult.workResult, checkpointResult: { ...checkpoint,
+          ...(state.buildPauseCommitSha ? { buildPauseCommitSha: state.buildPauseCommitSha } : {}) } };
       }
 
       if (altResult.kind === 'escalated') {

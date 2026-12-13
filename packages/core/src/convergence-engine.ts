@@ -1,3 +1,5 @@
+import { verificationShaSchema } from '@autocatalyst/api-contract';
+import { buildPauseContinuation } from './build-pause-verification.js';
 import { guardConvergenceFeedback, commitConvergenceEffect, type CommitDispatchResult } from './dispatch-result-commits.js';
 import type { SpecConvergenceInput, SpecConvergenceResult } from './spec-convergence.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -216,6 +218,7 @@ export interface ConvergenceEngineInput {
   readonly workspace?: WorkspaceContext;
   readonly humanGuidance?: string;
   readonly recoveryDiagnostics?: string;
+  readonly readBuildPauseDiagnostics?: () => Promise<string | undefined>;
   readonly verificationRework?: { readonly branch: string; readonly sourceSha: string };
   readonly repair?: import('./reviewed-role-dispatcher.js').RunRoleWorkInput['repair'];
   readonly readRepairDiff?: (candidateSha: string) => Promise<string>;
@@ -433,6 +436,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
     for (let roundNumber = 1; roundNumber <= maxRounds; roundNumber++) {
       if (await stopConvergenceRound(input, roundNumber > 1, options.readRun)) return cancelledConvergence;
       // 1) Implementer
+      const implementerPauseDiagnostics = await input.readBuildPauseDiagnostics?.();
       const implReviewContext = lastBlockingFindingContexts.length > 0 || humanGuidance !== undefined
         ? {
             previousRounds: [...(input.priorCheckpoint?.rounds ?? []), ...rounds],
@@ -445,11 +449,13 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
             })),
             routingDistinct: routes.routingInfo.distinct,
             ...(humanGuidance !== undefined ? { humanGuidance } : {}),
+            ...(implementerPauseDiagnostics ? { buildPauseDiagnostics: implementerPauseDiagnostics } : {}),
             ...(input.recoveryDiagnostics ? { recoveryDiagnostics: input.recoveryDiagnostics } : {})
           }
         : {
             previousRounds: [...(input.priorCheckpoint?.rounds ?? []), ...rounds],
             routingDistinct: routes.routingInfo.distinct,
+            ...(implementerPauseDiagnostics ? { buildPauseDiagnostics: implementerPauseDiagnostics } : {}),
             ...(input.recoveryDiagnostics ? { recoveryDiagnostics: input.recoveryDiagnostics } : {})
           };
 
@@ -482,15 +488,17 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
       if (input.signal?.aborted) return cancelledConvergence;
       // If implementer asked for input, surface that immediately.
       if (implDispatch.workResult.directive === 'needs_input') {
-        if (input.ciRepair !== undefined && input.workspace !== undefined) {
-          await options.git.commitFiles({
-            runId: input.runId, workspaceRepoRoot: input.workspace.workspaceRepoRoot,
+        let receipt: string | null = null;
+        const workspace = input.workspace;
+        if (input.ciRepair !== undefined && workspace !== undefined) {
+          receipt = (await commitConvergenceEffect(input.commitResult, () => options.git.commitFiles({
+            runId: input.runId, workspaceRepoRoot: workspace.workspaceRepoRoot,
             message: 'chore: checkpoint CI repair for guidance', allowEmpty: true
-          });
+          })))?.commitSha ?? null;
         }
         return {
           workResult: implDispatch.workResult,
-          checkpointResult: buildCheckpoint({
+          checkpointResult: { ...buildCheckpoint({
             step: input.stepDefinition.id,
             maxRounds,
             routes,
@@ -499,7 +507,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
             openFeedbackIds: collectOpenFeedbackIds(rounds, accumulatedDeclinedSignatures),
             lastImplementerLastPosition: implDispatch.lastPosition ?? lastImplementerLastPosition,
             lastReviewerLastPosition
-          })
+          }), ...(verificationShaSchema.safeParse(receipt).success ? { buildPauseCommitSha: receipt! } : {}) }
         };
       }
       if (implDispatch.workResult.directive === 'fail') {
@@ -603,6 +611,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
       }
       if (input.stillOwns && !await input.stillOwns()) throw new Error('repair_claim_retired');
       if (input.signal?.aborted) return cancelledConvergence;
+      const reviewerPauseDiagnostics = await input.readBuildPauseDiagnostics?.();
       const reviewDispatch: ReviewedRoleDispatchResult = await dispatchRole({
         runId: input.runId,
         run: input.run,
@@ -615,6 +624,8 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
         reviewContext: {
           previousRounds: [...(input.priorCheckpoint?.rounds ?? []), ...rounds],
           routingDistinct: routes.routingInfo.distinct,
+          ...(reviewerPauseDiagnostics ? { buildPauseDiagnostics: reviewerPauseDiagnostics } : {}),
+          ...(input.humanGuidance && reviewerPauseDiagnostics ? { humanGuidance: input.humanGuidance } : {}),
           ...(input.recoveryDiagnostics ? { recoveryDiagnostics: input.recoveryDiagnostics } : {})
         },
         toolPolicyMode: 'read_only',
@@ -648,7 +659,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
       if (reviewDispatch.workResult.directive === 'needs_input') {
         return {
           workResult: reviewDispatch.workResult,
-          checkpointResult: buildCheckpoint({
+          checkpointResult: { ...buildCheckpoint({
             step: input.stepDefinition.id,
             maxRounds,
             routes,
@@ -657,7 +668,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
             openFeedbackIds: collectOpenFeedbackIds(rounds, accumulatedDeclinedSignatures),
             lastImplementerLastPosition,
             lastReviewerLastPosition
-          })
+          }), ...(verificationShaSchema.safeParse(commitResult.commitSha).success ? { buildPauseCommitSha: commitResult.commitSha! } : {}) }
         };
       }
 
@@ -808,7 +819,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
           checkpointResult: (input.repair
             ? { kind: 'repair_edit', convergence: checkpoint, candidateSha: repairEvidence?.candidateSha,
               repair: (input.runStep.checkpointResult as { repair?: unknown } | null)?.repair }
-            : checkpoint) as unknown as JsonValue
+            : { ...checkpoint, ...buildPauseContinuation(input.runStep.checkpointResult) }) as unknown as JsonValue
         }));
       } catch (err) {
         options.logger?.warn('convergence checkpoint persistence failed', {

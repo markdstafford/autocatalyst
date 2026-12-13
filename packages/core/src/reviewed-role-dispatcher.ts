@@ -26,7 +26,7 @@ export interface AltitudeReviewContext {
   readonly findingCategories?: readonly string[];
 }
 
-export interface ReviewContext extends Pick<ImplementationBuildReviewContext, 'revisionFindings' | 'revisionReview'> {
+export interface ReviewContext extends Pick<ImplementationBuildReviewContext, 'revisionFindings' | 'revisionReview' | 'buildPauseDiagnostics'> {
   readonly previousFindings?: readonly ReviewerFindingContext[];
   readonly requiredDispositions?: readonly {
     feedbackId: string;

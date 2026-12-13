@@ -76,10 +76,12 @@ try {
   const common = { cwd, workspaceRoots: [cwd, scratch], conversation, prompt, signal: controller.signal,
     agentSandbox: { policy } };
   if (allowLocalBinding) console.log(`Candidate loopback port: ${port}. Probe the LAN address on this port during the run.`);
+  const { agentSandboxMappingRevision: mappingRevision } =
+    await import('../packages/api-contract/dist/index.js');
   if (adapter.startsWith('codex-')) {
     const { codexSessionLaunch, codexSandboxRuntime } =
       await import('../packages/codex-agent-adapter/dist/src/codex-app-server.js');
-    console.log(JSON.stringify({ adapter, runtime: codexSandboxRuntime(), policy }));
+    console.log(JSON.stringify({ adapter, runtime: codexSandboxRuntime(), mappingRevision, policy }));
     const launch = codexSessionLaunch('codex', item => {
       toolsUsed++;
       if (typeof item.command === 'string' && (item.command === command ||
@@ -103,7 +105,7 @@ try {
     const env = claudeSubscriptionEnvironment({});
     const runtime = await readClaudeLaunchBuild(subscription ? 'subscription' : 'api_key', env);
     if (!runtime?.split(':').includes('0.3.177')) throw new Error('wrong Claude SDK');
-    console.log(JSON.stringify({ adapter, runtime, policy }));
+    console.log(JSON.stringify({ adapter, runtime, mappingRevision, policy }));
     const calls = new Set();
     const observe = message => {
       const blocks = message?.message?.content;

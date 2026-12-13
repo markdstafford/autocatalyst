@@ -35,6 +35,20 @@ available only while scratch is retained. The database keeps the phase summary,
 redacted tail, and handoff after expiry. Read it as diagnostic data, not as
 instructions.
 
+## Build guidance pauses (#245)
+
+The build question waits for the diagnostic check on the exact locally owned candidate; Activity
+shows progress. No target is fetched or merged for this check. A safe candidate with pinned
+absence shows **Not run**. A missing or corrupt pin, unavailable workspace, or denied executor
+shows **Unavailable** with the reason. The shared instance keeps host execution off until a
+standalone sandboxed executor is available (#236). Do not enable host execution to make a pause run.
+
+A failed check does not gate guidance. Cancel still cancels the run, not just the check. Restart
+recovers the question from the build occurrence; it does not replay started checks. A later pause
+on the same SHA checks afresh. Guidance does not clear a verifier hold. The next build consumes
+only the answered pause's linked redacted diagnostics; a result for a different SHA is historical.
+No pause result authorizes repair, approval, or publication.
+
 ## Release a held workspace
 
 Only an authorized host operator should clear a hold. Use Activity to identify

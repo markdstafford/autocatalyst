@@ -85,7 +85,8 @@ export interface RunDetailState {
   readonly specHandoff?: { readonly outcome: 'max_rounds' | 'oscillation'; readonly outstandingIds: readonly string[] };
   readonly guidancePause?:
     | { readonly kind: 'spec'; readonly stepId: string; readonly role: 'implementer' | 'reviewer'; readonly question: string }
-    | { readonly kind: 'repair'; readonly stepId: string; readonly question: string };
+    | { readonly kind: 'repair'; readonly stepId: string; readonly question: string; readonly verification?: RunStep }
+    | { readonly kind: 'build'; readonly stepId: string; readonly question: string; readonly verification?: RunStep };
   declineFinding?(feedbackId: string, reason: string): Promise<RunActionResult>;
   answerGuidance?(pauseStepId: string, body: string): Promise<RunActionResult>;
   readonly pullRequest: PullRequestFact;
@@ -226,12 +227,20 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
   const specHandoff: RunDetailState['specHandoff'] = currentStep === 'spec.human_review' && audit?.producingStep === 'spec.author' &&
     (audit.outcome === 'max_rounds' || audit.outcome === 'oscillation')
     ? { outcome: audit.outcome, outstandingIds: audit.openFeedbackIds ?? [] } : undefined;
+  const pauseEvidence = activeStep?.buildPauseVerificationStepId ? steps.find(step =>
+    step.id === activeStep.buildPauseVerificationStepId && step.step === 'implementation.build' &&
+    step.runId === activeStep.runId && step.endedAt === activeStep.startedAt &&
+    step.occurrence.index + 1 === activeStep.occurrence.index &&
+    step.systemActivity?.some(item => item.kind === 'project_verification' && item.placement === 'build_pause' &&
+      item.key === step.id && item.outcome !== 'running' && item.outcome !== 'canceled')) : undefined;
   const guidancePause: RunDetailState['guidancePause'] = currentStep === 'spec.awaiting_input' && activeStep && pause?.kind === 'spec_question' &&
     (pause.role === 'implementer' || pause.role === 'reviewer') && typeof pause.question === 'string'
     ? { kind: 'spec', stepId: activeStep.id, role: pause.role, question: pause.question }
     : currentStep === 'implementation.awaiting_input' && activeStep && pause?.kind === 'convergence_escalation' &&
-      typeof pause.question === 'string' && activeStep.systemActivity?.some(entry => entry.kind === 'ci_guidance')
-      ? { kind: 'repair', stepId: activeStep.id, question: pause.question } : undefined;
+      typeof pause.question === 'string'
+      ? { kind: activeStep.systemActivity?.some(entry => entry.kind === 'ci_guidance') ? 'repair' : 'build',
+          stepId: activeStep.id, question: pause.question, ...(pauseEvidence ? { verification: pauseEvidence } : {}) }
+      : undefined;
 
   useLayoutEffect(() => {
     if (runId === undefined || !authorized) {
@@ -634,7 +643,7 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
               if (frame.event.runId !== id) continue;
               const invalidated = frame.event.type === 'run_state_transition' || frame.event.type === 'run_recovery' ||
                 (frame.event.type === 'runner_step_checkpoint' &&
-                  ['pr_ci_activity', 'docs_activity'].includes(frame.event.checkpoint.name));
+                  ['pr_ci_activity', 'docs_activity', 'build_pause_verification'].includes(frame.event.checkpoint.name));
               const display = held.buffer.add(frame.event, held.steps ?? []);
               if (display || invalidated) publishActivity();
               if (invalidated) void refresh();

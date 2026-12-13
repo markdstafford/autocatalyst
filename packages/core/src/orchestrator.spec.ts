@@ -2392,7 +2392,7 @@ describe('reviewed step integration — transitions and checkpoint persistence',
       question: 'Convergence escalated: max_rounds. No open feedback items. What guidance should the implementer follow?'
     } }],
     ['needs_input', undefined]
-  ] as const)('pauses implementation.build after %s, marking only convergence escalations', async (outcome, pause) => {
+  ] as const)('pauses implementation.build after %s with diagnostic placement and the original question', async (outcome, pause) => {
     const existing = makeRun({ currentStep: 'implementation.build' });
     const awaitingInput = makeRun({ currentStep: 'implementation.awaiting_input' });
     const awaitingStep = makeRunStep({ id: 'step_2', step: 'implementation.awaiting_input', phase: 'implementation' });
@@ -2426,12 +2426,14 @@ describe('reviewed step integration — transitions and checkpoint persistence',
     expect(result.run.currentStep).toBe('implementation.awaiting_input');
     const transitionCall = recordTransition.mock.calls[0]?.[0];
     expect(transitionCall?.currentStep).toBe('implementation.awaiting_input');
-    expect(transitionCall?.checkpointResult).toEqual(pausedCheckpoint);
-    if (pause === undefined) {
-      expect(transitionCall).not.toHaveProperty('destinationCheckpointResult');
-    } else {
-      expect(transitionCall?.destinationCheckpointResult).toEqual(pause);
-    }
+    expect(transitionCall?.checkpointResult).toMatchObject({ ...pausedCheckpoint, buildPauseVerification: {
+      phase: 'settled', activity: { key: currentRunStep.id, placement: 'build_pause', outcome: 'blocked' }
+    } });
+    expect(transitionCall?.destinationCheckpointResult).toEqual({ pause: {
+      kind: 'convergence_escalation', producingStep: 'implementation.build',
+      question: pause?.pause.question ?? 'Which package owns this type?',
+      buildPauseVerificationStepId: currentRunStep.id
+    } });
   });
 
   it('implementation.plan uses passthrough (not convergence engine) when convergence engine is present', async () => {

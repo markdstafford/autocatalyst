@@ -21,6 +21,7 @@ export interface RepairWorkerDependencies {
   readonly workspace: (run: Run) => Promise<PublicationWorkspace>;
   readonly observe: (run: Run, pr: PullRequest, ci: boolean) => Promise<PullRequestReadOutcome>;
   readonly transition: (input: RepairMove) => ReturnType<RepairRepository['move']>;
+  readonly prepareBuildPause?: (run: Run, step: RunStep, move: RepairMove) => Promise<RepairMove>;
   readonly build: (run: Run, step: RunStep, repair: RepairDecision, stillOwns: () => Promise<boolean>,
     binding: NonNullable<import('./reviewed-role-dispatcher.js').RepairTurnEvidence['prBinding']>) => Promise<ConvergenceEngineResult>;
   readonly review: (run: Run, snapshot: PublicationReviewSnapshot) => Promise<RunWorkResult>;
@@ -66,6 +67,7 @@ export async function executeRepair(
   let result = start;
   let owned = false;
   let interrupted = false;
+  let preparingPause = false;
   const move = async (input: Omit<RepairMove, 'from' | 'now'>) => {
     const moved = await deps.transition({ ...input, from: active, now: deps.clock() });
     if (moved === null) return false;
@@ -132,8 +134,12 @@ export async function executeRepair(
           question: safePublicationText(build.workResult.question ?? '') ?? 'What guidance should the repair implementer follow?'
         }
       };
-      await move({ state: 'awaiting_human', nextStep: 'implementation.awaiting_input',
-        checkpoint: build.checkpointResult as unknown as JsonValue, initialCheckpoint: pause, candidateSha: built });
+      const proposed: RepairMove = { from: active, now: deps.clock(), state: 'awaiting_human', nextStep: 'implementation.awaiting_input',
+        checkpoint: build.checkpointResult as unknown as JsonValue, initialCheckpoint: pause, candidateSha: built };
+      preparingPause = deps.prepareBuildPause !== undefined;
+      const prepared = await deps.prepareBuildPause?.(result.run, result.runStep, proposed) ?? proposed;
+      const { from: _from, now: _now, ...next } = prepared;
+      await move(next);
       return result;
     }
     if (!await move({ state: 'running', nextStep: 'pr.finalize', checkpoint: build.checkpointResult as unknown as JsonValue })) return result;
@@ -215,7 +221,7 @@ export async function executeRepair(
       return await stop('repair_push_unverified', undefined, pushed === 'unverified');
     }
   } catch (cause) {
-    if (cause instanceof StaleDispatchError) throw cause;
+    if (cause instanceof StaleDispatchError || preparingPause) throw cause;
     // The durable receipt lets reconciliation retry a failed observation or confirmation.
     if (active.state === 'publishing' && active.pushReceipt !== null) return result;
     if (await stillOwns()) {

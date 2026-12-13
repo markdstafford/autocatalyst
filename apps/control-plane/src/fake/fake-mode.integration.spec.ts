@@ -11,7 +11,7 @@ import { asInternalSqliteDatabase, createDrizzleDomainRepositories, createSqlite
 import { readControlPlaneAppConfig } from '../config.js';
 import { createControlPlaneServer, type ControlPlaneServerOptions } from '../server.js';
 import { createControlPlaneClient } from '@autocatalyst/sdk';
-import { DefaultOrchestrator, InMemoryRunEventBus, publicationEpoch, RunDispatchQueue, type ControlPlaneService } from '@autocatalyst/core';
+import { DefaultOrchestrator, InMemoryRunEventBus, publicationEpoch, RunDispatchQueue, unstartedPhases, type VerificationExecutionPort, type ControlPlaneService } from '@autocatalyst/core';
 import * as execution from '@autocatalyst/execution';
 import { readLaunchCounter } from './launch-context.js';
 import * as scriptedResults from './scripted-results.js';
@@ -186,6 +186,181 @@ it('delays the matched injected failure without recording a session prematurely'
 }, 30_000);
 
 describe('fake mode end-to-end (in-process)', () => {
+
+  it.each(['pass', 'failed setup', 'timeout', 'absent', 'revoked', 'platform', 'dirty', 'held', 'unrelated', 'moved', 'corrupt', 'cancel', 'restart'] as const)(
+    'settles build pause verification independently of guidance: %s', async scenario => {
+      const original = [{ name: 'Pinned project check', command: 'pinned check', setup: { command: 'pinned setup' },
+        ...(scenario === 'platform' ? { platform: 'linux' as const } : {}) }];
+      const logKey = 'be91874a-833b-458d-9bf0-e501f544cd20';
+      let expired = false;
+      let held = false;
+      let tenant: string = FAKE_TENANT;
+      let allowConvergence = false;
+      let pauseCount = 0;
+      let runId = '';
+      let workspace: Awaited<ReturnType<typeof docsWorkspace>>;
+      const prompts: string[] = [];
+      const execute = vi.fn<VerificationExecutionPort['execute']>(async input => {
+        expect(await input.authorize()).toBe(true);
+        expect(input.repoRoot).toBe(workspace.root);
+        expect(input.candidateSha).toBe((await workspace.git('rev-parse', 'HEAD')).stdout.trim());
+        expect(input.declaration).toMatchObject(original);
+        pauseCount++;
+        const phases = unstartedPhases(input.declaration);
+        if (scenario === 'cancel' || scenario === 'restart') {
+          phases[0] = { ...phases[0]!, status: 'running' };
+          await input.reportProgress?.(phases);
+          if (!input.signal.aborted) await new Promise<void>(resolve => input.signal.addEventListener('abort', () => resolve(), { once: true }));
+          if (scenario === 'cancel') return { outcome: 'passed', phases: phases.map(phase => ({ ...phase, status: 'passed' })) };
+          return { outcome: 'canceled', phases };
+        }
+        if (scenario === 'moved' || scenario === 'pass') {
+          if (scenario === 'moved') await workspace.git('-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '--allow-empty', '-m', 'Unrelated movement');
+          phases.forEach((phase, index) => { phases[index] = { ...phase, status: 'passed', exitCode: 0 }; });
+          return { outcome: 'passed', phases };
+        }
+        phases[0] = { ...phases[0]!, status: 'failed', durationMs: 100, logKey,
+          tail: 'actual compiler diagnostic\nTOKEN=fixture-secret',
+          ...(scenario === 'timeout' ? { exitCode: null, signal: 'SIGTERM', termination: 'timeout' } : { exitCode: 17 }) };
+        return { outcome: 'failed', phases };
+      });
+      const verificationExecutor: VerificationExecutionPort = {
+        platform: 'darwin', execute, workspaceHeld: async () => held,
+        readLog: async (_root, key) => key === logKey && !expired ? Buffer.from('scoped retained diagnostic') : null
+      };
+      const extra = { verificationExecutor, resolvePrincipal: () => ({ kind: 'human', id: 'pause-operator', tenantId: tenant }) } as const;
+      const { app, stateDir } = await startFakeServer(extra);
+      const client = sdkFor(app);
+      const project = await createSecretAndProject(app);
+      if (scenario !== 'absent') await client.updateProject(project, { verification: original,
+        allowUnsandboxedHostVerification: scenario !== 'platform' });
+      // Platform admission is not part of this feature. Keep the declaration compatible until
+      // the writer is dispatched, then simulate an executor change within this deployment.
+      let platform = scenario === 'platform' ? 'linux' : 'darwin';
+      Object.defineProperty(verificationExecutor, 'platform', { get: () => platform });
+      if (scenario === 'platform') await client.updateProject(project, { allowUnsandboxedHostVerification: true });
+      const events = scriptedResults.buildScriptedSessionEvents;
+      const review = vi.spyOn(scriptedResults, 'buildScriptedSessionEvents').mockImplementation((selection, override) =>
+        selection.step === 'implementation.build' && selection.role === 'reviewer' && !allowConvergence
+          ? events(selection, () => ({ status: 'findings', findings: [{ title: 'Needs guidance', body: 'Operator decision needed.', severity: 'blocker' }] }))
+          : events(selection, override));
+      const launch = scriptedLaunch.launchScript;
+      let didPreflight = false;
+      let builds = 0;
+      const capture = vi.spyOn(scriptedLaunch, 'launchScript').mockImplementation(input => {
+        const scripted = launch(input);
+        return async function* (options) {
+          if (options.prompt.includes('You are the implementer for `implementation.build`')) {
+            builds++;
+            expect(options.prompt).toContain('Fastify.inject is not listener evidence');
+            if (!didPreflight) {
+              didPreflight = true;
+              platform = 'darwin';
+              if (scenario === 'revoked') await client.updateProject(project, { allowUnsandboxedHostVerification: false });
+              if (scenario === 'failed setup' || scenario === 'absent') {
+                await client.updateProject(project, { verification: [{ name: 'Edited check', command: 'must not launch at pause' }] });
+              }
+            }
+          }
+          if (options.prompt.includes('Build pause verification (diagnostic data')) prompts.push(options.prompt);
+          if (options.prompt.includes('You are the reviewer for `implementation.build`')) {
+            if (scenario === 'dirty') await writeFile(join(workspace.root, 'uncommitted.txt'), 'leave this intact ' + builds);
+            if (scenario === 'held') held = true;
+            if (scenario === 'unrelated') {
+              await workspace.git('-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '--allow-empty', '-m', 'Unowned HEAD');
+            }
+            if (scenario === 'corrupt') {
+              const db = createSqliteDatabase({ path: resolveFakeStatePaths(stateDir).databasePath });
+              try {
+                asInternalSqliteDatabase(db).client.prepare(`UPDATE run_steps
+                  SET checkpoint_result_json = json_set(checkpoint_result_json, '$.pin.digest', ?)
+                  WHERE run_id = ? AND step = 'implementation.integrate_before_build'`).run('f'.repeat(64), runId);
+              } finally { db.close(); }
+            }
+          }
+          yield* scripted(options);
+        };
+      });
+      try {
+        runId = await startRunFromIssue(app, project, 1);
+        await waitForStep(app, runId, 'spec.human_review');
+        workspace = await docsWorkspace(stateDir, runId);
+        await approve(app, runId);
+        let activeApp = app;
+        if (scenario === 'cancel' || scenario === 'restart') {
+          await vi.waitFor(() => expect(pauseCount).toBe(1), { timeout: 20_000 });
+          expect((await getRun(app, runId)).currentStep).toBe('implementation.build');
+          if (scenario === 'cancel') {
+            await client.cancelRun(runId);
+            await waitForStep(app, runId, 'canceled');
+            const rows = (await client.listRunSteps(runId)).steps;
+            expect(rows.some(step => step.step === 'implementation.awaiting_input')).toBe(false);
+            expect(rows.flatMap(step => step.systemActivity ?? [])).toContainEqual(expect.objectContaining({
+              placement: 'build_pause', outcome: 'canceled'
+            }));
+            return;
+          }
+          await app.close();
+          activeApp = (await startFakeServer(extra, stateDir)).app;
+        }
+        await waitForStep(activeApp, runId, 'implementation.awaiting_input');
+        const activeClient = sdkFor(activeApp);
+        const rows = (await activeClient.listRunSteps(runId)).steps;
+        const pause = rows.find(step => step.step === 'implementation.awaiting_input' && step.endedAt === null)!;
+        const source = rows.find(step => step.id === pause.buildPauseVerificationStepId)!;
+        expect(source.step).toBe('implementation.build');
+        const evidence = source.systemActivity?.find(item => item.kind === 'project_verification' && item.placement === 'build_pause');
+        const reason = {
+          pass: undefined, 'failed setup': 'verification_failed', timeout: 'verification_failed', absent: 'verification_not_declared',
+          revoked: 'verification_executor_unavailable', platform: 'verification_platform_mismatch',
+          dirty: 'verification_workspace_unavailable', held: 'verification_workspace_held', unrelated: 'verification_candidate_changed', moved: 'verification_candidate_changed',
+          corrupt: 'verification_declaration_pin_unavailable', cancel: '', restart: 'verification_interrupted'
+        }[scenario];
+        const failed = scenario === 'failed setup' || scenario === 'timeout';
+        expect(evidence).toMatchObject({ key: source.id, outcome: failed ? 'failed' : scenario === 'absent' ? 'skipped' : scenario === 'pass' ? 'passed' : 'blocked',
+          ...(reason ? { reason } : {}) });
+        expect(rows.some(step => step.step === 'implementation.verify')).toBe(false);
+        expect(execute).toHaveBeenCalledTimes(failed || ['moved', 'restart', 'pass'].includes(scenario) ? 1 : 0);
+        if (scenario === 'dirty') expect(await readFile(join(workspace.root, 'uncommitted.txt'), 'utf8')).toMatch(/^leave this intact/);
+        if (scenario === 'moved') expect(evidence).toMatchObject({ testedSha: execute.mock.calls[0]![0].candidateSha });
+        if (scenario === 'pass') {
+          await activeClient.replyToRun(runId, { kind: 'guidance', pauseStepId: pause.id, body: 'Try again without changing the candidate.' });
+          await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(2), { timeout: 10_000 });
+          await waitForStep(activeApp, runId, 'implementation.awaiting_input');
+          const after = (await activeClient.listRunSteps(runId)).steps;
+          const next = after.find(row => row.step === 'implementation.awaiting_input' && row.endedAt === null)!;
+          expect(next.buildPauseVerificationStepId).not.toBe(source.id);
+          expect(execute.mock.calls[1]![0].candidateSha).toBe(execute.mock.calls[0]![0].candidateSha);
+          allowConvergence = true;
+          await activeClient.replyToRun(runId, { kind: 'guidance', pauseStepId: next.id, body: 'Converge now.' });
+          await waitForStep(activeApp, runId, 'implementation.human_review');
+          const reviewed = (await activeClient.listRunSteps(runId)).steps;
+          const gate = reviewed.find(row => row.step === 'implementation.human_review' && row.endedAt === null);
+          expect(reviewed.find(row => row.id === gate?.verificationStepId)?.step).toBe('implementation.verify');
+          expect(execute).toHaveBeenCalledTimes(3);
+        }
+        if (failed) {
+          expect(evidence).toMatchObject({ testedSha: execute.mock.calls[0]![0].candidateSha,
+            phases: [{ status: 'failed', tail: 'actual compiler diagnostic\n[redacted]', logKey }, { status: 'not_run' }] });
+          const url = `/v1/runs/${runId}/steps/${source.id}/verification-logs/0?phase=setup`;
+          expect((await activeApp.inject({ method: 'GET', url, headers: AUTH })).body).toBe('scoped retained diagnostic');
+          tenant = 'other-tenant';
+          expect((await activeApp.inject({ method: 'GET', url, headers: AUTH })).statusCode).toBe(403);
+          tenant = FAKE_TENANT;
+          expired = true;
+          expect((await activeApp.inject({ method: 'GET', url, headers: AUTH })).statusCode).toBe(410);
+          allowConvergence = true;
+          const request = { kind: 'guidance' as const, pauseStepId: pause.id, body: 'Use the pinned setup diagnostic.' };
+          const replies = await Promise.allSettled([activeClient.replyToRun(runId, request), activeClient.replyToRun(runId, request)]);
+          expect(replies.map(reply => reply.status).sort()).toEqual(['fulfilled', 'rejected']);
+          await vi.waitFor(() => expect(prompts.some(prompt => prompt.includes('You are the reviewer for'))).toBe(true), { timeout: 10_000 });
+          expect(prompts.some(prompt => prompt.includes('You are the implementer for') && prompt.includes(request.body))).toBe(true);
+          expect(prompts.every(prompt => prompt.includes('actual compiler diagnostic') && !prompt.includes('fixture-secret'))).toBe(true);
+        }
+      } finally { review.mockRestore(); capture.mockRestore(); }
+    }, 75_000
+  );
+
   it('stops for a real failed command, passes diagnostics to both resumed build roles, and reuses the resulting pass for publication', async () => {
     let tenant: string = FAKE_TENANT;
     const { app, stateDir } = await startFakeServer({
@@ -1501,7 +1676,7 @@ describe('opt-in documentation review', () => {
     expect((await published(firstPr.pullRequest.branch, 'second-pass-code.txt')).stdout).toBe('New implementation for review.\n');
   }, 45_000);
 
-  it('repairs failed CI on the same PR through fresh finalization and review without a docs binding', async () => {
+  it.each([false, true])('repairs failed CI on the same PR without a docs binding (guidance pause: %s)', async needsGuidance => {
     const stateDir = await mkdtemp(join(tmpdir(), 'ac-fake-'));
     const paths = resolveFakeStatePaths(stateDir);
     const scriptedGh = createScriptedCodeHostExecuteGh(paths);
@@ -1556,7 +1731,26 @@ describe('opt-in documentation review', () => {
     await targetGit('add', 'ci-fix.txt');
     await targetGit('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', 'commit', '-m', 'fix: repair CI');
     await targetGit('push', 'origin', 'main');
-    await client.reconcilePullRequests();
+    const events = scriptedResults.buildScriptedSessionEvents;
+    const review = needsGuidance ? vi.spyOn(scriptedResults, 'buildScriptedSessionEvents').mockImplementation((selection, override) =>
+      selection.step === 'implementation.build' && selection.role === 'reviewer'
+        ? events(selection, () => ({ status: 'findings', findings: [{ title: 'Repair decision', body: 'Coordinate the fix.', severity: 'blocker' }] }))
+        : events(selection, override)) : undefined;
+    try {
+      await client.reconcilePullRequests();
+      if (needsGuidance) {
+        await waitForStep(app, id, 'implementation.awaiting_input');
+        const { steps } = await client.listRunSteps(id);
+        const pause = steps.at(-1)!;
+        const build = steps.at(-2)!;
+        expect(pause.buildPauseVerificationStepId).toBe(build.id);
+        expect(build.systemActivity).toContainEqual(expect.objectContaining({
+          key: build.id, placement: 'build_pause', outcome: 'skipped', reason: 'verification_not_declared'
+        }));
+        review?.mockRestore();
+        await client.replyToRun(id, { kind: 'guidance', pauseStepId: pause.id, body: 'Apply the fix already on main.' });
+      }
+    } finally { review?.mockRestore(); }
     await vi.waitFor(async () => {
       const latest = (await client.listRunSteps(id)).steps.at(-1);
       expect(latest?.step).toBe('pr.human_review');
@@ -1565,19 +1759,23 @@ describe('opt-in documentation review', () => {
 
     const { steps } = await client.listRunSteps(id);
     const repairSteps = steps.filter(step => step.occurrence.index > firstGate.occurrence.index);
-    expect(repairSteps.map(step => step.step)).toEqual(['implementation.build', 'pr.finalize', 'pr.human_review']);
+    expect(repairSteps.map(step => step.step)).toEqual([
+      'implementation.build', ...(needsGuidance ? ['implementation.awaiting_input', 'implementation.build'] : []), 'pr.finalize', 'pr.human_review'
+    ]);
+    const finalizer = repairSteps.find(step => step.step === 'pr.finalize')!;
     expect(await client.getRun(id)).toMatchObject({ currentStep: 'pr.human_review', waitingOn: 'human' });
     expect(compact).toHaveBeenCalledTimes(1);
     const { pullRequest: repairedPr } = await client.getRunPullRequest(id);
     expect(repairedPr).toMatchObject({ id: firstPr.id, number: firstPr.number, branch: firstPr.branch, state: 'open' });
     const repairedHead = (await git('--git-dir', paths.fixtureRemote, 'rev-parse', `refs/heads/${firstPr.branch}`)).stdout.trim();
     expect(repairedHead).not.toBe(failedHead);
-    expect(repairSteps[1]?.checkpointResult).toMatchObject({
+    expect(finalizer.checkpointResult).toMatchObject({
       kind: 'pull_request_finalize', directive: 'advance',
-      attestation: { reviewOccurrenceId: repairSteps[1]?.id, publishSha: repairedHead }
+      attestation: { reviewOccurrenceId: finalizer.id, publishSha: repairedHead }
     });
-    expect(repairSteps[1]?.checkpointResult).not.toHaveProperty('docsPublication');
-    expect(repairSteps.flatMap(step => step.systemActivity ?? []).map(activity => activity.code)).toEqual(['repair_pushed']);
+    expect(finalizer.checkpointResult).not.toHaveProperty('docsPublication');
+    expect(repairSteps.flatMap(step => step.systemActivity ?? []).some(activity =>
+      'code' in activity && activity.code === 'repair_pushed')).toBe(true);
     expect((await git('show', `${repairedHead}:ci-fix.txt`)).stdout).toBe('Required fix on main.\n');
     expect((await git('show', `${repairedHead}:${humanPath}`)).stdout).toBe('Approved docs.\n');
   }, 45_000);

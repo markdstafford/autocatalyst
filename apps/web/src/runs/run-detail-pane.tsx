@@ -279,7 +279,11 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
           {actionOutcome}
           {detail.prReviewNotice ? <p role="alert" className="text-sm text-red">{detail.prReviewNotice}</p> : null}
           {detail.guidancePause && detail.answerGuidance && currentPrincipalIsHuman !== false ? (
-            <GuidanceReply key={detail.guidancePause.stepId} pause={detail.guidancePause} answer={detail.answerGuidance} />
+            <div className="space-y-2">
+              {detail.guidancePause.kind !== 'spec' && detail.guidancePause.verification
+                ? <VerificationEvidence step={detail.guidancePause.verification} readLog={detail.readVerificationLog} /> : null}
+              <GuidanceReply key={detail.guidancePause.stepId} pause={detail.guidancePause} answer={detail.answerGuidance} />
+            </div>
           ) : null}
         </div>
         <Tabs
@@ -393,8 +397,8 @@ function GuidanceReply({ pause, answer }: {
         }
       });
     }}>
-      <p className="text-sm">{pause.kind === 'spec' ? `Spec ${pause.role === 'implementer' ? 'author' : 'reviewer'} asks:` : 'CI repair needs guidance:'} {pause.question}</p>
-      <Textarea aria-label={pause.kind === 'spec' ? 'Answer spec question' : 'Give CI repair guidance'} value={body} onChange={event => setBody(event.target.value)} rows={2} />
+      <p className="text-sm">{pause.kind === 'spec' ? `Spec ${pause.role === 'implementer' ? 'author' : 'reviewer'} asks:` : pause.kind === 'repair' ? 'CI repair needs guidance:' : 'Build needs guidance:'} {pause.question}</p>
+      <Textarea aria-label={pause.kind === 'spec' ? 'Answer spec question' : pause.kind === 'repair' ? 'Give CI repair guidance' : 'Give build guidance'} value={body} onChange={event => setBody(event.target.value)} rows={2} />
       {error ? <p role="alert" className="text-sm text-red">{error}</p> : null}
       <Button type="submit" disabled={busy || !body.trim()}>Send answer</Button>
     </form>

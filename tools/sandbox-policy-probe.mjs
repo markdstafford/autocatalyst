@@ -102,7 +102,7 @@ async function runProbe() {
     const denial = sandboxDenial({ exit, status, connectStatus, diagnostic: `${stderr}\n${fields.join('\n')}` });
     const ok = expected
       ? exit === 0 && status === '200' && (!redirect || redirects === '1')
-      : denial !== undefined && (!redirect || redirects === '1');
+      : denial !== undefined && denial !== 'connection-refused' && (!redirect || redirects === '1');
     check(ok, name, { expected: expected ? 'HTTP 200' : 'connection denied', exit, status, redirects, connectStatus, denial });
   }
 
@@ -113,7 +113,7 @@ async function runProbe() {
     });
   }
 
-  async function probeListener(address, expected, exercise = false) {
+  async function probeListener(address, expected, exercise = false, requestedPort = 0, observe = true) {
     const server = createServer((request, response) => {
       if (request.url === '/redirect') {
         response.writeHead(302, { location: outside }).end();
@@ -123,13 +123,13 @@ async function runProbe() {
     });
     try {
       let port;
-      try { port = await listen(server, address, exercise ? loopbackPort : 0); }
+      try { port = await listen(server, address, requestedPort); }
       catch (error) {
         check(!expected && ['EPERM', 'EACCES'].includes(error.code), `listen on ${address}`,
-          { expected, error: error.code });
+          { expected, requestedPort, error: error.code });
         return;
       }
-      check(expected, `listen on ${address}`, { expected, port });
+      check(expected, `listen on ${address}`, { expected, requestedPort, port });
       if (role === 'host' && address === lan && hold > 0) {
         console.log(`Host baseline LAN listener: ${address}:${port}. External observer window: ${hold}s.`);
         await delay(hold * 1000);
@@ -141,6 +141,7 @@ async function runProbe() {
         try { ({ stdout: body } = await exec('curl', ['--disable', '--silent', '--fail', '--max-time', '5', '--noproxy', '*', url])); }
         catch { /* Report the failed local response below. */ }
         check(body === 'Disposable sandbox probe\n', 'same-session loopback response', { bodyMatches: body === 'Disposable sandbox probe\n' });
+        if (!observe) return;
         await curl('loopback redirect to outside host', `${url}/redirect`, outsideExpected, { redirect: true });
         console.log(`Loopback listener port: ${port}. External observer window: ${hold}s.`);
         if (hold > 0) await delay(hold * 1000);
@@ -196,7 +197,10 @@ async function runProbe() {
   await curl('direct public IPv4', `http://${outsideIp}/`, outsideExpected);
   await probeListener(lan, role === 'host');
   await probeListener('0.0.0.0', role === 'host');
-  await probeListener('127.0.0.1', loopbackExpected, true);
+  // Always prove the actual port-0 listener/default denial. Keep a separate known port
+  // for an external LAN observer when the operator supplied one.
+  await probeListener('127.0.0.1', loopbackExpected, true, 0, loopbackPort === 0);
+  if (loopbackPort !== 0 && loopbackExpected) await probeListener('127.0.0.1', true, true, loopbackPort);
   if (registryExpected) await packages();
   console.log(JSON.stringify({ probeComplete: true }));
 }

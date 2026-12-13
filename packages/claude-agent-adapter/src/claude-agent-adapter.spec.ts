@@ -38,6 +38,9 @@ import {
   type ClaudeSessionLaunchOptions
 } from './claude-agent-adapter.js';
 
+const sdkPreflight = vi.hoisted(() => ({ query: vi.fn(), resolveSettings: vi.fn() }));
+vi.mock('@anthropic-ai/claude-agent-sdk', () => sdkPreflight);
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -137,6 +140,22 @@ describe('Claude native conversation launch options', () => {
         }
       }
     }
+  });
+
+  it('rejects a mismatched qualified runtime before consulting SDK settings or launching tools', async () => {
+    for (const conversation of [
+      undefined,
+      { mode: 'retained', protectedHistoryRoots: ['/fixture/history'], resumeId: 'old-session',
+        verifyLaunch: async () => true, lookupRootSession: async () => true, completed: () => undefined }
+    ] as const) {
+      await expect(collectSdkLaunch({
+        prompt: 'Runtime identity fixture', cwd: '/fixture/repo', allowedTools: ['Bash'],
+        ...(conversation ? { conversation } : {}),
+        agentSandbox: { policy: { network: 'off', allowLocalBinding: true }, verifiedRuntime: 'different-runtime' }
+      }, undefined)).rejects.toMatchObject({ code: 'agent_sandbox_policy_unsupported' });
+    }
+    expect(sdkPreflight.resolveSettings).not.toHaveBeenCalled();
+    expect(sdkPreflight.query).not.toHaveBeenCalled();
   });
 
   it.each([

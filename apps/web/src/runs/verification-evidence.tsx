@@ -30,6 +30,9 @@ const outcomes = {
 const hostProcedure = 'https://github.com/markdstafford/autocatalyst/blob/main/context-agent/wiki/project-verification.md';
 
 const prerequisites: Record<string, string> = {
+  verification_candidate_unbound: 'No host-owned starting commit or completed build receipt was available.',
+  verification_declaration_pin_unavailable: 'The run’s pinned declaration is missing or invalid.',
+  verification_interrupted: 'Verification was interrupted. No current result was recorded.',
   verification_platform_mismatch: 'Run verification on the declared platform.',
   verification_executor_unavailable: 'An authorized human must enable unsandboxed host verification on a supported host before commands can launch.',
   verification_candidate_changed: 'Restore the expected clean run branch before resuming.',
@@ -55,17 +58,20 @@ export function VerificationEvidence({ step, readLog }: { step: RunStep; readLog
   const evidence = verificationEvidence(step);
   if (!evidence) return null;
   const scheduled = step.systemActivity?.some(item => item.kind === 'repair_trigger' && item.code === 'repair_queued');
-  const placement = evidence.repairPosition === 'before' ? 'Pre-repair integration' :
+  const placement = evidence.placement === 'build_pause' ? 'Build pause verification' : evidence.repairPosition === 'before' ? 'Pre-repair integration' :
     evidence.repairPosition === 'after' ? 'Post-repair integration' : evidence.repairPosition === 'verify' ? 'Repair verification' : undefined;
   return <section className="space-y-1 border-l border-border pl-3 text-sm break-words" aria-label="Verification evidence">
     {placement ? <p className="text-subtext">{placement}</p> : null}
-    <p className="font-medium">{evidence.reason === 'verification_no_workspace_backend' ? 'Not run — no repository workspace configured' : outcomes[evidence.outcome]}</p>
+    <p className="font-medium">{evidence.reason === 'verification_no_workspace_backend' ? 'Not run — no repository workspace configured' :
+      evidence.placement === 'build_pause' && evidence.outcome === 'blocked' ? 'Unavailable' : outcomes[evidence.outcome]}</p>
     {evidence.outcome !== 'reused' ? <time dateTime={evidence.timestamp}>{evidence.timestamp}</time> : null}
     {evidence.executionMode === 'native_unsandboxed' ? <p>Native host execution (unsandboxed)</p> : null}
     {evidence.branch ? <p>Run branch <code>{evidence.branch}</code></p> : null}
     {evidence.sourceSha ? <p>Source <code>{evidence.sourceSha}</code></p> : null}
     {evidence.targetSha ? <p>Target {evidence.base} <code>{evidence.targetSha}</code></p> : null}
     {evidence.candidateSha ? <p>Candidate <code>{evidence.candidateSha}</code></p> : null}
+    {evidence.placement === 'build_pause' && evidence.outcome === 'blocked' && evidence.testedSha
+      ? <p>Historical diagnostics from the verification attempt; not a current result.</p> : null}
     {evidence.testedSha ? <p>Tested <code>{evidence.testedSha}</code></p> : null}
     {evidence.reusedFromStepId ? <p><a className="text-primary underline" href={'#verification-' + evidence.reusedFromStepId}>Original verification in Activity</a></p> : null}
     {evidence.outcome === 'conflict' && !scheduled && !placement ? <p>
