@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it } from 'vitest';
 import { projectVerificationSchema } from '@autocatalyst/api-contract';
 import { createNativeVerification } from './native-verification.js';
+import { renderRepairPrompt } from './repair-prompt.js';
 import { createControlPlaneServer } from './server.js';
 
 const exec = promisify(execFile);
@@ -53,6 +54,33 @@ nativeTest('checks committed bytes and shares generated outputs only with the pa
     await unlink(path);
     await symlink(join(input.repoRoot, 'tracked.txt'), path);
     expect(await executor.readLog(input.repoRoot, key)).toBeNull();
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+nativeTest('renders the retained diagnostic before the native verification tail', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'verification-test-'));
+  try {
+    const input = await fixture(root, 'run');
+    const filler = 'repeated output\n';
+    const command = "printf 'AssertionError: startup failed\\nTOKEN=secret-value\\n' >&2; i=0; " +
+      "while [ $i -lt 1300 ]; do printf 'repeated output\\n'; i=$((i+1)); done; exit 4";
+    const result = await executor.execute({ ...input, signal: new AbortController().signal, authorize: async () => true,
+      declaration: projectVerificationSchema.parse([{ name: 'Repair test', command }]) });
+    const phase = result.phases[0]!;
+    expect(phase).toMatchObject({ status: 'failed', exitCode: 4 });
+    expect(phase.tail).not.toContain('startup failed');
+    const output = (await executor.readLog(input.repoRoot, phase.logKey!))?.toString('utf8');
+    expect(Buffer.byteLength(output ?? '')).toBeGreaterThan(20 * 1024);
+    const prompt = renderRepairPrompt({ role: 'implementer', repair: {
+      occurrenceId: 'edit', candidateSha: input.candidateSha,
+      evidence: { cause: { kind: 'pr_conflict', targetSha: 'b'.repeat(40) } },
+      promptEvidence: { localLogs: [{ source: 'original', occurrenceId: input.occurrenceId, testedSha: input.candidateSha,
+        command, phase, ...(output ? { output } : {}) }] }
+    } });
+    const block = prompt.slice(prompt.indexOf('Local verification logs'));
+    expect(block).toContain('AssertionError: startup failed');
+    expect(block).toContain(JSON.stringify(filler.repeat(1300)).slice(1));
+    expect(block).not.toContain('secret-value');
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

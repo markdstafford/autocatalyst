@@ -75,9 +75,25 @@ export const repairOccurrenceSchema = z.object({
   laneId: z.string().min(1), attempt: z.number().int().positive(), position: repairPositionSchema
 }).strict();
 
+/** One exact-candidate check scheduled by a closed repair edit, not a new attempt. */
+export const repairLastCheckSchema = z.object({
+  laneId: z.string().min(1), attempt: z.number().int().positive(), editStepId: z.string().min(1),
+  expectedSha: verificationShaSchema,
+  stop: z.enum(['session', 'code']),
+  reason: z.string().min(1), lastSessionReason: z.string().min(1).optional(),
+  reviewRequired: z.boolean()
+}).strict();
+export type RepairLastCheck = z.infer<typeof repairLastCheckSchema>;
+
+export function repairLastCheck(checkpoint: unknown): RepairLastCheck | undefined {
+  const parsed = repairLastCheckSchema.safeParse((checkpoint as { lastCheck?: unknown } | null)?.lastCheck);
+  return parsed.success ? parsed.data : undefined;
+}
+
 export const verificationCheckpointSchema = z.object({
   kind: z.literal('verification_slot'),
   repair: repairOccurrenceSchema.optional(),
+  lastCheck: repairLastCheckSchema.optional(),
   activity: verificationActivitySchema,
   pin: declarationPinSchema.optional(),
   repairHandoff: repairHandoffSchema.optional(),
@@ -103,7 +119,11 @@ export function repairHandoff(step: RunStep): VerificationRepairHandoff | undefi
       handoff.sourceSha !== checkpoint.activity.sourceSha || handoff.targetSha !== checkpoint.activity.targetSha) return undefined;
   if (handoff.trigger === 'merge_conflict') return checkpoint.activity.outcome === 'conflict' ? handoff : undefined;
   return checkpoint.activity.outcome === 'failed' && handoff.candidateSha === checkpoint.activity.candidateSha &&
-    handoff.failedPhase.status === 'failed' && handoff.failedPhase.logKey !== undefined ? handoff : undefined;
+    handoff.failedPhase.status === 'failed' && (handoff.failedPhase.logKey !== undefined ||
+      (checkpoint.activity.testedSha === handoff.candidateSha &&
+        checkpoint.activity.phases?.some(phase => phase.status === 'failed' && phase.commandIndex === handoff.failedPhase.commandIndex &&
+          phase.phase === handoff.failedPhase.phase && phase.name === handoff.failedPhase.name)))
+    ? handoff : undefined;
 }
 
 /** Follow only the current rework lane; a fresh plan or subsequent integration consumes it. */

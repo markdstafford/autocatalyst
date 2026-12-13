@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { requiredCheckEvidenceSchema, verificationShaSchema, type JsonValue, type PullRequest, type Run, type RunStep } from '@autocatalyst/api-contract';
-import { repairHandoffSchema, repairOccurrenceSchema, repairPositionSchema, type VerificationRepairHandoff } from './run-verification.js';
+import { repairLastCheckSchema, repairHandoffSchema, repairOccurrenceSchema, repairPositionSchema, type VerificationRepairHandoff } from './run-verification.js';
 import type { OrchestratedRunResult } from './orchestrator.js';
 import { CI_LANE_EXCERPT_BYTES, ciJobDiagnosticSchema } from './ci-job-diagnostics.js';
 
@@ -43,7 +43,29 @@ export const repairEvidenceSchema = z.object({
 
 export const repairReturnSchema = z.enum(['implementation.build', 'implementation.testing_guide', 'pr.finalize']);
 export const repairFailureSchema = z.object({
-  reason: z.string().min(1), lastReason: z.string().min(1).optional(), evidence: repairHandoffSchema.optional()
+  reason: z.string().min(1), lastReason: z.string().min(1).optional(), evidence: repairHandoffSchema.optional(),
+  lastCheck: repairLastCheckSchema.optional(), verificationStepId: z.string().min(1).optional(),
+  reviewRequired: z.boolean().optional()
+}).strict();
+
+export const repairHostCommitSchema = z.object({
+  round: z.number().int().positive(), sha: verificationShaSchema, parentSha: verificationShaSchema
+}).strict();
+export type RepairHostCommit = z.infer<typeof repairHostCommitSchema>;
+
+export function repairHostCommits(checkpoint: unknown): RepairHostCommit[] {
+  const parsed = z.array(repairHostCommitSchema).safeParse((checkpoint as { hostCommits?: unknown } | null)?.hostCommits);
+  return parsed.success ? parsed.data : [];
+}
+
+export const repairSessionFailureEvidenceSchema = z.object({
+  role: z.enum(['implementer', 'reviewer']), round: z.number().int().positive(),
+  retry: z.number().int().min(0).max(2), launchId: z.string().uuid(),
+  sessionId: z.string().min(1).optional(), timestamp: z.string().datetime(),
+  candidateSha: verificationShaSchema,
+  kind: z.enum(['result_missing', 'result_invalid', 'transient_provider']),
+  reason: z.string().min(1), resultReason: z.string().min(1).optional(),
+  providerStatus: z.number().int().min(100).max(599).optional()
 }).strict();
 
 export type RepairEvidence = z.infer<typeof repairEvidenceSchema>;
@@ -107,6 +129,7 @@ export interface RepairLaneStore {
   }, now: string): Promise<boolean>;
   publishing(attempt: RepairAttempt, receipt: import('./pr-publication.js').PublicationPushReceipt, now: string, checkpoint?: JsonValue): Promise<boolean>;
   claim(attempt: RepairAttempt, epoch: string, now: string): Promise<RepairAttempt | null>;
+  recordEdit(attempt: RepairAttempt, checkpoint: JsonValue): Promise<boolean>;
   move(input: {
     readonly attempt: RepairAttempt;
     readonly state: RepairAttemptState;

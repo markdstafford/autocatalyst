@@ -125,6 +125,11 @@ function RepairEntry({ entry }: { entry: RepairActivity }) {
   return <div><p>Repair attempt {entry.attempt} of {entry.cap} · {title}</p>
     {entry.reason ? <p>{entry.reason === 'repair_exhausted' ? 'Repair attempt limit exhausted.' : entry.reason.replaceAll('_',' ')}</p> : null}
     {entry.lastReason ? <p>Last failure: {entry.lastReason.replaceAll('_',' ')}</p> : null}
+    {entry.sessionFailures?.length ? <ul className="list-inside list-disc">
+      {entry.sessionFailures.map((session, index) => <li key={index}>
+        Round {session.round} · {session.role} {session.retry ? 'retry ' + session.retry : 'session'} failed · {session.reason.replaceAll('_',' ')}
+      </li>)}
+    </ul> : null}
     {entry.workspaceHold ? <p>Workspace held for host inspection.</p> : null}
   </div>;
 }

@@ -531,6 +531,44 @@ describe('createConvergenceEngine', () => {
     expect(git.commits).toEqual([]);
   });
 
+  it('shares two reviewer relaunches across missing results and typed provider failures without re-editing', async () => {
+    const script: ScriptedDispatch[] = [
+      implResultAdvance(1, []),
+      { role: 'reviewer', round: 1, result: { workResult: { directive: 'fail', reason: 'structured_result_missing' } } },
+      { role: 'reviewer', round: 1, result: { workResult: { directive: 'fail', reason: 'transient_provider_failure' },
+        repairSessionFailure: { kind: 'transient_provider', reason: 'transient_provider_failure', providerStatus: 503 } } },
+      reviewerResultDispatch(1, { status: 'satisfied' })
+    ];
+    const calls: RunRoleWorkInput[] = [];
+    const dispatcher: ReviewedRoleDispatcher = { async runRole(input) {
+      calls.push(input);
+      const response = script.shift()!;
+      expect(input).toMatchObject({ role: response.role, round: response.round });
+      return response.result;
+    } };
+    const git = new StubGit();
+    const settleRepairLaunch = vi.fn(async () => true);
+    const engine = createConvergenceEngine({
+      dispatcher, git, feedback: new InMemoryFeedbackRepo(), runSteps: new StubRunStepRepo(), routing: makeRouting(true)
+    });
+    const result = await engine.run({ ...repairInput, repair: { ...repairTurn, evidence: {
+      cause: { kind: 'pr_conflict', targetSha: 'b'.repeat(40) }
+    } }, guardRepairLaunch: async () => true, settleRepairLaunch, readRepairDiff: async () => 'pinned diff' });
+    expect(result.workResult.directive).toBe('advance');
+    expect(git.commits).toHaveLength(1);
+    const review = calls.slice(1);
+    expect(review).toHaveLength(3);
+    expect(new Set(review.map(call => call.repair?.launchId)).size).toBe(3);
+    expect(new Set(review.map(call => call.repair?.candidateSha)).size).toBe(1);
+    expect(review.every(call => call.repair?.diff === 'pinned diff')).toBe(true);
+    expect(settleRepairLaunch).toHaveBeenCalledWith(expect.objectContaining({
+      role: 'reviewer', retry: 0, relaunch: true, failure: { kind: 'result_missing', reason: 'structured_result_missing' }
+    }));
+    expect(settleRepairLaunch).toHaveBeenCalledWith(expect.objectContaining({
+      role: 'reviewer', retry: 1, relaunch: true, failure: { kind: 'transient_provider', reason: 'transient_provider_failure', providerStatus: 503 }
+    }));
+  });
+
   it.each(['ordinary build', 'legacy CI repair'])('leaves %s dispositions unchanged', async scenario => {
     const dispositions = [fixed(fakeRunStep.id)];
     const engine = createConvergenceEngine({

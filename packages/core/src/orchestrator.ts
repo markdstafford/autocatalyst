@@ -19,8 +19,9 @@ import { StaleDispatchError, type CommitDispatchResult } from './dispatch-result
 import { convergenceCheckpointSchema, projectIssueMetadata, type ConvergenceCheckpoint } from '@autocatalyst/api-contract';
 import { randomUUID } from 'node:crypto';
 import { findCurrentRepair, type RepairDecision, type RepairMove, type RepairRepository } from './pr-ci-repair.js';
-import { repairIntegrationStep, repairOccurrence, repairReturn, type RepairAttempt, type RepairLaneStore,
+import { repairHostCommits, repairIntegrationStep, repairOccurrence, repairReturn, type RepairAttempt, type RepairHostCommit, type RepairLaneStore,
   type RepairPosition } from './repair-lane.js';
+import { loadRepairPromptEvidence } from './repair-prompt-evidence.js';
 import { executeRepair, recoverRepairAttempt, type RepairWorkerDependencies } from './pr-repair-worker.js';
 import { readPullRequest } from './pr-lifecycle.js';
 import type { Feedback } from '@autocatalyst/api-contract';
@@ -84,9 +85,9 @@ import type { ResolveCodeHostCredential } from './code-host.js';
 import type { CodeHostRegistry } from './code-host-registry.js';
 import type { RunWorkspaceGitPort } from './run-workspace-git.js';
 import { handlePullRequestOpen, matchesPublication } from './pr-open-handler.js';
-import { pinDeclaration, priorOccurrence, repairHandoff, verificationCheckpoint, verificationRecovery, verificationRecoverySchema, verificationReference,
+import { pinDeclaration, priorOccurrence, repairHandoff, repairLastCheck, verificationCheckpoint, verificationRecovery, verificationRecoverySchema, verificationReference,
   verificationSatisfied, verificationSlot, unstartedPhases, type VerificationCheckpoint, type VerificationExecutionPort,
-  type VerificationRepairHandoff } from './run-verification.js';
+  type VerificationRepairHandoff, type RepairLastCheck } from './run-verification.js';
 import { fullGitSha, initialPullRequestBase, publicationAttestation, publicationEpoch, resolveIntegrationBinding, resolvePublicationBinding, resolvePublicationProject, type PublicationGitPort } from './pr-publication.js';
 import { buildCumulativeImplementationSummary, buildImplementationSummaryRoundInputs, hasFreshBuildIntent,
   normalBuildHistory, publicBuildCheckpoint, readBuildHandoffOccurrence } from './implementation-summary.js';
@@ -406,12 +407,16 @@ export interface PullRequestOpenWiringDependencies {
   readonly pullRequests: PullRequestRepository;
   readonly codeHosts: CodeHostRegistry;
   readonly resolveCredential: ResolveCodeHostCredential;
-  readonly runWorkspaceGit?: Pick<RunWorkspaceGitPort, 'getChangedFiles'>;
+  readonly runWorkspaceGit?: Pick<RunWorkspaceGitPort, 'getChangedFiles'> & Partial<Pick<RunWorkspaceGitPort, 'readFileAtRef'>>;
   readonly publicationGit?: PublicationGitPort;
   readonly publicationRemoteOverride?: string;
   readonly repairLane?: { readonly store: RepairLaneStore; readonly cap: number; readonly ciLimit: number; readonly engine: ConvergenceEngine };
   readonly repair?: { readonly repository: RepairRepository; readonly limit: number; readonly legacyAdmission?: boolean };
 
+}
+
+function sameLastCheck(a: RepairLastCheck | undefined, b: RepairLastCheck): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 function isWorkflowResolutionFailure(error: unknown): boolean {
@@ -1726,6 +1731,7 @@ export class DefaultOrchestrator implements Orchestrator {
         }
         const integration = await publication.integrate(workspace, expectedSource);
         switch (integration.kind) {
+          case 'target_changed':
           case 'target_unverified':
             return publicationStop('pr_target_verification_failed', { ...evidence, safeReason: 'target_unavailable', sourceSha: integration.sourceSha ?? null });
           case 'workspace_unavailable':
@@ -1974,6 +1980,13 @@ export class DefaultOrchestrator implements Orchestrator {
     const existing = verificationCheckpoint(step);
     const recovery = verificationRecoverySchema.safeParse(existing?.recovery ?? (step.checkpointResult as { recovery?: unknown } | null)?.recovery ?? step.checkpointResult);
     const position = repairOccurrence(step);
+    const lastCheck = lane && repairLastCheck(step.checkpointResult);
+    const lastEdit = lastCheck ? history.find(row => row.id === lastCheck.editStepId && row.runId === run.id &&
+      row.endedAt !== null && row.occurrence.index < step.occurrence.index) : undefined;
+    const commitOrigin = lastEdit && history.find(row => row.runId === run.id && row.endedAt !== null &&
+      row.id === (lastEdit.checkpointResult as { candidateOriginStepId?: string } | null)?.candidateOriginStepId &&
+      row.occurrence.index <= lastEdit.occurrence.index && repairOccurrence(row)?.laneId === lane?.laneId &&
+      repairOccurrence(row)?.position === 'edit' && repairHostCommits(row.checkpointResult).at(-1)?.sha === lastCheck?.expectedSha);
     const publicationInput = !lane && slot.placement === 'pr_finalization'
       ? existing?.publicationInput ?? (slot.integrate ? step.checkpointResult : verificationCheckpoint(previous)?.publicationInput ?? step.checkpointResult)
       : undefined;
@@ -1983,6 +1996,7 @@ export class DefaultOrchestrator implements Orchestrator {
         placement: slot.placement, key: step.id, timestamp: step.startedAt, outcome: 'running'
       },
       ...(position ? { repair: position } : {}),
+      ...(lastCheck ? { lastCheck } : {}),
       ...(publicationInput != null ? { publicationInput } : {}),
       ...(recovery.success ? { recovery: recovery.data } : {})
     };
@@ -2015,6 +2029,15 @@ export class DefaultOrchestrator implements Orchestrator {
     };
     const block = (reason: string, hold = false) => finish('blocked', reason, undefined, hold);
     const executor = this.#verification?.executor;
+    if (lane && (step.checkpointResult as { lastCheck?: unknown } | null)?.lastCheck !== undefined && !lastCheck) {
+      return block('verification_integration_stale');
+    }
+    if (lastCheck && (!lane || !lastEdit || !commitOrigin || lastCheck.laneId !== lane.laneId || lastCheck.attempt !== lane.ordinal ||
+        this.#repairCommittedHead(lastEdit.checkpointResult) !== lastCheck.expectedSha || lane.candidateSha !== lastCheck.expectedSha ||
+        repairOccurrence(lastEdit)?.laneId !== lane.laneId || repairOccurrence(lastEdit)?.attempt !== lane.ordinal ||
+        repairOccurrence(lastEdit)?.position !== 'edit' || !sameLastCheck(repairLastCheck(lastEdit.checkpointResult), lastCheck))) {
+      return block('verification_integration_stale');
+    }
     if (!deps) return block('verification_binding_unavailable');
     if (signal.aborted) throw new StaleDispatchError();
     const project = await resolvePublicationProject(run, deps).catch(() => null);
@@ -2035,6 +2058,7 @@ export class DefaultOrchestrator implements Orchestrator {
     // Repository-free compositions cannot integrate or execute. They can still
     // distinguish a pinned absence from an unavailable configured verifier.
     if (!git) {
+      if (lastCheck) return block('verification_workspace_unavailable');
       if (declaration) return block('verification_executor_unavailable');
       activity.executionMode = 'none';
       return finish('skipped', slot.integrate ? 'verification_no_workspace_backend' : 'verification_not_declared');
@@ -2046,10 +2070,21 @@ export class DefaultOrchestrator implements Orchestrator {
     const binding = await this.#verificationBinding(run).catch(() => null);
     if (!binding || binding.project.id !== project.id) return block('verification_binding_unavailable');
     const workspace = lane?.evidence.pr ? { ...binding.workspace, base: lane.evidence.pr.base } : binding.workspace;
+    const checkExactPr = async () => {
+      const pinned = lane?.evidence.pr;
+      if (!lastCheck || !pinned) return true;
+      const pr = await deps.pullRequests.findByRun(run.id);
+      if (!pr || pr.id !== pinned.id || pr.tenant !== run.tenant || pr.state !== 'open' ||
+          await git.readSource(workspace) !== pinned.headSha) return false;
+      const read = await readPullRequest(run, pr, this.#pullRequestLifecycleDependencies(), true, Date.now() + 30_000);
+      return read.kind === 'observed' && read.facts.state === 'open' && read.facts.headSha === pinned.headSha &&
+        read.facts.branch === pinned.branch && read.facts.baseBranch === pinned.base && read.facts.url === pr.url &&
+        read.facts.headRepository?.toLowerCase() === pinned.repository.toLowerCase();
+    };
     if (lane?.evidence.pr && (workspace.branch !== lane.evidence.pr.branch ||
         workspace.repository.toLowerCase() !== lane.evidence.pr.repository.toLowerCase() ||
-        await git.readSource(workspace) !== lane.evidence.pr.headSha)) return block('repair_remote_changed');
-    if ((slot.integrate && await executor?.workspaceHeld?.(workspace.workspaceRepoRoot)) ||
+        (lastCheck ? !await checkExactPr() : await git.readSource(workspace) !== lane.evidence.pr.headSha))) return block('repair_remote_changed');
+    if (((slot.integrate || lastCheck) && await executor?.workspaceHeld?.(workspace.workspaceRepoRoot)) ||
         (!slot.integrate && await git.workspaceHeld?.(workspace))) return block('verification_workspace_held', true);
     activity.repository = workspace.repository;
     activity.branch = workspace.branch;
@@ -2143,6 +2178,7 @@ export class DefaultOrchestrator implements Orchestrator {
       if (expectedSource !== undefined) activity.sourceSha = expectedSource;
       const integrated = await git.integrate(workspace, expectedSource, {
         signal,
+        ...(lastCheck ? { exactCandidate: true } : {}),
         ...(lane && position?.position === 'before' ? {
           retainConflictFor: this.#laneMergeOwner(lane),
           ...(lane.ordinal === 1 && lane.evidence.cause.kind === 'local' && lane.evidence.cause.handoff.trigger === 'merge_conflict'
@@ -2157,11 +2193,14 @@ export class DefaultOrchestrator implements Orchestrator {
       if (integrated.kind === 'workspace_unavailable') {
         if (integrated.sourceSha) activity.sourceSha = integrated.sourceSha;
         if (integrated.targetSha) activity.targetSha = integrated.targetSha;
-        return block(integrated.hold ? 'verification_workspace_held' : 'verification_workspace_unavailable', integrated.hold);
+        return block(integrated.hold ? 'verification_workspace_held' : integrated.candidateChanged
+          ? 'verification_candidate_changed' : 'verification_workspace_unavailable', integrated.hold);
       }
       activity.sourceSha = integrated.sourceSha;
       if (integrated.kind === 'target_unverified') return block('verification_target_unavailable');
       activity.targetSha = integrated.targetSha;
+      if (integrated.kind === 'target_changed' || (lastCheck && integrated.kind !== 'integrated')) return block('verification_target_changed');
+      if (lastCheck && integrated.kind === 'integrated' && integrated.headSha !== lastCheck.expectedSha) return block('verification_candidate_changed');
       if (integrated.kind === 'conflict') {
         activity.paths = integrated.paths.slice(0, 100);
         activity.pathsTruncated = integrated.paths.length > 100;
@@ -2209,6 +2248,11 @@ export class DefaultOrchestrator implements Orchestrator {
     }
     const { candidateSha, sourceSha, targetSha } = integration;
     Object.assign(activity, { candidateSha, sourceSha, targetSha });
+    if (lastCheck) {
+      if (priorIntegration?.endedAt == null || !sameLastCheck(repairLastCheck(priorIntegration.checkpointResult), lastCheck) ||
+          candidateSha !== lastCheck.expectedSha || candidateSha !== sourceSha) return block('verification_integration_stale');
+      if (await git.readTarget(workspace) !== targetSha) return block('verification_target_changed');
+    }
     if (await git.readCandidate(workspace) !== candidateSha) return block('verification_candidate_changed');
     if (lane?.evidence.cause.kind === 'ci_failure' && lane.evidence.pr &&
         await git.sameTree(workspace, lane.evidence.pr.headSha, candidateSha)) {
@@ -2265,6 +2309,9 @@ export class DefaultOrchestrator implements Orchestrator {
     if (signal.aborted || result.outcome === 'canceled') throw new StaleDispatchError();
     if (result.outcome === 'blocked') return block(result.reason, result.hold);
     if (result.hold) return block('verification_process_state_unknown', true);
+    if (lastCheck && (await git.readCandidate(workspace) !== candidateSha)) return block('verification_candidate_changed');
+    if (lastCheck && !await checkExactPr()) return block('repair_remote_changed');
+    if (lastCheck && await git.readTarget(workspace) !== targetSha) return block('verification_target_changed');
     activity.testedSha = candidateSha;
     if (result.outcome === 'failed') {
       const failedPhase = result.phases.find(phase => phase.status === 'failed');
@@ -2305,8 +2352,9 @@ export class DefaultOrchestrator implements Orchestrator {
       }
       const evidence = verificationCheckpoint(verifiedStep)?.activity;
       const binding = await this.#verificationBinding(run).catch(() => null);
-      if (verifiedStep?.step !== 'implementation.verify' || !verificationSatisfied(evidence) || !binding ||
-          !evidence?.candidateSha || await this.#pullRequestOpenDependencies?.publicationGit?.readCandidate(binding.workspace) !== evidence.candidateSha) {
+      const reference = verificationReference(runStep);
+      if (verifiedStep?.step !== 'implementation.verify' || (reference && reference !== verifiedStep.id) ||
+          !verificationSatisfied(evidence) || !binding || !evidence?.candidateSha || await this.#pullRequestOpenDependencies?.publicationGit?.readCandidate(binding.workspace) !== evidence.candidateSha) {
         return commitTransition(apply => apply({ ...scope, expectedStepId: runStep.id, directive: 'revise', origin: 'system',
           checkpointResult: { kind: 'testing_guide_verification_required' } }));
       }
@@ -2353,7 +2401,8 @@ export class DefaultOrchestrator implements Orchestrator {
         return await apply({
           ...scope, expectedStepId: runStep.id, directive: 'advance', origin: 'runner',
           checkpointResult: { kind: 'testing_guide', revision: stored.revision, itemCount: stored.items.length,
-            ...(candidateSha ? { sourceSha: candidateSha } : {}) },
+            ...(candidateSha ? { sourceSha: candidateSha } : {}),
+            ...(verifiedStep ? { verificationStepId: verifiedStep.id } : {}) },
           ...(verifiedStep ? { destinationCheckpointResult: { verificationStepId: verifiedStep.id } } : {})
         });
       } catch (cause) {
@@ -2533,22 +2582,45 @@ export class DefaultOrchestrator implements Orchestrator {
     const queue = (nextStep: string, next: RepairPosition, initial?: JsonValue, retainWriter = false) => this.#moveLane(run, {
       ...common, state: 'queued', nextStep, position: next, ...(retainWriter ? { retainWriter: true } : {}), ...(initial !== undefined ? { initial } : {})
     }, 'advance');
-    const stop = (reason: string, retryable = false, hold = false) => {
+    const edit = position === 'edit' ? checkpoint as {
+      workspaceHold?: boolean; cleanup?: string; candidateOriginStepId?: string;
+      lastSessionReason?: string; reviewRequired?: boolean
+    } : undefined;
+    const pending = repairLastCheck(stored);
+    const stop = (reason: string, retryable = false, hold = false, checkStepId?: string) => {
       const retry = retryable && !hold && !attempt.operatorResume && attempt.ordinal < attempt.cap;
+      const lastReason = retryable && !retry ? reason : reason === 'repair_session_retries_exhausted'
+        ? pending?.lastSessionReason ?? edit?.lastSessionReason : undefined;
+      const reviewRequired = pending?.reviewRequired ?? edit?.reviewRequired ??
+        (position === 'before' ? attempt.lastFailure?.reviewRequired : undefined);
+      const verificationStepId = checkStepId ?? (pending && position === 'verify' ? step.id : undefined);
       return this.#moveLane(run, { ...common, state: 'stopped', nextStep: retry ? repairIntegrationStep(attempt) : 'failed',
-        failure: { reason: retryable && !retry ? 'repair_exhausted' : reason,
-          ...(retryable && !retry ? { lastReason: reason } : {}), ...(failure ? { evidence: failure } : {}) },
+        failure: { reason: retryable && !retry ? 'repair_exhausted' : reason, ...(lastReason ? { lastReason } : {}),
+          ...(failure ? { evidence: failure } : {}), ...(pending ? { lastCheck: pending } : {}),
+          ...(reviewRequired ? { reviewRequired } : {}), ...(verificationStepId ? { verificationStepId } : {}) },
         ...(retry ? { retry: true, position: 'before' } : {}), ...(hold ? { hold: true } : {})
       }, retry ? 'revise' : 'fail');
     };
+    const settleOriginal = (check: RepairLastCheck, priorCheckId?: string) =>
+      stop(check.reason, check.stop === 'code', false, priorCheckId);
 
     if (directive.directive === 'fail') {
       const reason = normalizeFailureReasonForPublicSurface(directive.reason) ?? 'repair_blocked';
-      const edit = position === 'edit' ? checkpoint as { workspaceHold?: boolean; cleanup?: string } : undefined;
       const hold = verification?.workspaceHold === true || edit?.workspaceHold === true || reason === 'repair_workspace_held';
-      const retryable = edit ? edit.cleanup === 'restored' : failure !== undefined ||
-        reason === 'repair_rounds_exhausted' || reason === 'repair_no_change';
-      return stop(reason, retryable && !hold, hold);
+      const codeOutcome = reason === 'repair_rounds_exhausted' || reason === 'repair_no_change';
+      const retryable = !hold && (codeOutcome || (failure !== undefined &&
+        (!pending || (position === 'verify' && activity?.testedSha === pending.expectedSha))));
+      const exhausted = attempt.operatorResume || attempt.ordinal >= attempt.cap;
+      if (edit?.cleanup === 'restored' && !hold && candidateSha && edit.candidateOriginStepId &&
+          (reason === 'repair_session_retries_exhausted' || (reason === 'repair_rounds_exhausted' && exhausted))) {
+        const lastCheck: RepairLastCheck = { laneId: attempt.laneId, attempt: attempt.ordinal, editStepId: step.id,
+          expectedSha: candidateSha, stop: reason === 'repair_session_retries_exhausted' ? 'session' : 'code',
+          reason, ...(edit.lastSessionReason ? { lastSessionReason: edit.lastSessionReason } : {}),
+          reviewRequired: edit.reviewRequired === true };
+        return this.#moveLane(run, { ...common, checkpoint: { ...checkpoint, lastCheck },
+          state: 'queued', nextStep: repairIntegrationStep(attempt), position: 'after', initial: { lastCheck } }, 'advance');
+      }
+      return stop(reason, retryable, hold);
     }
     if (position === 'finalize' && directive.directive === 'revise' && !directive.refreshPublication) {
       return this.#moveLane(run, { ...common, state: 'awaiting_human', nextStep: 'implementation.human_review',
@@ -2569,17 +2641,36 @@ export class DefaultOrchestrator implements Orchestrator {
       case 'before':
         if (activity?.outcome !== 'integrated' && activity?.outcome !== 'conflict') return stop('repair_integration_unavailable');
         if (activity.outcome === 'integrated' && attempt.evidence.cause.kind === 'pr_conflict' &&
-            activity.candidateSha === attempt.evidence.pr?.headSha) {
+            !attempt.lastFailure?.reviewRequired && activity.candidateSha === attempt.evidence.pr?.headSha) {
           // Still run post-integration, fresh verification and final review.
           return queue(repairIntegrationStep(attempt), 'after');
         }
         return queue('repair', 'edit', undefined, activity.outcome === 'conflict');
       case 'edit':
         return queue(repairIntegrationStep(attempt), 'after');
-      case 'after':
+      case 'after': {
         if (activity?.outcome !== 'integrated') return stop('repair_integration_unavailable');
-        return queue(attempt.returnStep === 'pr.finalize' ? 'pr.verify' : 'implementation.verify', 'verify');
+        if (pending) {
+          const priorCheck = (await this.#runSteps?.listByRun(run.id) ?? []).find(row => {
+            if (row.endedAt === null || row.occurrence.index >= step.occurrence.index) return false;
+            const prior = verificationCheckpoint(row)?.activity;
+            return (prior?.outcome === 'passed' || (prior?.outcome === 'failed' && !!repairHandoff(row))) &&
+              prior.testedSha === pending.expectedSha && prior.candidateSha === pending.expectedSha &&
+              prior.branch === activity.branch && prior.repository === activity.repository && prior.base === activity.base &&
+              prior.targetSha === activity.targetSha && prior.declarationDigest === activity.declarationDigest;
+          });
+          if (priorCheck) return settleOriginal(pending, priorCheck.id);
+        }
+        return queue(attempt.returnStep === 'pr.finalize' ? 'pr.verify' : 'implementation.verify', 'verify',
+          pending ? { lastCheck: pending } : undefined);
+      }
       case 'verify':
+        if (pending) {
+          if (activity?.outcome === 'skipped' && activity.reason === 'verification_not_declared') return settleOriginal(pending);
+          if (activity?.outcome !== 'passed' || activity.testedSha !== pending.expectedSha ||
+              activity.candidateSha !== pending.expectedSha) return stop('repair_verification_unavailable');
+          if (pending.reviewRequired) return stop('repair_review_required');
+        }
         if (!verificationSatisfied(activity)) return stop('repair_verification_unavailable');
         if (attempt.returnStep === 'pr.finalize') return queue('pr.finalize', 'finalize', { verificationStepId: step.id });
         return this.#moveLane(run, { ...common, state: 'succeeded', nextStep: attempt.returnStep,
@@ -2629,69 +2720,141 @@ export class DefaultOrchestrator implements Orchestrator {
     const artifact = run.workKind === 'feature' || run.workKind === 'enhancement'
       ? await artifacts?.findByRunAndKind({ runId: run.id, kind: run.workKind === 'feature' ? 'feature_spec' : 'enhancement_spec' }) : null;
     const protectedPaths = artifact?.tenant === run.tenant ? [artifact.location] : [];
-    const failedCommand = (handoff?: VerificationRepairHandoff) => {
-      if (handoff?.trigger !== 'verification_failed') return undefined;
-      const origin = history.find(step => step.id === handoff.occurrenceId);
-      const { commandIndex, name, phase } = handoff.failedPhase;
-      const entry = verificationCheckpoint(origin)?.pin?.declaration?.[commandIndex];
-      if (entry?.name === name) return phase === 'setup' ? entry.setup?.command : entry.command;
-      return undefined;
-    };
-    const failedPhaseCommand = failedCommand(lane.evidence.cause.kind === 'local' ? lane.evidence.cause.handoff : undefined);
-    const lastFailedPhaseCommand = failedCommand(lane.lastFailure?.evidence);
+    const marker = { laneId: lane.laneId, attempt: lane.ordinal, position: 'edit' as const };
     let unfinished = retained;
     let candidateSha = lane.candidateSha;
+    const hostCommits: RepairHostCommit[] = [];
+    const priorEdits = history.filter(row => row.runId === run.id && row.endedAt !== null &&
+      row.occurrence.index < runStep.occurrence.index && repairOccurrence(row)?.laneId === lane.laneId &&
+      repairOccurrence(row)?.position === 'edit').sort((a, b) => a.occurrence.index - b.occurrence.index);
+    let candidateOriginStepId = [...priorEdits].reverse().find(row =>
+      repairHostCommits(row.checkpointResult).at(-1)?.sha === candidateSha)?.id;
+    const originalRepairBase = priorEdits.map(row => repairHostCommits(row.checkpointResult)[0]?.parentSha)
+      .find(sha => sha !== undefined) ?? candidateSha;
+    const sessionFailures: JsonValue[] = [];
+    let lastSessionReason: string | undefined;
     const stillOwns = async () => {
       if (signal.aborted || !await this.#dispatchSourceMatches(source)) return false;
       const current = await wiring.store.active(run.id);
       return !signal.aborted && current?.laneId === lane.laneId && current.ordinal === lane.ordinal &&
         current.stepId === runStep.id && current.state === 'claimed' && current.ownerEpoch === lane.ownerEpoch;
     };
-    const checkClean = async () => !await git.workspaceHeld?.(workspace) &&
-      !await this.#verification?.executor.workspaceHeld?.(workspace.workspaceRepoRoot) &&
+    const requireOwnership = async () => { if (!await stillOwns()) throw new StaleDispatchError(); };
+    const heldByVerifier = () => this.#verification?.executor.workspaceHeld?.(workspace.workspaceRepoRoot);
+    const checkClean = async () => !await git.workspaceHeld?.(workspace) && !await heldByVerifier() &&
       await git.readCandidate(workspace) === candidateSha;
     const prepareCleanup = () => git.prepareRepairCleanup?.(workspace, candidateSha).catch(() => null);
     let cleanup: Awaited<ReturnType<typeof prepareCleanup>>;
-    let convergence: JsonValue | undefined;
+    let convergence: ConvergenceCheckpoint | undefined;
     let reason: string | undefined;
     let rejected = false;
     let writerDrained = false;
+    let unsafe = false;
+    let alreadyRestored = false;
+    const lastReview = [...priorEdits].reverse().map(row => convergenceCheckpointSchema.safeParse((row.checkpointResult as { convergence?: unknown } | null)?.convergence))
+      .find(snapshot => snapshot.success && snapshot.data.rounds.length > 0);
+    const priorBlockers = lastReview?.success ? lastReview.data.rounds.at(-1)?.findings.filter(finding => finding.blocking) ?? [] : [];
+    const snapshot = () => ({
+      kind: 'repair_edit', repair: marker, candidateSha, hostCommits, sessionFailures,
+      ...(candidateOriginStepId ? { candidateOriginStepId } : {}),
+      ...(lastSessionReason ? { lastSessionReason } : {}), ...(convergence ? { convergence } : {})
+    });
+    const recordEdit = async () => {
+      await requireOwnership();
+      const written = await wiring.store.recordEdit(lane, snapshot() as unknown as JsonValue);
+      if (!written) throw new StaleDispatchError();
+    };
     try {
-      if (!await stillOwns()) throw new StaleDispatchError();
+      await requireOwnership();
       if (!integrationOwnsCandidate || (!retained && !await checkClean())) {
         rejected = true;
       } else {
         if (!retained) cleanup = await prepareCleanup();
+        const specGit = this.#pullRequestOpenDependencies?.runWorkspaceGit;
+        const verifier = this.#verification?.executor;
+        const origin = lane.evidence.cause.kind === 'local' ? lane.evidence.cause.handoff : undefined;
+        const latest = lane.lastFailure?.evidence;
+        const legacyRepairs = await this.#pullRequestOpenDependencies?.repair?.repository.listByRun(run.id, run.tenant) ?? [];
+        const promptEvidence = await loadRepairPromptEvidence({
+          run, step: runStep, history, workspace, baseline: candidateSha, legacyRepairs,
+          ...(artifact ? { artifact } : {}), ...(origin ? { original: origin } : {}), ...(latest ? { latest } : {}),
+          ...(specGit?.readFileAtRef ? { readSpec: (path, ref) => specGit.readFileAtRef!({ workspaceRepoRoot: workspace.workspaceRepoRoot, path, ref }) } : {}),
+          ...(verifier ? { readLog: key => verifier.readLog(workspace.workspaceRepoRoot, key) } : {})
+        });
         const workflow = await this.#requireWorkflow({ kind: 'existing_run', run });
         const result = await wiring.engine.run({ ...args, run, runStep, workflow, stepDefinition: getRunStepDefinition('repair')!,
-          signal, commitResult: commit, stillOwns,
+          signal, commitResult: commit, stillOwns, priorRepairBlockers: priorBlockers,
           workspace: { workspaceRepoRoot: workspace.workspaceRepoRoot, workspaceHandle: workspace.branch },
-          repair: { occurrenceId: runStep.id, evidence: lane.evidence, candidateSha,
-            ...(conflicts ? { conflicts } : {}), ...(lane.lastFailure ? { lastFailure: lane.lastFailure } : {}),
-            ...(failedPhaseCommand ? { failedPhaseCommand } : {}), ...(lastFailedPhaseCommand ? { lastFailedPhaseCommand } : {}) },
-          ...(git.repairReviewDiff ? { readRepairDiff: (head: string) =>
-            git.repairReviewDiff!(workspace, lane.candidateSha!, head) } : {}),
+          repair: { occurrenceId: runStep.id, evidence: lane.evidence, candidateSha, promptEvidence,
+            ...(conflicts ? { conflicts } : {}), ...(lane.lastFailure ? { lastFailure: lane.lastFailure } : {}) },
+          ...(git.repairReviewDiff ? { readRepairDiff: async (head: string) => {
+            const baseline = await git.isAncestor?.(workspace, originalRepairBase, head) ? originalRepairBase : lane.candidateSha!;
+            return git.repairReviewDiff!(workspace, baseline, head);
+          } } : {}),
+          guardRepairLaunch: async role => {
+            await requireOwnership();
+            alreadyRestored = false;
+            const ready = unfinished && role === 'implementer'
+              ? !await heldByVerifier() && !!integration.targetSha &&
+                await git.checkRepairMerge?.(workspace, mergeOwner, candidateSha, integration.targetSha) === true
+              : await checkClean();
+            await requireOwnership();
+            if (!ready) unsafe = true;
+            return ready;
+          },
+          settleRepairLaunch: async launch => {
+            await requireOwnership();
+            if (launch.failure) {
+              const { failure, relaunch: _relaunch, ...identity } = launch;
+              lastSessionReason = normalizeFailureReasonForPublicSurface(failure.reason) ?? 'repair_execution_failed';
+              const resultReason = normalizeFailureReasonForPublicSurface(failure.resultReason);
+              sessionFailures.push({ ...identity, kind: failure.kind, reason: lastSessionReason, candidateSha, timestamp: this.#repairClock(),
+                ...(resultReason ? { resultReason } : {}),
+                ...(failure.providerStatus !== undefined ? { providerStatus: failure.providerStatus } : {}) });
+              await commit(recordEdit);
+            }
+            if (launch.role === 'reviewer') unsafe = !await checkClean();
+            else if (launch.failure) {
+              const restored = !await heldByVerifier() && (unfinished
+                ? await git.resetRepairMerge?.(workspace, mergeOwner, stillOwns, launch.relaunch) === true
+                : await checkClean() || (await cleanup?.(stillOwns) === true && await checkClean()));
+              unsafe = !restored;
+              if (restored && !launch.relaunch) {
+                unfinished = false;
+                alreadyRestored = true;
+              }
+            }
+            await requireOwnership();
+            return !unsafe;
+          },
+          recordRepairReview: async checkpoint => {
+            convergence = checkpoint;
+            await commit(recordEdit);
+          },
           commitRepairRound: async (round) => {
-            if (!await stillOwns()) throw new StaleDispatchError();
-            if (unfinished) {
+            await requireOwnership();
+            const parentSha = candidateSha;
+            const committed = unfinished ? await (async () => {
               const resolution = await git.completeRepairMerge?.(workspace, mergeOwner, protectedPaths);
               if (!resolution) throw new Error('repair_resolution_invalid');
               unfinished = false;
-              candidateSha = resolution;
-              cleanup = await prepareCleanup();
               return { commitSha: resolution, changedFileCount: conflicts?.length ?? 0, changedFilePaths: [...(conflicts ?? [])] };
+            })() : await commitEdits(workspace, candidateSha, round, protectedPaths, conflicts);
+            if (committed.commitSha) {
+              candidateSha = committed.commitSha;
+              candidateOriginStepId = runStep.id;
+              hostCommits.push({ round, sha: candidateSha, parentSha });
+              await recordEdit();
             }
-            const committed = await commitEdits(workspace, candidateSha, round, protectedPaths, conflicts);
-            candidateSha = committed.commitSha ?? candidateSha;
             cleanup = await prepareCleanup();
             return committed;
           }
         });
         if (result.cancelled || signal.aborted) throw new StaleDispatchError();
         writerDrained = true;
-        convergence = result.checkpointResult as unknown as JsonValue;
+        convergence = result.checkpointResult;
         rejected = result.workResult.directive !== 'advance';
-        reason = result.workResult.directive === 'needs_input' ? 'repair_rounds_exhausted'
+        reason = result.workResult.directive === 'needs_input' ? 'repair_input_required'
           : result.workResult.directive === 'fail' ? normalizeFailureReasonForPublicSurface(result.workResult.reason) : undefined;
       }
     } catch (cause) {
@@ -2701,26 +2864,30 @@ export class DefaultOrchestrator implements Orchestrator {
         ? cause.code : cause == null ? undefined : safeFailureReasonFromError(cause);
     }
     return commitTransition(async applyLocked => {
-      if (!await stillOwns()) throw new StaleDispatchError();
-      const clean = writerDrained && await (async () => {
-        if (rejected) {
-          if (reason === 'repair_workspace_held' ||
-              await this.#verification?.executor.workspaceHeld?.(workspace.workspaceRepoRoot)) return false;
-          const restored = unfinished ? await git.abortRepairMerge?.(workspace, mergeOwner, stillOwns)
-            : await cleanup?.(stillOwns);
-          if (!restored) return false;
+      await requireOwnership();
+      const clean = !unsafe && writerDrained && await (async () => {
+        if (rejected && !alreadyRestored) {
+          if (reason === 'repair_workspace_held' || await heldByVerifier()) return false;
+          if (unfinished) {
+            if (await git.resetRepairMerge?.(workspace, mergeOwner, stillOwns, false) !== true) return false;
+            unfinished = false;
+          } else if (!await checkClean() && await cleanup?.(stillOwns) !== true) return false;
         }
-        return (rejected || !unfinished) && await checkClean();
+        return !unfinished && await checkClean();
       })().catch(() => false);
-      if (!await stillOwns()) throw new StaleDispatchError();
+      await requireOwnership();
       const failureReason = reason ?? (clean ? 'repair_execution_failed' : 'repair_workspace_held');
+      const needsVerdict = lane.evidence.cause.kind === 'pr_conflict' || lane.evidence.cause.kind === 'human_feedback' ||
+        (lane.evidence.cause.kind === 'local' && lane.evidence.cause.handoff.trigger === 'merge_conflict');
+      const latestFindings = convergence?.rounds.at(-1)?.findings ?? priorBlockers;
+      const reviewRequired = rejected && (needsVerdict || latestFindings.some(finding => finding.blocking));
       const checkpointResult = {
-        kind: 'repair_edit', candidateSha, ...(convergence !== undefined ? { convergence } : {}),
+        ...snapshot(), reviewRequired,
         ...(rejected || !clean ? {
           reason: failureReason, ...(clean ? { cleanup: 'restored' } : { workspaceHold: true })
         } : {})
       };
-      return applyLocked({ ...args, expectedStepId: runStep.id, checkpointResult,
+      return applyLocked({ ...args, expectedStepId: runStep.id, checkpointResult: checkpointResult as unknown as JsonValue,
         ...(rejected || !clean ? { directive: 'fail', reason: failureReason } : { directive: 'advance' }) });
     });
   }
@@ -2846,7 +3013,9 @@ export class DefaultOrchestrator implements Orchestrator {
         else if (attempt.state === 'claimed' || editingMerge) {
           const candidateSha = step.step === 'repair' ? this.#repairCommittedHead(step.checkpointResult) : undefined;
           await this.#moveLane(run, {
-            attempt, state: 'stopped', nextStep: 'failed', hold: true, failure: { reason: 'repair_interrupted' },
+            attempt, state: 'stopped', nextStep: 'failed', hold: true, failure: { reason: 'repair_interrupted',
+              ...(repairLastCheck(step.checkpointResult) ? { lastCheck: repairLastCheck(step.checkpointResult)! } : {}),
+              ...(step.step === 'repair' ? { reviewRequired: true } : {}) },
             ...(candidateSha ? { candidateSha } : {})
           }, 'fail');
         }

@@ -291,6 +291,21 @@ Last updated: 2026-12-12 (Normal build implementer conversation rotation, #251).
 - CI job evidence: `github-required-checks.ts` keeps only the effective check's optional numeric lookup IDs. The observation-bound reader in `github-code-host.ts` delegates attempt verification to `github-job-logs.ts` and redaction/extraction to `github-job-excerpt.ts`. `pr-lifecycle.ts` owns the time allowance; `ci-job-diagnostics.ts` and `repair-lane.ts` validate the private snapshot. `repair-lane-repository.ts` excludes diagnostics from observation rows; `repair-prompt.ts` renders the stored snapshot for both repair roles. The legacy build prompt is separate.
 - `convergence-engine.ts` runs repair-only rounds, staged human dispositions and occurrence-scoped finding IDs. The routing resolver uses repair role/default routes before build-model compatibility defaults. `run-pr-review.tsx` and `pr-system-activity.tsx` extend review and Activity; `use-run-detail.ts` retains a stale-decision notice for the current selection across a gate refresh (`run-detail-pull-request.spec.tsx`).
 - `apps/control-plane/src/repair-prompt.ts` lists the current implementer's required feedback IDs. The engine drops well-formed unsolicited dispositions only in an empty first round of shared non-human repair. `runner-event-consumer.ts` omits unchecked repair result bodies from public terminal activity; `reviewed-execution-dispatcher.ts` propagates unverified runner drains so the lane holds instead of retrying.
+- Session retries and last-candidate verification (#246): the repair branch of
+  execution-run-unit-of-work.ts supplies typed drained failures to convergence-engine.ts,
+  which budgets two relaunches per role. Orchestrator guards both leases and persists the
+  exact commit through the lane store's recordEdit transaction. The repairLastCheck marker
+  in run-verification.ts flows through after/verify and binds settlement to the receipt;
+  publication-git.ts exact mode refuses to mutate the candidate when the target moves.
+  Repair Activity includes safe per-attempt session failures, not extra attempt rows.
+  claude-agent-adapter.ts preserves independently classified proxy status for rejected
+  repair results without reclassifying normal build results.
+- repair-prompt-evidence.ts loads the committed spec, stored normal-build summary and exact
+  failed-phase evidence; repair-prompt.ts renders independent byte-bounded blocks using the
+  native log sanitizer. Focused verification: package-local pnpm exec vitest run with
+  convergence-engine.spec.ts, execution-run-unit-of-work.spec.ts, repair-prompt-evidence.spec.ts,
+  repair-prompt.spec.ts, native-verification.spec.ts and publication-git.spec.ts (including a
+  malformed structured reviewer through real Git/SQLite and the production result boundary).
 - See [repair configuration and recovery](repair-workflow.md). The control-plane `integration.spec.ts` Codex wire fixture (filter: `recovers from a refused preflight`) exercises repair through the composed server with ordinary auto-dispatch disabled. Other focused proofs: `publication-git.spec.ts` (including independent SQLite connections and restart custody), `config.spec.ts`, persistence `project-repository.spec.ts`, GitHub adapter `github-required-checks.spec.ts`.
 
 ## Guarded PR publication and CI repair (#201)

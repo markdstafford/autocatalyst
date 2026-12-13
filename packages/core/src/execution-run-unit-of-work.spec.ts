@@ -150,6 +150,29 @@ describe('reviewed invocation fallback', () => {
   });
 });
 
+describe('shared repair session failure handoff', () => {
+  it.each(['provider', 'missing', 'both'] as const)('returns %s without a unit-of-work relaunch or invented metadata', async kind => {
+    const execute = vi.fn(async function* () {
+      throw new ClassifiedProviderFailureError(kind === 'provider' ? 'transient_provider_failure' : 'structured_result_missing',
+        kind === 'missing' ? undefined : { status: 503 });
+    });
+    const sleep = vi.fn(async () => undefined);
+    const create = vi.fn();
+    const uow = createExecutionRunUnitOfWork({
+      execute: { execute }, sleep, resolveContext: async () => makeContext(),
+      sessions: { create } as unknown as NonNullable<Parameters<typeof createExecutionRunUnitOfWork>[0]['sessions']>
+    });
+    const input = makeInput();
+    const result = await uow.runWithCheckpoint({ ...input, run: { ...input.run, currentStep: 'repair' } });
+    expect(result.repairSessionFailure).toEqual(kind === 'missing' ? { kind: 'result_missing', reason: 'structured_result_missing' }
+      : { kind: 'transient_provider', reason: 'transient_provider_failure', providerStatus: 503,
+        ...(kind === 'both' ? { resultReason: 'structured_result_missing' } : {}) });
+    expect(execute).toHaveBeenCalledOnce();
+    expect(sleep).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  });
+});
+
 function makeContext(): ExecutionContext {
   return {
     run: { id: runId, workKind: 'feature', currentStep: 'implement', tenant },

@@ -1556,6 +1556,26 @@ describe('createClaudeAgentAdapter — safe session diagnostics and proxy-backed
     expect(failed['failureReason']).toBe('transient_provider_failure');
   });
 
+  it.each(['repair', 'implementation.build'] as const)('keeps the missing verdict distinct from observed proxy status for %s', async step => {
+    const error = new ProviderProtocolError('missing_structured_result', 'No verdict.');
+    const adapter = createClaudeAgentAdapter({
+      launchClaudeSession: async function* () { yield await Promise.reject<ClaudeNativeEvent>(error); }
+    });
+    const { input } = makeSessionInput();
+    const { environment } = input.runInput;
+    const scoped = { ...input, runInput: { ...input.runInput, environment: {
+      ...environment, context: { ...environment.context, run: { ...environment.context.run, currentStep: step } }
+    } } };
+    const thrown = await drainExpectingThrow(adapter.startSession(withProxyEvidence(scoped, {
+      upstreamOrigin: 'https://gateway.example.test', status: 503, attempt: 3, outcome: 'exhausted',
+      elapsedMs: 60000, responseStarted: false, bodyBytesStreamed: 0
+    })));
+    if (step === 'repair') expect(thrown).toMatchObject({
+      failureReason: 'structured_result_missing', safeDetails: { status: 503 }
+    });
+    else expect(thrown).toBe(error);
+  });
+
   it('classifies a mid_stream proxy drop as transient', async () => {
     const evidence: ProxyUpstreamFailureRecord = {
       upstreamOrigin: 'https://gateway.example.test',

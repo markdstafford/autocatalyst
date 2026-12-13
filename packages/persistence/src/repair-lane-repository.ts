@@ -3,7 +3,7 @@ import { and, eq, isNull } from 'drizzle-orm';
 import { z } from 'zod';
 import { convergenceCheckpointSchema, feedbackThreadSchema, repairCheckNamesSchema, type JsonValue, type Run, type RunStep } from '@autocatalyst/api-contract';
 import { buildEntryRunStep, fullGitSha, getRunStepDefinition, initialPullRequestBase, publicationAttestationSchema, publicationPushReceiptSchema,
-  repairEvidenceSchema, repairFailureSchema, repairHandoff,
+  repairEvidenceSchema, repairFailureSchema, repairSessionFailureEvidenceSchema, repairHandoff,
   repairIntegrationStep, repairOccurrence, repairReturnSchema, verificationCheckpoint,
   type RepairAdmission, type RepairAttempt, type RepairAttemptState, type RepairLaneStore, type RepairPosition } from '@autocatalyst/core';
 import { buildRunStepInsideTransaction, DrizzleRunRepository, insertFeedback } from './domain-repositories.js';
@@ -123,10 +123,23 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
         const position = repairOccurrence(step);
         return step.endedAt !== null && position?.laneId === item.laneId && position.attempt === item.ordinal && position.position === 'verify';
       }).sort((a, b) => b.occurrence.index - a.occurrence.index)[0];
+      const sessionFailures = steps.flatMap(step => {
+        const marker = repairOccurrence(step);
+        if (marker?.laneId !== item.laneId || marker.attempt !== item.ordinal || marker.position !== 'edit') return [];
+        const failures = (step.checkpointResult as { sessionFailures?: unknown } | null)?.sessionFailures;
+        if (!Array.isArray(failures)) return [];
+        return failures.flatMap(raw => {
+          const parsed = repairSessionFailureEvidenceSchema.safeParse(raw);
+          if (!parsed.success) return [];
+          const { role, round, retry, reason } = parsed.data;
+          return [{ role, round, retry, reason }];
+        });
+      }).slice(-48);
       entries.push({ stepId: item.stepId, entry: {
         ...scope, kind: 'repair_attempt', key: `${item.laneId}:${item.ordinal}`, timestamp: row.updated_at,
-        state: item.state, workspaceHold: item.held, ...(item.candidateSha ? { candidateSha: item.candidateSha } : {}),
-        ...(verification ? { verificationStepId: verification.id } : {}),
+        state: item.state, workspaceHold: item.held, ...(sessionFailures.length ? { sessionFailures } : {}), ...(item.candidateSha ? { candidateSha: item.candidateSha } : {}),
+        ...(outcome?.success && outcome.data.verificationStepId ? { verificationStepId: outcome.data.verificationStepId }
+          : verification ? { verificationStepId: verification.id } : {}),
         ...(outcome?.success ? { reason: outcome.data.reason,
           ...(outcome.data.lastReason ? { lastReason: outcome.data.lastReason } : {}) } : {})
       } });
@@ -171,8 +184,12 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
         AND ended_at IS NOT NULL AND json_valid(checkpoint_result_json)
         AND json_extract(checkpoint_result_json,'$.repair.laneId')=? AND json_extract(checkpoint_result_json,'$.repair.attempt')=?
         AND json_extract(checkpoint_result_json,'$.convergence.outcome')='converged'`).get(attempt.runId,attempt.laneId,attempt.ordinal);
+      const failure = decode(stopped).lastFailure;
+      const reviewRequired = failure?.reason === 'repair_review_required' || failure?.reviewRequired || failure?.lastCheck?.reviewRequired;
+      const verifyFirst = !reviewRequired && (failure?.reason === 'repair_exhausted' ||
+        (hasConverged && failure?.lastCheck?.stop !== 'session' && failure?.reason !== 'repair_session_retries_exhausted'));
       const step = advance(tx,source,repairIntegrationStep(attempt),now,undefined,
-        marker(attempt.laneId,attempt.ordinal,hasConverged || attempt.lastFailure?.reason === 'repair_exhausted' ? 'after' : 'before'));
+        marker(attempt.laneId,attempt.ordinal,verifyFirst ? 'after' : 'before'));
       this.#sql.prepare(`UPDATE repair_attempts SET state='queued',operator_resume=1,workspace_hold=0,owner_epoch=NULL,candidate_sha=?,current_step_id=?,updated_at=?
         WHERE lane_id=? AND ordinal=?`).run(candidateSha,step.id,now,attempt.laneId,attempt.ordinal);
       this.#sql.prepare("UPDATE repair_lanes SET state='queued',updated_at=? WHERE id=?").run(now,attempt.laneId);
@@ -363,6 +380,18 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
       if (!changed) return null;
       this.#sql.prepare("UPDATE repair_lanes SET state='claimed',updated_at=? WHERE id=?").run(now,expected.laneId);
       return this.#read(expected.runId);
+    }, { behavior: 'immediate' });
+  }
+
+  async recordEdit(expected: RepairAttempt, checkpoint: JsonValue): Promise<boolean> {
+    return this.#db.transaction(tx => {
+      const current = this.#read(expected.runId);
+      const source = open(tx, expected.runId, expected.stepId);
+      if (source?.step.step !== 'repair' || !current || current.laneId !== expected.laneId ||
+          current.ordinal !== expected.ordinal || current.stepId !== expected.stepId || current.state !== 'claimed' ||
+          current.ownerEpoch !== expected.ownerEpoch || current.held) return false;
+      return tx.update(runSteps).set({ checkpointResultJson: JSON.stringify(checkpoint) })
+        .where(eq(runSteps.id, expected.stepId)).run().changes === 1;
     }, { behavior: 'immediate' });
   }
 

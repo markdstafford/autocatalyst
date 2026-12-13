@@ -272,13 +272,25 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
     (await git(input, ['rev-parse', '--git-path', name])).trim());
   const integrationLeasePath = (input: PublicationWorkspace) => leasePath(input, integrationLeaseName);
   const retained = new Map<string, {
-    lease: VerificationLease; source: string; target: string; paths: ReadonlySet<string>; index: string;
+    lease: VerificationLease; source: string; target: string; paths: ReadonlySet<string>; index: string; diff: string; ignored: string;
   }>();
   const retainedKey = (input: PublicationWorkspace, owner: string) => JSON.stringify([input.workspaceRepoRoot, owner]);
   const mergeMatches = async (input: PublicationWorkspace, merge: { source: string; target: string }) =>
     (await git(input, ['symbolic-ref', '-q', 'HEAD'])).trim() === ref(input.branch) &&
     sha(await git(input, ['rev-parse', '--verify', 'HEAD'])) === merge.source &&
     sha(await git(input, ['rev-parse', '--verify', 'MERGE_HEAD'])) === merge.target;
+
+  const ignoredRepairPaths = (input: PublicationWorkspace) => git(input, [
+    'ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'
+  ]);
+  const mergeDiff = (input: PublicationWorkspace) => git(input, [
+    'diff', '--no-ext-diff', '--no-textconv', '--binary', '--'
+  ]);
+  const mergeHasOnlyResolutionEdits = async (input: PublicationWorkspace, merge: { paths: ReadonlySet<string>; index: string }) =>
+    await git(input, ['ls-files', '--stage', '-z']) === merge.index &&
+    await git(input, ['ls-files', '--others', '--exclude-standard', '-z']) === '' &&
+    (await git(input, ['diff', '--no-renames', '--name-only', '-z'])).split('\0')
+      .every(path => !path || merge.paths.has(path));
 
   const protectedPath = (path: string, protectedPaths: readonly string[]) =>
     !safePath(path) || path === 'context-human' || path.startsWith('context-human/') || protectedPaths.includes(path);
@@ -390,6 +402,45 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
         finally { lease?.release((mutated && !clean) || lease.groupIsLive()); }
       };
     },
+    async checkRepairMerge(input, owner, source, target) {
+      const merge = retained.get(retainedKey(input, owner));
+      try {
+        return !!merge && merge.source === source && merge.target === target && !merge.lease.groupIsLive() &&
+          !verificationLeaseHeld(await leasePath(input, verificationLeaseName)) && await mergeMatches(input, merge) &&
+          await mergeHasOnlyResolutionEdits(input, merge) && await mergeDiff(input) === merge.diff &&
+          await ignoredRepairPaths(input) === merge.ignored;
+      } catch { return false; }
+    },
+    async resetRepairMerge(input, owner, authorize, recreate) {
+      const key = retainedKey(input, owner);
+      const merge = retained.get(key);
+      if (!merge) return false;
+      let safe = false;
+      try {
+        if (!await authorize() || merge.lease.groupIsLive() || verificationLeaseHeld(await leasePath(input, verificationLeaseName)) ||
+            !await mergeMatches(input, merge) || !await mergeHasOnlyResolutionEdits(input, merge) ||
+            await ignoredRepairPaths(input) !== merge.ignored) return false;
+        await requireIdleGit(input, true);
+        await git(input, ['merge', '--abort'], false, authorize, false, merge.lease);
+        if (await readCandidate(input) !== merge.source || !await authorize()) return false;
+        if (!recreate) return safe = true;
+        // A conflict is expected. Never allow the retry to choose a new target or move HEAD.
+        try {
+          await git(input, ['merge', '--no-commit', '--no-ff', '--no-edit', '--no-autostash', '--no-overwrite-ignore',
+            '--no-verify', '--', merge.target], false, authorize, false, merge.lease);
+          return false;
+        } catch {
+          return safe = !merge.lease.groupIsLive() && await mergeMatches(input, merge) &&
+            await mergeHasOnlyResolutionEdits(input, merge) && await mergeDiff(input) === merge.diff && await authorize();
+        }
+      } catch { return false; }
+      finally {
+        if (!safe || !recreate) {
+          retained.delete(key);
+          merge.lease.release(!safe);
+        }
+      }
+    },
     async abortRepairMerge(input, owner, authorize) {
       const key = retainedKey(input, owner);
       const merge = retained.get(key);
@@ -442,8 +493,14 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
       let inspectionRequired = false;
       let keepLease = false;
       try {
+        if (options?.exactCandidate && verificationLeaseHeld(await leasePath(input, verificationLeaseName))) {
+          return { kind: 'workspace_unavailable', hold: true };
+        }
         const sourceSha = await readCandidate(input);
-        if (sourceSha === null || (expectedSource !== undefined && sourceSha !== expectedSource)) return { kind: 'workspace_unavailable' };
+        if (sourceSha === null) return { kind: 'workspace_unavailable', ...(options?.exactCandidate ? { hold: true } : {}) };
+        if (expectedSource !== undefined && sourceSha !== expectedSource) return {
+          kind: 'workspace_unavailable', ...(options?.exactCandidate ? { candidateChanged: true } : {})
+        };
         let targetSha: string;
         if (options?.pinnedTarget) {
           // Only a repair of an already observed conflict can use the recorded
@@ -471,7 +528,17 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
           }
         }
         if (options?.pin && !await options.pin(sourceSha, targetSha)) return { kind: 'workspace_unavailable', sourceSha, targetSha };
-        if (await readCandidate(input) !== sourceSha) return { kind: 'workspace_unavailable', sourceSha, targetSha };
+        if (await readCandidate(input) !== sourceSha) return { kind: 'workspace_unavailable', sourceSha, targetSha,
+          ...(options?.exactCandidate ? { hold: true } : {}) };
+        if (options?.exactCandidate && verificationLeaseHeld(await leasePath(input, verificationLeaseName))) {
+          return { kind: 'workspace_unavailable', sourceSha, targetSha, hold: true };
+        }
+        if (options?.exactCandidate) {
+          const containsTarget = await git(input, ['merge-base', '--is-ancestor', targetSha, sourceSha])
+            .then(() => true, () => false);
+          return containsTarget ? { kind: 'integrated', sourceSha, targetSha, headSha: sourceSha }
+            : { kind: 'target_changed', sourceSha, targetSha };
+        }
         try {
           // Merge strategies do not consistently honor --no-overwrite-ignore. Check for
           // incoming paths colliding with ignored untracked files or directories first.
@@ -517,7 +584,7 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
                   rawPaths.every(safePath)) {
                 const index = await git(input, ['ls-files', '--stage', '-z']);
                 retained.set(retainedKey(input, options.retainConflictFor), {
-                  source: sourceSha, target: targetSha, paths: new Set(paths), index, lease
+                  source: sourceSha, target: targetSha, paths: new Set(paths), index, diff: await mergeDiff(input), ignored: await ignoredRepairPaths(input), lease
                 });
                 keepLease = true;
                 return { kind: 'conflict', sourceSha, targetSha, paths, cleanup: 'inspection_required', retained: true };

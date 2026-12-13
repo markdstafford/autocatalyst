@@ -122,13 +122,16 @@ async function scratchFor(repoRoot: string) {
   return scratch;
 }
 
-function safeTail(tail: Buffer): string {
-  const safe = stripVTControlCharacters(tail.toString('utf8'))
+export function sanitizeVerificationOutput(output: string): string {
+  return stripVTControlCharacters(output)
     .replace(/[^\P{C}\r\n\t]/gu, '')
     .replace(/(?:authorization|password|secret|api[_-]?key|token)\s*[:=][^\r\n]*/giu, '[redacted]')
     .replace(/:\/\/[^/@\s]+@/gu, '://[redacted]@')
     .replace(/\b(?:gh[pousr]_|github_pat_|sk-|AKIA)[A-Za-z0-9_-]+|\b[A-Za-z0-9_-]{36,}\b/gu, '[redacted]');
-  const bytes = Buffer.from(safe);
+}
+
+function safeTail(tail: Buffer): string {
+  const bytes = Buffer.from(sanitizeVerificationOutput(tail.toString('utf8')));
   let start = Math.max(0, bytes.length - tailLimit);
   while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start++;
   return bytes.subarray(start).toString('utf8');
@@ -309,7 +312,15 @@ export function createNativeVerification(toolchainPath: string): VerificationExe
         try {
           const info = await file.stat();
           if (!info.isFile() || info.nlink !== 1 || info.size > logLimit) return null;
-          return await file.readFile();
+          // A file can grow after fstat. Never read beyond the native log bound.
+          const buffer = Buffer.alloc(info.size);
+          let offset = 0;
+          while (offset < buffer.length) {
+            const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, offset);
+            if (!bytesRead) break;
+            offset += bytesRead;
+          }
+          return buffer.subarray(0, offset);
         } finally { await file.close(); }
       } catch (error) {
         if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes((error as NodeJS.ErrnoException).code ?? '') ||

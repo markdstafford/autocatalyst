@@ -70,6 +70,15 @@ export function normalBuildHistory(current: RunStep, steps: readonly RunStep[], 
     .sort((a, b) => b.occurrence.index - a.occurrence.index);
 }
 
+export function readStoredBuildSummary(step: RunStep): CumulativeImplementationSummary | undefined {
+  const checkpoint = checkpointObject(step.checkpointResult);
+  const value = checkpoint?.['cumulativeSummary'];
+  const rounds = checkpoint?.['rounds'];
+  return hasSummaryShape(value) && typeof value.cumulativeSummary === 'string' && value.cumulativeSummary.trim() &&
+    Array.isArray(rounds) && rounds.length === value.sourceRoundCount &&
+    rounds.every(round => convergenceRoundRecordSchema.safeParse(round).success) ? value : undefined;
+}
+
 /** Project one durable snapshot; never combine the stored fold with its source rounds. */
 export function readBuildHandoffOccurrence(step: RunStep, current: boolean): BuildHandoffOccurrence | undefined {
   const index = step.occurrence.index;

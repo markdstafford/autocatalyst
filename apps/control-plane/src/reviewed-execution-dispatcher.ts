@@ -143,13 +143,14 @@ export function createReviewedExecutionDispatcher(
 
       let checkpointResult: JsonValue | undefined;
       let workResult: RunWorkResult;
-      let recorded: { sessionId?: string; modelPrincipal?: Principal } = {};
+      let recorded: Pick<ReviewedRoleDispatchResult, 'sessionId' | 'modelPrincipal' | 'repairSessionFailure'> = {};
 
       try {
         const result = await unitOfWork.runWithCheckpoint(augmentedInput);
         workResult = result.workResult;
         if (input.specReview || input.reviewedOccurrence || input.repair) recorded = { ...(result.sessionId ? { sessionId: result.sessionId } : {}),
-          ...(result.modelPrincipal ? { modelPrincipal: result.modelPrincipal } : {}) };
+          ...(result.modelPrincipal ? { modelPrincipal: result.modelPrincipal } : {}),
+          ...(result.repairSessionFailure ? { repairSessionFailure: result.repairSessionFailure } : {}) };
         checkpointResult = result.checkpointResult;
       } catch (error) {
         // The shared repair lane must hold the workspace when the runner
