@@ -169,6 +169,16 @@ export const buildPauseJournalSchema = z.object({
   activity: verificationActivitySchema
 }).strict();
 
+// Host-owned; removed from the public checkpoint projection.
+export const completedBuildReviewSchema = z.object({
+  version: z.literal(1), runId: z.string(), tenant: z.string(), buildStepId: z.string(),
+  round: z.number().int().positive(), candidateSha: verificationShaSchema,
+  basis: buildPauseBasisSchema, source: z.enum(['host_commit', 'starting_commit']),
+  commitRound: z.number().int().positive().optional(),
+  attemptId: z.string().uuid(), role: z.literal('reviewer'), sessionId: z.string().optional(),
+  verdict: z.enum(['satisfied', 'findings']), findingIds: z.array(z.string())
+}).strict();
+
 export const convergenceCheckpointSchema = z.object({
   kind: z.literal('convergence_review'),
   step: z.string().min(1),
@@ -203,6 +213,7 @@ export const convergenceCheckpointSchema = z.object({
   // A host commit can complete before a reviewer requests input mid-round.
   buildPauseCommitSha: verificationShaSchema.optional(),
   buildPauseVerification: buildPauseJournalSchema.optional(),
+  completedBuildReview: completedBuildReviewSchema.optional(),
   cumulativeSummary: z.unknown().optional()
 }).strict();
 

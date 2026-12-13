@@ -76,3 +76,24 @@ describe('run replies contract', () => {
     });
   });
 });
+
+describe('accept reviewed candidate request', () => {
+  const request = { kind: 'accept_candidate', pauseStepId: 'pause', candidateSha: 'a'.repeat(40),
+    acceptedFindings: [{ feedbackId: 'fb', reason: '  decision  ' }] };
+
+  it('validates and trims individual settlement reasons', () => {
+    expect(runReplyRequestSchema.parse(request)).toMatchObject({ acceptedFindings: [{ feedbackId: 'fb', reason: 'decision' }] });
+    expect(runReplyRequestSchema.safeParse({ ...request, acceptedFindings: [] }).success).toBe(true);
+  });
+
+  it.each([
+    { candidateSha: 'a'.repeat(39) },
+    { pauseStepId: '' },
+    { destination: 'pr.open' },
+    { acceptedFindings: [{ feedbackId: 'fb', reason: ' ' }] },
+    { acceptedFindings: [{ feedbackId: 'fb', reason: 'x'.repeat(4001) }] },
+    { acceptedFindings: [{ feedbackId: 'fb', reason: 'yes' }, { feedbackId: 'fb', reason: 'again' }] }
+  ])('refuses malformed confirmations %j', patch => {
+    expect(runReplyRequestSchema.safeParse({ ...request, ...patch }).success).toBe(false);
+  });
+});

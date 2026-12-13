@@ -143,6 +143,16 @@ function AttemptRow({ row, now, current, buffer, recordedSessions, sessionsStatu
         </>
       ) : <div className={lineClass}>{header}</div>}
       {attempt ? <div id={'verification-' + attempt.id}><VerificationEvidence step={attempt} readLog={readLog} /><PrSystemActivity step={attempt} /></div> : null}
+      {attempt?.candidateActivity ? <div className="ml-3 border-l border-border py-1 pl-3 text-sm">
+        <p>{attempt.candidateActivity.attached ? 'Attached existing pull request' :
+          attempt.candidateActivity.action === 'accept_candidate' ? 'Accepted reviewed candidate' : 'Resumed exact candidate'} · {attempt.candidateActivity.actorId}</p>
+        <p>Source occurrence: <code className="break-all">{attempt.candidateActivity.sourceStepId}</code></p>
+        <p>Build-reviewed commit: <code className="break-all">{attempt.candidateActivity.buildReviewedSha}</code></p>
+        <p>Retained head: <code className="break-all">{attempt.candidateActivity.candidateSha}</code></p>
+        {attempt.candidateActivity.originalFreezeStepId ? <p>Verified shipped-spec update: <code>{attempt.candidateActivity.originalFreezeStepId}</code></p> : null}
+        {attempt.candidateActivity.acceptedFindingIds.length ? <p>Accepted without a fix: {attempt.candidateActivity.acceptedFindingIds.join(', ')}</p> : null}
+        {attempt.candidateActivity.leftOpenFindingIds.length ? <p>Left open: {attempt.candidateActivity.leftOpenFindingIds.join(', ')}</p> : null}
+      </div> : null}
       {attempt?.draftActivity ? <div className="ml-3 border-l border-border py-1 pl-3 text-subtext">
         <p>{formatRunFailureReason(attempt.draftActivity.code)}{attempt.draftActivity.headSha ? <> · <code title={attempt.draftActivity.headSha}>{attempt.draftActivity.headSha.slice(0, 10)}</code></> : null}</p>
         {attempt.draftActivity.sourcePushed !== undefined ? <p>{attempt.draftActivity.sourcePushed ? 'Branch pushed' : 'Branch not pushed'}</p> : null}

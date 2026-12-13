@@ -54,3 +54,18 @@ describe('run-recovery contract', () => {
     expect(() => runRecoveryResponseSchema.parse({ run: sampleRun, mode: 'resume', extra: 1 })).toThrow();
   });
 });
+
+describe('exact candidate recovery', () => {
+  const candidateRecovery = { failedStepId: 'failed_1', candidateSha: 'a'.repeat(40) };
+
+  it('accepts only explicit Resume with a strict, full retained-head reference', () => {
+    expect(runRecoveryRequestSchema.safeParse({ mode: 'resume', candidateRecovery }).success).toBe(true);
+    for (const body of [
+      { candidateRecovery },
+      { mode: 'start_over', candidateRecovery },
+      { mode: 'resume', candidateRecovery: { ...candidateRecovery, destination: 'pr.open' } },
+      { mode: 'resume', candidateRecovery: { ...candidateRecovery, candidateSha: 'abcd' } },
+      { mode: 'resume', candidateRecovery: { ...candidateRecovery, failedStepId: '' } }
+    ]) expect(runRecoveryRequestSchema.safeParse(body).success).toBe(false);
+  });
+});

@@ -308,6 +308,47 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
   const readCandidate: PublicationGitPort['readCandidate'] = async input => candidate(input).catch(() => null);
   return {
     readCandidate,
+    async observeExactRefs(input) {
+      try {
+        const targetRef = ref(input.base), sourceRef = ref(input.branch);
+        if (targetRef === sourceRef) return null;
+        const output = await git(input, ['ls-remote', '--refs', '--', input.remote, targetRef, sourceRef], true);
+        const observed = new Map<string, string>();
+        for (const line of output.trimEnd().split('\n')) {
+          const [head, name, ...extras] = line.split('\t');
+          if (!name || extras.length || (name !== targetRef && name !== sourceRef) || observed.has(name)) return null;
+          observed.set(name, sha(head ?? ''));
+        }
+        const target = observed.get(targetRef);
+        return target ? { target, source: observed.get(sourceRef) ?? null } : null;
+      } catch { return null; }
+    },
+    async inspectExactWorkspace(input, options) {
+      try {
+        // Exact admission is observation only. Even a potentially reclaimable
+        // lease must be handled by the ordinary recovery or inspection path.
+        const held = async (path: string) => lstat(path).then(() => true,
+          (error: NodeJS.ErrnoException) => error.code !== 'ENOENT');
+        if (await held(await integrationLeasePath(input)) ||
+            (!options?.insideVerifier && await held(await leasePath(input, verificationLeaseName)))) return { kind: 'workspace_held' };
+        try { await requireIdleGit(input); }
+        catch { return { kind: 'workspace_held' }; }
+        const checkedGit = (...args: string[]) => git(input, args, false, undefined, true);
+        if ((await checkedGit('rev-parse', '--show-prefix')).trim() !== '') return { kind: 'workspace_unavailable' };
+        if ((await checkedGit('status', '--porcelain=v1', '-z', '--untracked-files=all')) !== '' ||
+            (await checkedGit('ls-files', '-v', '-z')).split('\0').some(path => /^[a-zS] /u.test(path))) {
+          return { kind: 'workspace_dirty' };
+        }
+        const head = sha(await checkedGit('rev-parse', '--verify', 'HEAD^{commit}'));
+        const branch = await checkedGit('symbolic-ref', '-q', 'HEAD').catch(() => '');
+        return branch.trim() === ref(input.branch) ? { kind: 'clean', sha: head } : { kind: 'candidate_changed' };
+      } catch { return { kind: 'workspace_unavailable' }; }
+    },
+    async readBlob(input, commit, path) {
+      if (!safePath(path)) return null;
+      try { return await git(input, ['show', `${fullGitSha.parse(commit)}:${path}`]); }
+      catch { return null; }
+    },
     captureRepairTestEdits(input, comparisons, signal) {
       return captureTestEditEvidence(comparisons, signal, async read => {
         const { cwd, env, config } = await gitContext(input, false);
@@ -620,8 +661,8 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
         }
       } finally { if (!keepLease) lease.release(inspectionRequired); }
     },
-    async verifyFreeze(input, reviewedSha, freeze) {
-      const publishSha = await readCandidate(input);
+    async verifyFreeze(input, reviewedSha, freeze, options) {
+      const publishSha = options?.objectOnly ? freeze.commitSha : await readCandidate(input);
       if (freeze.commitSha === null) return publishSha === reviewedSha;
       if (publishSha !== freeze.commitSha || !fullGitSha.safeParse(publishSha).success || !safePath(freeze.artifactPath) ||
           freeze.expectedContents === undefined) return false;

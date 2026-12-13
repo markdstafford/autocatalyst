@@ -273,6 +273,14 @@ Last updated: 2026-12-12 (Normal build implementer conversation rotation, #251).
   Chromium and a loopback server must be available; the managed worktree sandbox blocked
   both at validation time.
 
+## Exact reviewed-candidate continuation (#250)
+
+- `packages/core/src/exact-candidate.ts` selects the stopped object from adjacent receipts and explicit continuation links. `convergence-engine.ts` records the terminal normal build review and summary against a pinned read-only snapshot; a build-pause diagnostic cannot authorize the candidate. The original build proof stays on the reviewed parent even when the retained head is a successful spec-freeze child.
+- `orchestrator.ts` admits human acceptance and exact recovery, carries pins through normal integration and fresh verification, and fences an executing occurrence with a private claim. `packages/persistence/src/domain-repositories.ts` compares the decision inputs and atomically settles feedback or reopens the expected failure. The newest failed row by occurrence index is authoritative: older failed rows are not closed or rewritten by recovery.
+- `pr-open-handler.ts` distinguishes the read-only lookup from a potentially started push/create. Exact attachment commits the canonical PR, published-head marker and one review gate together; no receipt is written. `spec-freeze.ts` reproduces the frozen bytes from the original parent, and `apps/control-plane/src/publication-git.ts` checks ancestry, path, mode and contents. `spec_freeze_failed` keeps its existing ordinary Resume hint and is never eligible for exact recovery.
+- `packages/api-contract/src/exact-candidate.ts` defines safe action, refusal and Activity projections. The detail pane uses the returned occurrence and retained SHA, not an operator-supplied ref. Candidate checkpoint internals are stripped from step and event payloads.
+- Focused coverage: `pnpm nx test core -- exact-candidate.spec.ts` (selection); `pnpm nx test control-plane -- publication-git.spec.ts -t "exact reviewed candidate"` (real Git, migrated SQLite and HTTP injection).
+
 ## Integration and project verification (#230)
 
 - Build guidance pauses (#245): `core/src/build-pause-verification.ts` owns the diagnostic journal,

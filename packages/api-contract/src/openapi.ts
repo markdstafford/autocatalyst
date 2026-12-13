@@ -32,6 +32,7 @@ import {
   createConversationWithFirstRunRequestSchema,
   createConversationWithFirstRunResponseSchema
 } from './conversation-ingress.js';
+import { candidateRefusalDetailsSchema } from './exact-candidate.js';
 import { errorResponseSchema } from './errors.js';
 import { degradedHealthStatusCode, healthResponseSchema } from './health.js';
 import { intakeBadRequestResponseSchema } from './intake-errors.js';
@@ -264,7 +265,10 @@ export function generateOpenApiDocument(): OpenApiDocument {
   const UpdateRunFeedbackParams = registry.register('UpdateRunFeedbackParams', updateRunFeedbackParamsSchema);
   const UpdateRunFeedbackRequest = registry.register('UpdateRunFeedbackRequest', updateRunFeedbackRequestSchema);
   const DocsNotReadyResponse = registry.register('DocsNotReadyResponse', docsNotReadyResponseSchema);
-  const RunWriteConflict = z.union([DocsNotReadyResponse, ErrorResponse]);
+  const ExactCandidateConflict = registry.register('ExactCandidateConflict', z.object({
+    error: z.object({ code: z.literal('conflict'), message: z.string(), details: candidateRefusalDetailsSchema }).strict()
+  }).strict());
+  const RunWriteConflict = z.union([ExactCandidateConflict, DocsNotReadyResponse, ErrorResponse]);
   const RunReplyRequest = registry.register('RunReplyRequest', runReplyRequestSchema);
   const RunReplyResponse = registry.register('RunReplyResponse', runReplyResponseSchema);
   const RunReplyParams = registry.register('RunReplyParams', z.object({ id: z.string().min(1) }).strict());
@@ -917,7 +921,7 @@ export function generateOpenApiDocument(): OpenApiDocument {
       400: jsonResponse(ErrorResponse, 'Malformed request or unknown field.'),
       403: jsonResponse(ErrorResponse, 'Unauthorized principal or model principal.'),
       404: jsonResponse(ErrorResponse, 'Run not found.'),
-      409: jsonResponse(ErrorResponse, 'Run is not a recoverable failed run, has no recoverable step, conflicts with an active run, or the run branch is missing.')
+      409: jsonResponse(z.union([ExactCandidateConflict, ErrorResponse]), 'Run is not a recoverable failed run, has no recoverable step, conflicts with an active run, or the run branch is missing.')
     }
   });
 

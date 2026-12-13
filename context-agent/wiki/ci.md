@@ -9,6 +9,10 @@ There is no cross-job transfer of outputs or task caches. The workflow grants on
 work job out after 20 minutes. Local validation is unchanged: `pnpm validate`. Keep the
 existing fork pool (1–2 workers, 2048 MiB each) and default live-suite skips.
 
+Use top-level `import type` declarations for workspace-library types. Nx can mistake an inline
+`import('…').Type` annotation for lazy loading, then reject static imports of that library
+elsewhere in the project. The boundary diagnostic names the file that introduced the lazy edge.
+
 ## Hosted job and build inventory (#266)
 
 | Work job | Nx `test` projects | Other work |

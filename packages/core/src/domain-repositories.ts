@@ -172,7 +172,35 @@ export type DraftPullRequestTransition =
   | { readonly kind: 'create'; readonly facts: CreatePullRequestInput & { readonly draft: NonNullable<PullRequest['draft']> } }
   | { readonly kind: 'sync' | 'promote'; readonly id: string; readonly from: NonNullable<PullRequest['draft']>; readonly headSha: string };
 
+export interface ExactCandidateCas {
+  readonly tenant: string;
+  readonly failureReason?: string | null;
+  readonly steps: readonly Pick<RunStep, 'id' | 'endedAt' | 'checkpointResult'>[];
+}
+
+export interface ExactCandidateAcceptance {
+  readonly compare: ExactCandidateCas;
+  readonly feedback: readonly Feedback[];
+  readonly selected: readonly { readonly feedbackId: string; readonly reason: string }[];
+  readonly actor: NonModelPrincipal;
+}
+
+export class ExactCandidateDecisionConflictError extends Error {
+  constructor(readonly details: import('@autocatalyst/api-contract').CandidateRefusalDetails) {
+    super('Exact candidate decision inputs changed.');
+    this.name = 'ExactCandidateDecisionConflictError';
+  }
+}
+
+export interface ExactPrAttachment {
+  readonly expectedSourceCheckpoint: JsonValue | null;
+  readonly facts: CreatePullRequestInput;
+  readonly headSha: string;
+}
+
 export interface RecordRunStepTransitionInput {
+  readonly candidateAcceptance?: ExactCandidateAcceptance;
+  readonly exactPrAttachment?: ExactPrAttachment;
   readonly draftPullRequest?: DraftPullRequestTransition;
   readonly expectedDraftReview?: import('@autocatalyst/api-contract').DraftReview;
   readonly cancelFailedDraft?: true;
@@ -207,6 +235,7 @@ export interface RecordRunStepTransitionResult {
  * conflict rather than assembling the writes separately in the service.
  */
 export interface RecoverFailedRunInput {
+  readonly candidateCompare?: ExactCandidateCas;
   readonly runId: string;
   readonly reDispatchStep: string;
   readonly expectedFailedOccurrenceId?: string;
@@ -385,6 +414,7 @@ export class PullRequestStateConflictError extends Error {
 }
 
 export interface PullRequestRepository {
+  findCanonicalOwner?(tenant: string, url: string): Promise<string | null>;
   readPublishedHead?(input: { runId: string; tenant: string; pullRequestId: string }): Promise<string | null>;
   create(input: CreatePullRequestInput): Promise<PullRequest>;
   findById(id: string): Promise<PullRequest | null>;
