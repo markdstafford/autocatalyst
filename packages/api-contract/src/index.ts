@@ -138,6 +138,8 @@ export * from './publication.js';
 export * from './pull-request.js';
 export * from './draft-review.js';
 export * from './run-step.js';
+export * from './repair-test-edit-evidence.js';
+
 export * from './run-events.js';
 export * from './session.js';
 export * from './test-result.js';

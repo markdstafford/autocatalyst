@@ -1,4 +1,5 @@
 import { buildPauseReference, readBuildPause } from './build-pause-verification.js';
+import { projectTestEditEvidence, withoutTestEditEvidence } from './repair-test-edit-checkpoint.js';
 import { publicBuildCheckpoint } from './implementation-summary.js';
 import { checkpointFields, draftActivity, draftReview, latestDraftOperation, publicDraftCheckpoint } from './early-draft.js';
 import { docsDigest, docsGateSchema, docsProducerSchema, type DocsStore } from './docs-review.js';
@@ -834,9 +835,10 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       const activity = draftActivity(step);
       const ref = verificationReference(step);
       const confirmedHead = fullGitSha.safeParse((step.checkpointResult as { confirmedHeadSha?: unknown } | null)?.confirmedHeadSha);
-      return { ...step, ...(pauseRef ? { buildPauseVerificationStepId: pauseRef } : {}),
+      const testEditEvidence = projectTestEditEvidence(step);
+      return { ...step, ...(testEditEvidence ? { testEditEvidence } : {}), ...(pauseRef ? { buildPauseVerificationStepId: pauseRef } : {}),
         ...(pauseEvidence ? { systemActivity: [...step.systemActivity ?? [], pauseEvidence] } : {}),
-        ...(draft ? { draftReview: draft } : {}), ...(activity ? { draftActivity: activity } : {}), ...(confirmedHead.success ? { confirmedHeadSha: confirmedHead.data } : {}), checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(step.checkpointResult))), ...(ref ? { verificationStepId: ref } : {}) };
+        ...(draft ? { draftReview: draft } : {}), ...(activity ? { draftActivity: activity } : {}), ...(confirmedHead.success ? { confirmedHeadSha: confirmedHead.data } : {}), checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(withoutTestEditEvidence(step.checkpointResult)))), ...(ref ? { verificationStepId: ref } : {}) };
     }) };
   }
 

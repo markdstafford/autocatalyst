@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { RepairHostCommit } from './repair-lane.js';
 import { type JsonValue, type Run, type RunStep } from '@autocatalyst/api-contract';
 import { repositorySlug, type CodeHostTarget, type ResolveCodeHostCredential } from './code-host.js';
 import type { ConversationRepository, ProjectRepository, RunWorkspaceMetadataRepository, TopicRepository } from './domain-repositories.js';
@@ -34,7 +35,21 @@ export type PublicationIntegration =
   | { readonly kind: 'target_unverified'; readonly sourceSha?: string }
   | { readonly kind: 'workspace_unavailable'; readonly candidateChanged?: true; readonly hold?: boolean; readonly sourceSha?: string; readonly targetSha?: string };
 
+/** Exact host commit range; merge scopes come only from the retained integration occurrence. */
+export interface RepairTestEditComparison extends RepairHostCommit {
+  /** A missing proof on a merge is distinct from an ordinary single-parent range. */
+  readonly merge?: { readonly targetSha?: string; readonly paths?: readonly string[] };
+}
+
+export interface RepairMergeProvenance {
+  readonly sourceSha: string;
+  readonly targetSha: string;
+  readonly paths: ReadonlySet<string>;
+}
+
 export interface PublicationGitPort {
+  captureRepairTestEdits?(workspace: PublicationWorkspace, comparisons: readonly RepairTestEditComparison[],
+    signal: AbortSignal): Promise<import('@autocatalyst/api-contract').TestEditEvidence>;
   integrate(input: PublicationWorkspace, expectedSource?: string, options?: {
     readonly signal?: AbortSignal;
     readonly retainConflictFor?: string;
@@ -44,7 +59,8 @@ export interface PublicationGitPort {
   }): Promise<PublicationIntegration>;
   repairReviewDiff?(input: PublicationWorkspace, sourceSha: string, candidateSha: string): Promise<string>;
   /** Resolve only the paths in the retained merge; commit the two pinned parents on the host. */
-  completeRepairMerge?(input: PublicationWorkspace, owner: string, protectedPaths?: readonly string[]): Promise<string | null>;
+  completeRepairMerge?(input: PublicationWorkspace, owner: string, protectedPaths?: readonly string[],
+    observe?: (provenance: RepairMergeProvenance) => void): Promise<string | null>;
   commitRepairEdits?(input: PublicationWorkspace, sourceSha: string, round: number,
     protectedPaths: readonly string[], allowedPaths?: readonly string[]): Promise<import('./run-workspace-git.js').RunWorkspaceCommitResult>;
   /** Capture a clean round baseline. The returned cleanup may run only after the writer drains. */

@@ -535,7 +535,7 @@ export function createControlPlaneClient(options: ControlPlaneClientOptions): Co
 
     async listRunSteps(id) {
       const response = await fetchImplementation(
-        urlFor(baseUrl, runStepsPath.replace(':id', id)),
+        urlFor(baseUrl, runStepsPath.replace(':id', () => encodeURIComponent(id))),
         { method: 'GET', headers: protectedHeaders(bearerToken) }
       );
       await throwForError(response);

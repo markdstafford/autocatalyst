@@ -20,6 +20,22 @@ describe('OpenAPI generation', () => {
       responses: { '200': { content: { 'application/json': { schema: { $ref: '#/components/schemas/RunReplyResponse' } } } } }
     });
   });
+  it('documents the optional v1 repair test edit record on the existing run steps read', () => {
+    const document = generateOpenApiDocument();
+    expect(document.components?.schemas?.['RunStepListResponse']).toMatchObject({
+      properties: { steps: { items: {
+        required: expect.not.arrayContaining(['testEditEvidence']),
+        properties: { testEditEvidence: { properties: {
+          version: { type: 'number', enum: [1] },
+          ranges: { type: 'array' }
+        } } }
+      } } }
+    });
+    expect(document.paths['/v1/runs/{id}/steps']?.get?.responses['200']).toMatchObject({
+      content: { 'application/json': { schema: { $ref: '#/components/schemas/RunStepListResponse' } } }
+    });
+  });
+
   it('documents unauthenticated JSON and HTML metadata reads', () => {
     expect(openApiDocumentPath).toBe('/v1/openapi.json');
     expect(apiReferencePath).toBe('/docs');

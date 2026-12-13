@@ -1,6 +1,8 @@
 import { z } from 'zod';
 
 import { verificationShaSchema } from './verification-activity.js';
+import { testEditEvidenceSchema } from './repair-test-edit-evidence.js';
+
 import { prCiCoverageSchema, runSystemActivitySchema } from './run-system-activity.js';
 import { convergenceCheckpointSchema } from './convergence.js';
 import { jsonValueSchema, sessionRoleSchema } from './domain-value-objects.js';
@@ -52,6 +54,12 @@ export const runStepSchema = z.object({
   draftActivity: draftActivitySchema.optional(),
   confirmedHeadSha: verificationShaSchema.optional(),
   systemActivity: z.array(runSystemActivitySchema).optional(),
+  // A newer or damaged optional record must not make the rest of history unreadable.
+  testEditEvidence: z.preprocess(value => {
+    const parsed = testEditEvidenceSchema.safeParse(value);
+    return parsed.success ? parsed.data : undefined;
+  }, testEditEvidenceSchema.optional()),
+
   prCiCoverage: prCiCoverageSchema.optional()
 }).strict();
 

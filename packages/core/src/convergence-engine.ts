@@ -593,7 +593,8 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
         if (!accumulatedDeclinedSignatures.includes(sig)) accumulatedDeclinedSignatures.push(sig);
       }
 
-      // 2) Commit implementer's changes BEFORE reviewer runs.
+      // 2) Commit implementer's changes BEFORE reviewer runs. The repair callback
+      // also journals host provenance; test-edit capture is a separate close effect.
       const commitMessage = `convergence(${input.stepDefinition.id}): round ${roundNumber} implementer`;
       const commitResult = await commitConvergenceEffect(input.commitResult, () => input.commitRepairRound ? input.commitRepairRound(roundNumber) : options.git.commitFiles({
         runId: input.runId,
