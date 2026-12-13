@@ -11,6 +11,10 @@ The job configures a git identity for temporary repository tests, then runs sepa
 `pnpm test:boundaries`. Reproduce the complete gate locally with `pnpm validate` after installation.
 The root validation script groups the Nx targets before running the same three boundary assertions.
 
+Use top-level `import type` declarations for workspace-library types. Nx can mistake an inline
+`import('…').Type` annotation for lazy loading, then reject static imports of that library
+elsewhere in the project. The boundary diagnostic names the file that introduced the lazy edge.
+
 Keep `vitest.shared.ts` limits intact: forks pool, at most two workers per project, and a 2048 MiB
 heap per worker (PR #50). CI supplies no live-suite opt-ins or provider/GitHub credentials; live specs
 skip by default. Checkout does not persist its read-only token in git configuration.

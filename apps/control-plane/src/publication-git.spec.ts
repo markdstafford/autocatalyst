@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
-import type { DraftReview, ExecutionContext, RunnerEvent } from '@autocatalyst/api-contract';
+import type { DraftReview, ExecutionContext, Principal, RunnerEvent, RunStep } from '@autocatalyst/api-contract';
 import { RunnerProtocolError, writeScratchStepResultFile, type Runner } from '@autocatalyst/execution';
 import { CodeHostError, DefaultControlPlaneService, DefaultOrchestrator, InMemoryRunEventBus, registerControlPlaneRoutes, renderSpecFreeze, RunDispatchQueue, applyRunDirective, createCodeHostRegistry,
   type CodeHostPort, type PullRequestContent, createConvergenceEngine, createPinnedRunWorkflowResolver, createExecutionRunUnitOfWork, createPrActivityReader, startRunLifecycle, type ModelRoutingResolver, type RunRoleWorkInput } from '@autocatalyst/core';
@@ -1973,7 +1973,7 @@ describe('exact reviewed candidate through the normal flow', () => {
         recovery: { detectCommittedCheckpoints: async () => true,
           materializeWorkspace: async () => ({ provisioningOutcome: 'present' }) }
       });
-      let principal: import('@autocatalyst/api-contract').Principal = owner;
+      let principal: Principal = owner;
       const unused = async (): Promise<never> => { throw new Error('Unused'); };
       await registerControlPlaneRoutes(app, { ...repos,
         probeResources: { create: unused, findById: unused },
@@ -1992,7 +1992,7 @@ describe('exact reviewed candidate through the normal flow', () => {
         return result;
       };
       const open = async (step: string) => (await repos.runs.findLatestOpenRunStep({ runId, step }))!;
-      const list = async () => (await request('steps')).json<{ steps: import('@autocatalyst/api-contract').RunStep[] }>().steps;
+      const list = async () => (await request('steps')).json<{ steps: RunStep[] }>().steps;
       const assertResponse = (response: Awaited<ReturnType<typeof request>>, status: number) => {
         expect(response.statusCode, response.body).toBe(status);
         return response.json();
