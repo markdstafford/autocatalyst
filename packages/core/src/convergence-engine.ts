@@ -1,6 +1,6 @@
 import { guardConvergenceFeedback, commitConvergenceEffect, type CommitDispatchResult } from './dispatch-result-commits.js';
 import type { SpecConvergenceInput, SpecConvergenceResult } from './spec-convergence.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type {
   ConvergenceCheckpoint,
   ConvergenceRoundFinding,
@@ -28,8 +28,11 @@ import { ModelRoutingConfigurationError } from './model-routing-resolver.js';
 import type { FeedbackRepository, RunStepRepository } from './domain-repositories.js';
 import type {
   ReviewedRoleDispatcher,
-  ReviewedRoleDispatchResult
+  ReviewedRoleDispatchResult,
+  RunRoleWorkInput,
+  RepairSessionFailure
 } from './reviewed-role-dispatcher.js';
+import { repairResultFailure } from './reviewed-role-dispatcher.js';
 import type { RunWorkspaceGitPort } from './run-workspace-git.js';
 import { createReviewerFeedback } from './convergence-feedback.js';
 import { mergeChangedFiles } from './implementation-summary.js';
@@ -217,6 +220,13 @@ export interface ConvergenceEngineInput {
   readonly repair?: import('./reviewed-role-dispatcher.js').RunRoleWorkInput['repair'];
   readonly readRepairDiff?: (candidateSha: string) => Promise<string>;
   readonly commitRepairRound?: (round: number) => ReturnType<RunWorkspaceGitPort['commitFiles']>;
+  readonly recordRepairReview?: (checkpoint: ConvergenceCheckpoint) => Promise<void>;
+  readonly priorRepairBlockers?: readonly ReviewerFindingContext[];
+  readonly guardRepairLaunch?: (role: RunRoleWorkInput['role']) => Promise<boolean>;
+  readonly settleRepairLaunch?: (input: {
+    role: RunRoleWorkInput['role']; round: number; retry: number; launchId: string;
+    failure?: RepairSessionFailure; sessionId?: string; relaunch: boolean;
+  }) => Promise<boolean>;
   readonly ciRepair?: import('./reviewed-role-dispatcher.js').RepairTurnEvidence;
   /** Read the durable handoff immediately before each normal implementer dispatch. */
   readonly readNormalBuildConversation?: () => Promise<NonNullable<
@@ -338,9 +348,11 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
     // Load open implementation feedback from human revisions to seed round 1 context.
     const humanItems = input.repair?.evidence.cause.kind === 'human_feedback' ? input.repair.evidence.cause.items : [];
     if (input.repair) {
-      lastBlockingFindingContexts = humanItems.map(item => ({
-        feedbackId: item.id, title: item.title, body: item.body, severity: 'blocker'
-      }));
+      lastReviewerFindingContexts = [...(input.priorRepairBlockers ?? [])];
+      lastBlockingFindingContexts = [...lastReviewerFindingContexts, ...humanItems.map(item => ({
+        feedbackId: item.id, title: item.title, body: item.body, severity: 'blocker' as const
+      }))];
+      for (const finding of lastReviewerFindingContexts) findingsByFeedbackId.set(finding.feedbackId, finding);
     } else if (feedbackLifecycleDeps !== undefined) {
       const openHumanFeedback = await options.feedback.listByRun(input.runId);
       const openImpl = openHumanFeedback.filter(
@@ -358,6 +370,65 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
 
     let humanGuidance: string | undefined = input.humanGuidance;
     let repairEvidence = input.repair;
+
+    const validateVerdict = (rawResult: unknown) => validateReviewerResult({
+      ...(input.signal ? { signal: input.signal } : {}),
+      runId: input.runId,
+      step: input.stepDefinition.id,
+      rawResult,
+      ...(options.reviewerResultCorrectionRequester !== undefined
+        ? { correctionRequester: options.reviewerResultCorrectionRequester } : {}),
+      ...(options.reviewerResultMaxCorrectionAttempts !== undefined
+        ? { maxCorrectionAttempts: options.reviewerResultMaxCorrectionAttempts } : {}),
+      ...(options.reviewerResultNormalizers !== undefined
+        ? { normalizers: options.reviewerResultNormalizers } : {})
+    });
+
+    const dispatchRole = async (roleInput: RunRoleWorkInput): Promise<ReviewedRoleDispatchResult> => {
+      if (!roleInput.repair || !input.settleRepairLaunch) return options.dispatcher.runRole(roleInput);
+      const held = { workResult: { directive: 'fail', reason: 'repair_workspace_held' } } as const;
+      for (let retry = 0; ; retry++) {
+        if (input.signal?.aborted) return cancelledConvergence;
+        if (input.guardRepairLaunch && !await input.guardRepairLaunch(roleInput.role)) return held;
+        const launchId = randomUUID();
+        let result = await options.dispatcher.runRole({
+          ...roleInput, repair: { ...roleInput.repair, launchId }
+        });
+        if (input.signal?.aborted || result.workResult.directive === 'cancelled') return cancelledConvergence;
+        let failure = result.repairSessionFailure;
+        if (result.workResult.directive === 'fail') {
+          failure ??= repairResultFailure(result.workResult.reason);
+        } else if (result.workResult.directive === 'advance') {
+          if (roleInput.role === 'reviewer') {
+            const raw = result.reviewerResult ?? result.workResult.result;
+            const valid = raw === undefined ? { status: 'failed', reason: 'reviewer_result_missing' } as const
+              : await validateVerdict(raw);
+            if (valid.status === 'failed') failure = repairResultFailure(valid.reason);
+            else result = { ...result, reviewerResult: valid.value };
+          } else {
+            const parsed = (result.dispositions ?? []).map(item => findingDispositionSchema.safeParse(item));
+            const required = lastBlockingFindingContexts.map(item => item.feedbackId);
+            const ignoreUnsolicited = humanItems.length === 0 && roleInput.round === 1 && required.length === 0;
+            const allowed = new Set([...humanItems.map(item => item.id), ...findingsByFeedbackId.keys()]);
+            const ids = new Set(parsed.flatMap(item => item.success ? [item.data.feedbackId] : []));
+            if (parsed.some(item => !item.success) || (!ignoreUnsolicited && (ids.size !== parsed.length ||
+                parsed.some(item => item.success && (!allowed.has(item.data.feedbackId) ||
+                  !(item.data.disposition === 'fixed' ? item.data.summary : item.data.reason).trim()))))) {
+              failure = repairResultFailure('disposition_invalid');
+            } else if (required.some(id => !ids.has(id))) {
+              failure = repairResultFailure('disposition_missing');
+            }
+          }
+        }
+        const relaunch = !!failure && retry < 2;
+        if (!await input.settleRepairLaunch({
+          role: roleInput.role, round: roleInput.round, retry, launchId, relaunch,
+          ...(failure ? { failure } : {}), ...(result.sessionId ? { sessionId: result.sessionId } : {})
+        })) return held;
+        if (!failure) return result;
+        if (!relaunch) return { ...result, workResult: { directive: 'fail', reason: 'repair_session_retries_exhausted' } };
+      }
+    };
 
     for (let roundNumber = 1; roundNumber <= maxRounds; roundNumber++) {
       if (await stopConvergenceRound(input, roundNumber > 1, options.readRun)) return cancelledConvergence;
@@ -386,7 +457,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
       if (input.signal?.aborted) return cancelledConvergence;
       const normalBuildConversation = await input.readNormalBuildConversation?.();
       if (input.signal?.aborted) return cancelledConvergence;
-      const implDispatch: ReviewedRoleDispatchResult = await options.dispatcher.runRole({
+      const implDispatch: ReviewedRoleDispatchResult = await dispatchRole({
         runId: input.runId,
         run: input.run,
         tenant: input.tenant,
@@ -532,7 +603,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
       }
       if (input.stillOwns && !await input.stillOwns()) throw new Error('repair_claim_retired');
       if (input.signal?.aborted) return cancelledConvergence;
-      const reviewDispatch: ReviewedRoleDispatchResult = await options.dispatcher.runRole({
+      const reviewDispatch: ReviewedRoleDispatchResult = await dispatchRole({
         runId: input.runId,
         run: input.run,
         tenant: input.tenant,
@@ -610,21 +681,8 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
           })
         };
       }
-      const reviewerValidation = await validateReviewerResult({
-        ...(input.signal ? { signal: input.signal } : {}),
-        runId: input.runId,
-        step: input.stepDefinition.id,
-        rawResult,
-        ...(options.reviewerResultCorrectionRequester !== undefined
-          ? { correctionRequester: options.reviewerResultCorrectionRequester }
-          : {}),
-        ...(options.reviewerResultMaxCorrectionAttempts !== undefined
-          ? { maxCorrectionAttempts: options.reviewerResultMaxCorrectionAttempts }
-          : {}),
-        ...(options.reviewerResultNormalizers !== undefined
-          ? { normalizers: options.reviewerResultNormalizers }
-          : {})
-      });
+      const reviewerValidation = input.repair && reviewDispatch.reviewerResult
+        ? { status: 'valid', value: reviewDispatch.reviewerResult } as const : await validateVerdict(rawResult);
       if (reviewerValidation.status === 'failed') {
         return {
           workResult: { directive: 'fail', reason: reviewerValidation.reason },
@@ -740,7 +798,9 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
         lastReviewerLastPosition
       });
       if (input.signal?.aborted) return cancelledConvergence;
-      try {
+      if (input.repair && input.recordRepairReview) {
+        await input.recordRepairReview(checkpoint);
+      } else try {
         await commitConvergenceEffect(input.commitResult, () => options.runSteps.updateCheckpoint({
           runStepId: input.runStep.id,
           runId: input.runId,

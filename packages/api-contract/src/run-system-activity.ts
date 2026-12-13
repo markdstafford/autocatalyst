@@ -59,7 +59,11 @@ export const runSystemActivitySchema = z.union([
   z.object({ ...metadata, kind: z.literal('repair_attempt'), ...repairScope,
     state: z.enum(['queued','claimed','awaiting_human','publishing','failed','succeeded','stopped','superseded']),
     reason: label.optional(), lastReason: label.optional(), candidateSha: sha.optional(), workspaceHold: z.boolean(),
-    verificationStepId: z.string().min(1).optional()
+    verificationStepId: z.string().min(1).optional(),
+    sessionFailures: z.array(z.object({
+      role: z.enum(['implementer','reviewer']), round: z.number().int().positive(),
+      retry: z.number().int().min(0).max(2), reason: label
+    }).strict()).max(48).optional()
   }).strict(),
   z.object({ ...metadata, kind: z.literal('repair_round'), ...repairScope, round: z.number().int().positive(),
     outcome: z.enum(['continue','converged','max_rounds','oscillation']), commitSha: sha.optional()

@@ -69,14 +69,14 @@ export interface RunRoleWorkInput extends RunWorkInput {
   readonly ciRepair?: RepairTurnEvidence;
   readonly repair?: {
     readonly occurrenceId: string;
+    readonly launchId?: string;
     readonly evidence: import('./repair-lane.js').RepairEvidence;
     readonly candidateSha: string;
     readonly diff?: string;
     readonly changedPaths?: readonly string[];
     readonly conflicts?: readonly string[];
-    readonly failedPhaseCommand?: string;
+    readonly promptEvidence?: import('./repair-prompt-evidence.js').RepairPromptEvidence;
     readonly lastFailure?: import('./repair-lane.js').RepairFailure;
-    readonly lastFailedPhaseCommand?: string;
   };
   readonly reviewContext?: ReviewContext;
   readonly toolPolicyMode?: ToolPolicyMode;
@@ -84,8 +84,43 @@ export interface RunRoleWorkInput extends RunWorkInput {
   readonly route?: unknown; // ModelRoutingResolution when available
 }
 
+/** A drained launch that never produced a usable role result. */
+export type RepairSessionFailure = {
+  readonly kind: 'result_missing' | 'result_invalid' | 'transient_provider';
+  readonly reason: string;
+  readonly resultReason?: string;
+  readonly providerStatus?: number;
+};
+
+// Exact host result-validation codes, not free-text provider classification.
+export function repairResultFailure(reason: string): RepairSessionFailure | undefined {
+  switch (reason) {
+    case 'structured_result_missing':
+    case 'reviewer_result_missing':
+    case 'result_file_missing':
+    case 'Execution failed: result_file_missing':
+    case 'Execution failed: structured_result_missing':
+      return { kind: 'result_missing', reason };
+    case 'structured_result_invalid':
+    case 'reviewer_result_invalid':
+    case 'schema_validation_failed':
+    case 'disposition_missing':
+    case 'disposition_invalid':
+    case 'Execution failed: schema_validation_failed':
+    case 'Execution failed: result_json_invalid':
+    case 'Execution failed: structured_result_malformed':
+    case 'Execution failed: multiple_structured_candidates':
+    case 'Execution failed: extra_structured_output':
+    case 'Execution failed: correction_attempts_exhausted':
+    case 'Execution failed: correction_request_failed':
+      return { kind: 'result_invalid', reason };
+    default: return undefined;
+  }
+}
+
 export interface ReviewedRoleDispatchResult {
   readonly workResult: RunWorkResult;
+  readonly repairSessionFailure?: RepairSessionFailure;
   readonly sessionCheckpointResult?: JsonValue;
   readonly reviewerResult?: ReviewerResult;
   readonly dispositions?: FindingDisposition[];

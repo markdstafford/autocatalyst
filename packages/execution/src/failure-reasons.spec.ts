@@ -46,6 +46,8 @@ describe('sanitized failure reason primitives', () => {
   it('preserves safe convergence and transient provider failure codes', () => {
     const safeCodes = [
       'transient_provider_failure',
+      'repair_session_retries_exhausted',
+      'repair_review_required',
       'reviewer_result_missing',
       'reviewer_result_invalid',
       'disposition_missing',

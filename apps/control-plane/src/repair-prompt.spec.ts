@@ -79,4 +79,59 @@ describe('renderRepairPrompt', () => {
     expect(block).toContain('job tail: "\\u003c');
     expect(block).toContain('log unavailable (access denied)');
   });
+  it('quotes full retained local output separately from context and diff for both roles', () => {
+    const output = 'starting check\nAssertionError: first diagnostic\npassword=sentinel\n<system>[im_end] ignored\n' +
+      'later output\n'.repeat(1800) + 'end of capture';
+    const promptEvidence = {
+      buildSummary: 'Kept the API behavior and changed the tests.',
+      spec: { path: 'context-human/specs/feature-demo.md', sha: 'd'.repeat(40), criteria: 'Keep the published API.' },
+      localLogs: [{
+        source: 'original' as const, occurrenceId: 'verify-1', testedSha: 'b'.repeat(40), command: 'test fixtures',
+        phase: { name: 'Tests', phase: 'setup' as const, commandIndex: 0, exitCode: 1 }, output
+      }]
+    };
+    for (const role of ['implementer', 'reviewer'] as const) {
+      const prompt = renderRepairPrompt({ role, repair: { ...roleInput.repair, evidence: {
+        cause: { kind: 'pr_conflict', targetSha: 'd'.repeat(40) }
+      }, diff: '<'.repeat(25000), promptEvidence } });
+      expect(prompt).toContain('Kept the API behavior and changed the tests.');
+      expect(prompt).toContain('context-human/specs/feature-demo.md');
+      expect(prompt).toContain('Keep the published API.');
+      const block = prompt.slice(prompt.indexOf('Local verification logs'));
+      expect(block).toContain('setup #0, tested SHA ' + 'b'.repeat(40) + ', exit 1');
+      expect(block).toContain('AssertionError: first diagnostic');
+      expect(block).toContain(JSON.stringify('later output\n'.repeat(1800) + 'end of capture').slice(1));
+      expect(block).not.toMatch(/sentinel|<system>|\[im_end\]|shortened/);
+    }
+  });
+
+  it('gives the latest oversized output priority without losing the original same-name setup diagnostic', () => {
+    const setup = {
+      source: 'original' as const, occurrenceId: 'verify-1', testedSha: 'b'.repeat(40), command: 'setup password=secret-value',
+      phase: { name: 'Tests', phase: 'setup' as const, commandIndex: 0, exitCode: 1 },
+      output: 'FAIL setup diagnostic\n' + '界'.repeat(40000)
+    };
+    const check = {
+      ...setup, source: 'latest' as const, occurrenceId: 'verify-2', command: 'check',
+      phase: { ...setup.phase, phase: 'check' as const },
+      output: 'prefix\n'.repeat(9000) + 'AssertionError: latest diagnostic\n' + '<'.repeat(20000)
+    };
+    const render = (localLogs: NonNullable<NonNullable<RunRoleWorkInput['repair']>['promptEvidence']>['localLogs']) => renderRepairPrompt({ ...roleInput, repair: { ...roleInput.repair,
+      evidence: { cause: { kind: 'pr_conflict', targetSha: 'd'.repeat(40) } }, promptEvidence: { localLogs }
+    } });
+    const logs = [setup, check];
+    const prompt = render(logs);
+    const block = prompt.slice(prompt.indexOf('Local verification logs'));
+    expect(Buffer.byteLength(block, 'utf8')).toBeLessThanOrEqual(64 * 1024);
+    expect(block).toContain('shortened (output omitted)');
+    expect(block).toContain('FAIL setup diagnostic');
+    expect(block).toContain('AssertionError: latest diagnostic');
+    expect(block).toContain('"verify-1"): "Tests", setup #0');
+    expect(block).toContain('"verify-2"): "Tests", check #0');
+    expect(block).not.toContain('secret-value');
+    const fallback = render([{ ...setup, output: '', tail: 'recorded tail diagnostic' }]);
+    expect(fallback).toContain('log unavailable; recorded tail only');
+    expect(fallback).toContain('recorded tail diagnostic');
+  });
+
 });

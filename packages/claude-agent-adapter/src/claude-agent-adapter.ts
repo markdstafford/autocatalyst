@@ -1092,6 +1092,18 @@ export function createClaudeAgentAdapter(
           // terminal structured provider error — to classify the death as a transient provider
           // failure so the session-retry layer can recover it.
           const proxyEvidence = connection.getProxyFailureEvidence?.();
+          // Shared repair can retry rejected results as well as provider failures.
+          // If the proxy independently recorded a transient HTTP status, carry
+          // it alongside the result reason, without changing other workflows.
+          if (step === 'repair' && classified === undefined && err instanceof ProviderProtocolError &&
+              proxyEvidenceQualifies(proxyEvidence) && proxyEvidence.status !== undefined &&
+              classifyProviderFailure({ status: proxyEvidence.status }) === 'transient_provider_failure') {
+            const resultReason = err.code === 'missing_structured_result' ? 'structured_result_missing'
+              : err.code === 'structured_result_invalid' || err.code === 'duplicate_structured_result'
+                ? 'structured_result_invalid' : undefined;
+            if (resultReason) classified = new ClassifiedProviderFailureError(resultReason, { status: proxyEvidence.status });
+          }
+
           if (
             classified === undefined &&
             !(err instanceof NativeResumeRefused) &&
@@ -1101,7 +1113,8 @@ export function createClaudeAgentAdapter(
             proxyEvidenceQualifies(proxyEvidence)
           ) {
             classified = new ClassifiedProviderFailureError('transient_provider_failure', {
-              providerKind: profile.providerKind
+              providerKind: profile.providerKind,
+              ...(step === 'repair' && proxyEvidence.status !== undefined ? { status: proxyEvidence.status } : {})
             });
           }
 

@@ -141,7 +141,7 @@ export async function executeRepair(
     for (;;) {
       if (!await stillOwns()) return result;
       const integration = await deps.git.integrate(workspace);
-      if (integration.kind === 'target_unverified') return await stop('repair_target_verification_failed');
+      if (integration.kind === 'target_unverified' || integration.kind === 'target_changed') return await stop('repair_target_verification_failed');
       if (integration.kind === 'workspace_unavailable') return await stop('repair_workspace_not_ready');
       if (integration.kind === 'conflict') {
         return await stop('repair_integration_conflict', {

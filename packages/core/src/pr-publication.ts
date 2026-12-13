@@ -21,14 +21,16 @@ export interface PublicationWorkspace {
 export type PublicationIntegration =
   | { readonly kind: 'integrated'; readonly sourceSha: string; readonly targetSha: string; readonly headSha: string }
   | { readonly kind: 'conflict'; readonly sourceSha: string; readonly targetSha: string; readonly paths: readonly string[]; readonly cleanup: 'restored' | 'inspection_required'; readonly retained?: true }
+  | { readonly kind: 'target_changed'; readonly sourceSha: string; readonly targetSha: string }
   | { readonly kind: 'target_unverified'; readonly sourceSha?: string }
-  | { readonly kind: 'workspace_unavailable'; readonly hold?: boolean; readonly sourceSha?: string; readonly targetSha?: string };
+  | { readonly kind: 'workspace_unavailable'; readonly candidateChanged?: true; readonly hold?: boolean; readonly sourceSha?: string; readonly targetSha?: string };
 
 export interface PublicationGitPort {
   integrate(input: PublicationWorkspace, expectedSource?: string, options?: {
     readonly signal?: AbortSignal;
     readonly retainConflictFor?: string;
     readonly pinnedTarget?: string;
+    readonly exactCandidate?: boolean;
     readonly pin?: (sourceSha: string, targetSha: string) => Promise<boolean>;
   }): Promise<PublicationIntegration>;
   repairReviewDiff?(input: PublicationWorkspace, sourceSha: string, candidateSha: string): Promise<string>;
@@ -45,6 +47,8 @@ export interface PublicationGitPort {
   isAncestor?(input: PublicationWorkspace, ancestor: string, candidate: string): Promise<boolean>;
   readTarget(input: PublicationWorkspace): Promise<string | null>;
   readSource(input: PublicationWorkspace): Promise<string | null>;
+  checkRepairMerge?(input: PublicationWorkspace, owner: string, source: string, target: string): Promise<boolean>;
+  resetRepairMerge?(input: PublicationWorkspace, owner: string, authorize: () => Promise<boolean>, recreate: boolean): Promise<boolean>;
   readCandidate(input: PublicationWorkspace): Promise<string | null>;
   /** For an interrupted build only: validate repository, owned branch and idle Git, permitting edits. */
   readIdleHead?(input: PublicationWorkspace): Promise<string | null>;

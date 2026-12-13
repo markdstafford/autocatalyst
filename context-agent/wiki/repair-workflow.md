@@ -36,12 +36,29 @@
 - A first-round non-human repair with no required feedback returns an empty dispositions array;
   well-formed unsolicited entries are discarded, never settled. Human batches and carried-forward
   findings still require valid dispositions.
-- A failed edit records its safe reason independently of any workspace hold. If the writer
-  drained and the current claim still owns the exact candidate, the host aborts its retained
-  merge or restores only affected tracked and new non-ignored paths under its Git lease.
-  A verified clean candidate permits another attempt under the same lane cap and CI slot.
-  Earlier host commits, ignored files, and scratch are preserved; ambiguous custody or cleanup
-  stays held for inspection.
+- A repair role gets at most two guarded relaunches per round. Invalid/missing results,
+  invalid required dispositions, and classified transient provider failures share that budget.
+  The unit of work returns typed failures for shared repair instead of relaunching on its own.
+  Each launch has a fresh session/result identity; only a valid verdict creates findings.
+  Claude's repair path can preserve a proxy's independently observed transient HTTP status
+  alongside a missing or invalid result. A missing result alone never implies an HTTP status.
+- A reviewer relaunch keeps the exact SHA and diff and never cleans a dirty checkout. An
+  implementer relaunch starts from the last host-owned baseline. For a retained conflict, the
+  host holds the existing lease, checks the index and path scope, aborts, and recreates the
+  same conflict before retrying. An undrained runner, changed claim or unproved cleanup cannot
+  authorize another launch. Preserve ignored files, scratch and earlier host commits.
+- Host commit provenance is written to the claimed edit occurrence before review. On drained
+  session exhaustion or final code-round exhaustion with a new eligible commit, that occurrence
+  pins a last check. The existing after/verify slots carry it on the same ordinal and compare
+  live bindings without integrating a replacement SHA. Only a fresh exact passing receipt
+  permits the special continuation; a prior exact failure is not rerun or recharged.
+- An exact pass may return a local verification-failure lane to its pinned step or a CI lane
+  to PR final review without a repair verdict. A known blocker, conflict review or required
+  human disposition still stops with repair_review_required. Resume must re-enter repair for
+  these obligations. Human reapproval, verification/publication attestation and confirmation
+  still apply. A genuine failed check can spend the next code attempt; an undeclared check
+  remains skipped and preserves the original stop cause. Session-only exhaustion uses
+  repair_session_retries_exhausted, not repair_exhausted.
 - Explicit admission drives the whole lane even when ordinary auto-dispatch is disabled.
   Continuations keep this behavior via the durable repair marker when the dispatch reservation
   hands off to the next occurrence. Unmarked successors still follow the ordinary dispatch mode.
@@ -49,6 +66,18 @@
   It uses fresh session IDs in result filenames so a provider retry cannot reuse a prior file.
   The composed Codex wire test in `integration.spec.ts` proves separate role results and sessions,
   an exact verification receipt, and one new confirmed review gate on the same PR.
+
+## Local repair prompt evidence (#246)
+
+- Both roles receive the latest successful normal build's stored summary and the approved
+  file-canonical spec's criteria from the edit baseline commit, each in its own 16 KiB block.
+  A missing, draft, superseded or unreadable source does not authorize a scope change.
+- Core validates the closed same-run verification occurrence, declaration digest, binding and
+  failed phase before reading the recorded scratch key. Original and latest failures deduplicate
+  by occurrence/command/phase. The control plane reuses native log containment and redaction,
+  then quotes retained output under a separate 64 KiB limit. A missing file falls back to
+  recorded phase evidence; oversized logs prioritize the latest failure with diagnostic space for
+  the original. Nothing reads GitHub to replace a local log.
 
 ## Failed GitHub Actions job evidence
 
@@ -69,3 +98,14 @@
   Both roles get the stored snapshot as quoted untrusted data (24 KiB block including escaping).
   Restart, retries, and later rounds do not fetch logs again; pre-diagnostics lane JSON is valid.
   Missing Actions read access is an ordinary unavailable note, not a reason to grant permissions.
+
+## Local validation
+
+- Use package-local pnpm exec vitest run for the repair, result-boundary, retained-log and
+  custody fixtures in the code map. Set TMPDIR to the run's writable scratch in the managed
+  build workspace so Git and SQLite fixtures can create temporary directories.
+- The aggregate NX_DAEMON=false NX_ISOLATE_PLUGINS=false timeout 150s pnpm validate attempt
+  did not establish a full CI pass here. The sandbox denied loopback listeners (EPERM) in the
+  execution proxy, core SSE routes and SDK HTTP fixtures; two OpenAI skill/result fixtures
+  also failed, and the aggregate command hit its time bound. Run the full Validate gate in
+  the review clone or CI with its normal filesystem and loopback permissions.

@@ -1,3 +1,4 @@
+import { repairResultFailure, type RepairSessionFailure } from './reviewed-role-dispatcher.js';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as retryDelay } from 'node:timers/promises';
 import type { ExecutionContext, IssueCommentContext, JsonValue, Principal, SessionUsage } from '@autocatalyst/api-contract';
@@ -10,6 +11,8 @@ import {
   type MaterializedExecutionEnvironment,
   type ResolvedAgentRunnerProfile,
   PreTerminalRunnerFailure,
+  isClassifiedProviderFailureError,
+  classifyProviderFailure,
   type ExecutionBoundaryEvent,
   type DirectCallRequest,
   type DirectOrchestratorCallResult,
@@ -124,6 +127,7 @@ export type ExecutionRunUnitOfWorkResult = RunWorkResult & {
 
 interface RecordedWork {
   workResult: RunWorkResult;
+  repairSessionFailure?: RepairSessionFailure;
   checkpointResult?: JsonValue;
   sessionId?: string;
   modelPrincipal?: Principal;
@@ -201,9 +205,9 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
       const privateSpecResult = (input as RunRoleWorkInput).specReview !== undefined;
       const docsUpdate = input.run.currentStep === 'docs.update';
       const privateResult = privateSpecResult || docsUpdate;
-      const reviewed = options.reviewedAttempt?.(context);
-      const guideAuthor = input.run.currentStep === 'implementation.testing_guide';
       const repair = input.run.currentStep === 'repair';
+      const reviewed = repair ? undefined : options.reviewedAttempt?.(context);
+      const guideAuthor = input.run.currentStep === 'implementation.testing_guide';
       if (modeResolution.mode === 'direct' && (privateSpecResult || reviewed || guideAuthor || docsUpdate || repair || input.run.currentStep === 'pr.finalize')) {
         return { workResult: { directive: 'fail', reason: 'route_mode_mismatch' } };
       }
@@ -302,10 +306,10 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
       // failures here are logged but must never replace the original sanitized terminal reason.
       async function recordPreTerminalFailedSession(
         preTerminalMeta: RunnerSessionMetadata, attemptId?: string
-      ): Promise<void> {
+      ): Promise<string | undefined> {
         if (options.sessions === undefined) return;
         try {
-          await recordExecutionSession(
+          const session = await recordExecutionSession(
             { sessions: options.sessions, ...(options.logger !== undefined ? { logger: options.logger } : {}) },
             {
               runId: input.runId,
@@ -328,6 +332,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
               ...(preTerminalMeta.toolCallCount !== undefined ? { toolCallCount: preTerminalMeta.toolCallCount } : {})
             }
           );
+          return session.id;
         } catch (recordError) {
           options.logger?.error(
             {
@@ -341,6 +346,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
             },
             'Failed to record session for pre-terminal runner failure; original failure reason preserved.'
           );
+          return undefined;
         }
       }
 
@@ -361,7 +367,8 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
       // returns a fail directive when a transient session failure cannot be recovered.
       for (;;) {
         if (signal?.aborted) return cancelled;
-        attemptId = reviewed || freshOnly ? `sess_${randomUUID()}` : undefined;
+        const repairLaunch = repair ? (input as RunRoleWorkInput).repair?.launchId : undefined;
+        attemptId = reviewed || freshOnly ? `sess_${repairLaunch ?? randomUUID()}` : undefined;
         nativeMode = undefined;
         const id = attemptId;
         const events = options.execute.execute({ context, correlationId: input.runId,
@@ -426,8 +433,9 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
           const reason = safeFailureReasonFromError(actualError) ?? 'Runner failed before terminal result.';
 
           const refusal = actualError instanceof NativeResumeRefused ? actualError : undefined;
+          let sessionId: string | undefined;
           if (preTerminalMeta !== undefined && refusal?.launched !== false) {
-            await recordPreTerminalFailedSession(preTerminalMeta, attemptId);
+            sessionId = await recordPreTerminalFailedSession(preTerminalMeta, attemptId);
           }
           await finish(false, undefined, refusal?.launched === false, refusal?.decision);
           if (signal?.aborted) return cancelled;
@@ -437,6 +445,33 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
             fallbackFrom = attemptId;
             retriesUsed += 1;
             continue;
+          }
+
+          if (repair) {
+            const retryable = isRetryableSessionFailure(error) ||
+              (isClassifiedProviderFailureError(actualError) && actualError.failureReason === 'transient_provider_failure');
+            const cause = actualError instanceof Error ? actualError.cause : undefined;
+            const classifiedDetails = isClassifiedProviderFailureError(actualError) ? actualError.safeDetails : undefined;
+            const observedReason = classifiedDetails && classifyProviderFailure(classifiedDetails);
+            const causeReason = cause != null ? safeFailureReasonFromError(cause) : undefined;
+            const recorded = sessionId ? { sessionId } : {};
+            if (observedReason === 'provider_auth_failed' || causeReason === 'provider_auth_failed') {
+              return { workResult: { directive: 'fail', reason: 'provider_auth_failed' }, ...recorded };
+            }
+            const provider = retryable || observedReason === 'transient_provider_failure' ? actualError
+              : causeReason === 'transient_provider_failure' ? cause : undefined;
+            const detail = isClassifiedProviderFailureError(provider) ? provider.safeDetails
+              : provider as { status?: unknown; statusCode?: unknown } | undefined;
+            const status = detail?.status ?? detail?.statusCode;
+            const providerStatus = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
+            const resultFailure = repairResultFailure(reason);
+            const repairSessionFailure: RepairSessionFailure | undefined = provider && (retryable || resultFailure)
+              ? { kind: 'transient_provider', reason: 'transient_provider_failure',
+                  ...(resultFailure ? { resultReason: resultFailure.reason } : {}),
+                  ...(providerStatus !== undefined ? { providerStatus } : {}) }
+              : resultFailure;
+            return { workResult: { directive: 'fail', reason }, ...recorded,
+              ...(repairSessionFailure ? { repairSessionFailure } : {}) };
           }
 
           if (nativeMode !== 'retained' && nativeMode !== 'in_memory' && !fallback && isRetryableSessionFailure(error)) {
@@ -468,6 +503,9 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
         }
       }
 
+      const repairSessionFailure = repair && consumeResult.workResult.directive === 'fail'
+        ? repairResultFailure(consumeResult.workResult.reason) : undefined;
+      const repairFailureEvidence = repairSessionFailure ? { repairSessionFailure } : {};
       // Record durable session when session metadata and sessions repo are available.
       if (options.sessions !== undefined && consumeResult.sessionMetadata !== undefined) {
         const meta = consumeResult.sessionMetadata;
@@ -499,7 +537,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
           );
           await finish(outcome === 'succeeded' && consumeResult.workResult.directive === 'advance', consumeResult.checkpointResult,
             undefined, undefined, session.usage ?? undefined);
-          if (privateSpecResult || reviewed || repair) return { ...consumeResult, sessionId: session.id,
+          if (privateSpecResult || reviewed || repair) return { ...consumeResult, ...repairFailureEvidence, sessionId: session.id,
             modelPrincipal: { id: `${meta.model.provider}:${meta.model.model}`, kind: 'model', tenantId: input.tenant } };
         } catch (recordError) {
           if (recordError instanceof ExecutionSessionRecordingError) {
@@ -526,7 +564,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
       }
 
       await finish(false);
-      return consumeResult;
+      return { ...consumeResult, ...repairFailureEvidence };
     }
   };
 }
