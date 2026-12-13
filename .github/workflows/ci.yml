@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    branches: [qualification/266-failure-evidence-20261213]
 
 permissions:
   contents: read
