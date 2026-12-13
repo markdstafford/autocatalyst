@@ -625,11 +625,11 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
         if (old === headSha) return 'already_present';
         if (expectedOldHead !== undefined) {
           if (old !== expectedOldHead) return 'unverified';
-          await git(input, ['merge-base', '--is-ancestor', fullGitSha.parse(expectedOldHead), fullGitSha.parse(headSha)]);
+          if (expectedOldHead !== null) await git(input, ['merge-base', '--is-ancestor', fullGitSha.parse(expectedOldHead), fullGitSha.parse(headSha)]);
         }
         const remoteRef = ref(input.branch);
         const report = await git(input, ['push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no',
-          ...(expectedOldHead !== undefined ? [`--force-with-lease=${remoteRef}:${expectedOldHead}`] : []),
+          ...(expectedOldHead !== undefined ? [`--force-with-lease=${remoteRef}:${expectedOldHead ?? ''}`] : []),
           '--', input.remote, `${fullGitSha.parse(headSha)}:${remoteRef}`], true, authorize)
           .catch(error => typeof error?.stdout === 'string' ? error.stdout as string : '');
         const update = report.split('\n').map(line => line.split('\t'))

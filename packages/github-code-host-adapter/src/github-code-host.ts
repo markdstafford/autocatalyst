@@ -42,7 +42,7 @@ export interface GitHubCodeHostAdapterOptions {
   readonly measureJobLogRead?: (result: GitHubJobLogMeasurement) => void;
 }
 
-const PR_JSON_FIELDS = 'number,url,state,headRefName,mergedAt,headRefOid,headRepository,headRepositoryOwner,baseRefName';
+const PR_JSON_FIELDS = 'number,url,state,headRefName,mergedAt,headRefOid,headRepository,headRepositoryOwner,baseRefName,isDraft';
 
 interface GitHubPullRequestResponse {
   readonly number: number;
@@ -68,6 +68,9 @@ class GitHubCodeHostAdapter implements CodeHostPort {
   async create(input: CreateCodeHostPullRequestInput): Promise<CodeHostPullRequestFacts> {
     const repo = repositorySlug(input.target);
 
+    if (input.draft && !input.branchAlreadyPushed) {
+      throw new CodeHostError('unsafe_provider_error', 'Draft creation requires a host push receipt.');
+    }
     // Push the branch to origin first so GitHub can create a PR against it.
     if (!input.branchAlreadyPushed) await this.options.git.pushBranch({
       workspaceRepoRoot: input.workspaceRepoRoot,
@@ -81,14 +84,15 @@ class GitHubCodeHostAdapter implements CodeHostPort {
       '--base', input.baseBranch,
       '--head', input.branch,
       '--title', input.content.title,
-      '--body', input.content.body
+      '--body', input.content.body,
+      ...(input.draft ? ['--draft'] : [])
     ];
 
     const createStdout = await this.runGh(createArgs, input.credential.token, {
       provider: 'github',
       repository: repo,
       branch: input.branch
-    });
+    }, undefined, input.draft ? 'draft_create' : undefined);
 
     const prUrl = createStdout.trim();
     const numberMatch = /\/pull\/(\d+)/.exec(prUrl);
@@ -116,7 +120,7 @@ class GitHubCodeHostAdapter implements CodeHostPort {
     return this.readWithDeadline(input, input.deadlineMs);
   }
 
-  async observeCi(input: ReadCodeHostPullRequestInput & { readonly deadlineMs: number; readonly allChecks?: true; readonly checkNames?: readonly string[] }): Promise<CodeHostCiObservation> {
+  async observeCi(input: ReadCodeHostPullRequestInput & { readonly deadlineMs: number; readonly allChecks?: true; readonly checkNames?: readonly string[]; readonly draftCheckNames?: readonly string[] }): Promise<CodeHostCiObservation> {
     const repo = repositorySlug(input.target);
     if (input.target.provider !== 'github' || !/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/iu.test(repo) ||
         !Number.isSafeInteger(input.number) || input.number <= 0) {
@@ -129,12 +133,13 @@ class GitHubCodeHostAdapter implements CodeHostPort {
     };
     const first = await this.readWithDeadline(input, input.deadlineMs, input.allChecks);
     validateIdentity(first);
-    if (first.state !== 'open' || first.headSha === undefined || first.baseBranch === undefined ||
+    if ((input.draftCheckNames && first.draft !== true) || first.state !== 'open' || first.headSha === undefined || first.baseBranch === undefined ||
         first.headRepository?.toLowerCase() !== repo.toLowerCase()) return { facts: first, failures: null };
     const checks = await readGitHubRequiredChecks({
       owner: input.target.owner, name: input.target.name, oid: first.headSha, number: input.number,
       ...(input.allChecks ? { allChecks: input.allChecks, jobLookup: true } : {}),
       ...(input.checkNames ? { checkNames: input.checkNames } : {}),
+      ...(input.draftCheckNames ? { draftCheckNames: input.draftCheckNames } : {}),
       read: (args, jobLookup) => this.runGh(args, input.credential.token, { provider: 'github', repository: repo, number: input.number },
         input.deadlineMs, jobLookup ? 'graphql_validation' : undefined)
     }).catch(() => null);
@@ -147,12 +152,12 @@ class GitHubCodeHostAdapter implements CodeHostPort {
     }
     validateIdentity(last);
     const unchanged = last.state === 'open' && first.headSha === last.headSha && first.branch === last.branch &&
-      first.headRepository === last.headRepository && first.baseBranch === last.baseBranch;
+      first.headRepository === last.headRepository && first.baseBranch === last.baseBranch && first.draft === last.draft;
     if (!unchanged || Date.now() >= input.deadlineMs || checks === null) return { facts: last, failures: null };
-    const { failures, requiredPending, lookups } = checks;
+    const { failures, requiredPending, lookups, draftChecks } = checks;
     const token = input.credential.token;
     const head = first.headSha;
-    return { facts: last, failures, requiredPending,
+    return { facts: last, failures, requiredPending, ...(draftChecks ? { draftChecks } : {}),
       ...(lookups && !last.conflictingTargetSha && !repo.split('/').some(part => part === '.' || part === '..') ? {
         collectJobDiagnostics: deadlineMs => collectGitHubJobLogs({
           repo, head, token, checks: failures, deadlineMs: Math.min(deadlineMs, input.deadlineMs),
@@ -169,7 +174,7 @@ class GitHubCodeHostAdapter implements CodeHostPort {
     const args = [
       'pr', 'view', String(input.number),
       '--repo', repo,
-      '--json', observeConflict ? `${PR_JSON_FIELDS},baseRefOid,mergeable` : PR_JSON_FIELDS
+      '--json', PR_JSON_FIELDS + (observeConflict ? ',baseRefOid,mergeable' : '') + (input.withContent ? ',title,body' : '')
     ];
 
     const stdout = await this.runGh(args, input.credential.token, {
@@ -190,6 +195,7 @@ class GitHubCodeHostAdapter implements CodeHostPort {
       '--head', input.headBranch,
       ...(input.baseBranch !== undefined ? ['--base', input.baseBranch] : []),
       '--state', 'all',
+      ...(input.unique ? ['--limit', '100'] : []),
       '--json', PR_JSON_FIELDS
     ];
 
@@ -224,6 +230,9 @@ class GitHubCodeHostAdapter implements CodeHostPort {
         && (item as { headRefName?: unknown }).headRefName === input.headBranch
     );
 
+    if (input.unique && (exactMatches.length > 1 || parsedList.length >= 100)) {
+      throw new CodeHostError('ambiguous_branch_match', 'Draft source identity is ambiguous.');
+    }
     if (exactMatches.length === 0) {
       return null;
     }
@@ -270,6 +279,12 @@ class GitHubCodeHostAdapter implements CodeHostPort {
       repository: repo,
       number: input.number
     });
+  }
+
+  async ready(input: ReadCodeHostPullRequestInput): Promise<void> {
+    const repo = repositorySlug(input.target);
+    await this.runGh(['pr', 'ready', String(input.number), '--repo', repo], input.credential.token,
+      { provider: 'github', repository: repo, number: input.number }, input.deadlineMs);
   }
 
   async merge(input: MergeCodeHostPullRequestInput): Promise<CodeHostPullRequestFacts> {
@@ -379,6 +394,9 @@ class GitHubCodeHostAdapter implements CodeHostPort {
       url: response.url,
       state,
       branch: response.headRefName,
+      ...('isDraft' in response && typeof response.isDraft === 'boolean' ? { draft: response.isDraft } : {}),
+      ...('title' in response && typeof response.title === 'string' && 'body' in response && typeof response.body === 'string'
+        ? { content: { title: response.title, body: response.body } } : {}),
       ...(typeof response.headRefOid === 'string' && /^[a-f0-9]{40}$/u.test(response.headRefOid) ? { headSha: response.headRefOid } : {}),
       ...(typeof response.headRepository?.name === 'string' && typeof response.headRepositoryOwner?.login === 'string'
         ? { headRepository: `${response.headRepositoryOwner.login}/${response.headRepository.name}` } : {}),
@@ -392,6 +410,8 @@ class GitHubCodeHostAdapter implements CodeHostPort {
 
 function mapGhExecErrorCode(code: string): CodeHostErrorCode {
   switch (code) {
+    case 'gh_draft_not_supported': return 'draft_create_not_supported';
+    case 'gh_draft_rejected': return 'draft_create_rejected';
     case 'gh_auth_failed': return 'authentication_failed';
     case 'gh_resource_not_found': return 'resource_not_found';
     case 'gh_timeout': return 'provider_unavailable';

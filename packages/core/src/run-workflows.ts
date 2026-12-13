@@ -115,6 +115,14 @@ export const runWorkflows: Readonly<Record<RunWorkflowId, RunWorkflowDefinition>
   question: { id: 'question', workKind: 'question', phases: [], steps: questionSteps, transitions: advanceTransitions(questionSteps) }
 };
 
+export function withEarlyDraftStep(workflow: RunWorkflowDefinition): RunWorkflowDefinition {
+  if (!workflow.steps.includes('implementation.build')) return workflow;
+  return { ...workflow, transitions: {
+    ...workflow.transitions,
+    'implementation.draft_open': { advance: 'implementation.integrate' }
+  } };
+}
+
 export function supportsDocsWorkflow(workKind: string): boolean {
   return ['feature', 'enhancement', 'bug', 'chore'].includes(workKind);
 }

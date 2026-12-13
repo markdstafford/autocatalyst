@@ -1,4 +1,4 @@
-import { projectVerificationSchema } from '@autocatalyst/api-contract';
+import { earlyDraftPullRequestPolicySchema, projectVerificationSchema } from '@autocatalyst/api-contract';
 import type {
   CreateProjectRequest,
   NonModelPrincipal,
@@ -8,10 +8,12 @@ import type {
 } from '@autocatalyst/api-contract';
 
 import type { ProjectRepository, UpdateProjectInput } from './domain-repositories.js';
+import { matchesEarlyDraftRemote } from './pr-publication.js';
 import type { SecretExistenceChecker } from './secret.js';
 
 export type ProjectServiceErrorCode =
   | 'forbidden'
+  | 'invalid_early_draft_binding'
   | 'conflict'
   | 'not_found'
   | 'unknown_credential_reference';
@@ -175,6 +177,7 @@ export async function createProject(
     throw new ProjectServiceError('forbidden', 'Only a human operator may enable unsandboxed host verification.');
   }
 
+  validateEarlyDraft(owner, request.earlyDraftPullRequest, request.hostRepository, request.repoUrl, request.codeHostSetting);
   await assertCredentialReferencesExist(secretExistence, collectCreateCredentialReferences(request));
 
   const existing = await repository.list(owner.tenantId);
@@ -201,6 +204,7 @@ export async function createProject(
     issueTrackerSetting: request.issueTrackerSetting ?? null,
     codeHostSetting: request.codeHostSetting ?? null,
     credentialRefs: request.credentialRefs ?? [],
+    ...(request.earlyDraftPullRequest !== undefined ? { earlyDraftPullRequest: request.earlyDraftPullRequest } : {}),
     ...(request.repairCheckNames !== undefined ? { repairCheckNames: request.repairCheckNames } : {}),
     ...(request.verification !== undefined ? { verification: request.verification } : {}),
     ...(request.allowUnsandboxedHostVerification !== undefined ? { allowUnsandboxedHostVerification: request.allowUnsandboxedHostVerification } : {}),
@@ -252,9 +256,20 @@ export async function updateProject(
     return null;
   }
 
-  await assertCredentialReferencesExist(secretExistence, collectUpdateCredentialReferences(request));
+  const policy = request.earlyDraftPullRequest === undefined ? existing.earlyDraftPullRequest : request.earlyDraftPullRequest;
+  validateEarlyDraft(owner, policy, existing.hostRepository, existing.repoUrl,
+    request.codeHostSetting === undefined ? existing.codeHostSetting : request.codeHostSetting,
+    request.earlyDraftPullRequest !== undefined);
+  const credentialRefs = collectUpdateCredentialReferences(request);
+  // Opting in is a new authorization to disclose commits, even when the
+  // credential handle itself is unchanged. A rename still does not revalidate it.
+  if (request.earlyDraftPullRequest && request.codeHostSetting === undefined && existing.codeHostSetting?.credentialRef) {
+    credentialRefs.push({ path: 'codeHostSetting.credentialRef', handle: existing.codeHostSetting.credentialRef.id });
+  }
+  await assertCredentialReferencesExist(secretExistence, credentialRefs);
 
   const update: UpdateProjectInput = {
+    ...(request.earlyDraftPullRequest !== undefined ? { earlyDraftPullRequest: request.earlyDraftPullRequest } : {}),
     ...(request.repairCheckNames !== undefined ? { repairCheckNames: request.repairCheckNames } : {}),
     ...(request.verification !== undefined ? { verification: request.verification === null ? null : projectVerificationSchema.parse(request.verification) } : {}),
     ...(request.allowUnsandboxedHostVerification !== undefined ? { allowUnsandboxedHostVerification: request.allowUnsandboxedHostVerification } : {}),
@@ -266,4 +281,16 @@ export async function updateProject(
   };
 
   return repository.update(owner.tenantId, input.id, update);
+}
+
+function validateEarlyDraft(owner: NonModelPrincipal, policy: unknown, repository: Project['hostRepository'], repoUrl: string,
+  setting: Project['codeHostSetting'] | undefined, configuring = true): void {
+  if (configuring && policy !== undefined && owner.kind !== 'human') {
+    throw new ProjectServiceError('forbidden', 'Only a human operator may configure early draft publication.');
+  }
+  if (policy == null) return;
+  earlyDraftPullRequestPolicySchema.parse(policy);
+  if (!matchesEarlyDraftRemote(repository, repository.url ?? repoUrl) || setting?.provider !== 'github' || !setting.credentialRef) {
+    throw new ProjectServiceError('invalid_early_draft_binding', 'Early draft publication requires a credential-backed GitHub repository.');
+  }
 }

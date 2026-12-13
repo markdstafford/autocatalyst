@@ -4,12 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
-import type { ExecutionContext, RunnerEvent } from '@autocatalyst/api-contract';
+import type { DraftReview, ExecutionContext, RunnerEvent } from '@autocatalyst/api-contract';
 import { RunnerProtocolError, writeScratchStepResultFile, type Runner } from '@autocatalyst/execution';
-import { DefaultOrchestrator, InMemoryRunEventBus, RunDispatchQueue, applyRunDirective, createCodeHostRegistry,
-  createConvergenceEngine, createExecutionRunUnitOfWork, createPrActivityReader, startRunLifecycle, type ModelRoutingResolver, type RunRoleWorkInput } from '@autocatalyst/core';
-import { asInternalSqliteDatabase, DrizzleConversationIngressRepository, DrizzleRepairLaneRepository, DrizzleRepairRepository, createDrizzleDomainRepositories,
+import { CodeHostError, DefaultOrchestrator, InMemoryRunEventBus, RunDispatchQueue, applyRunDirective, createCodeHostRegistry,
+  type CodeHostPort, type PullRequestContent, createConvergenceEngine, createPinnedRunWorkflowResolver, createExecutionRunUnitOfWork, createPrActivityReader, startRunLifecycle, type ModelRoutingResolver, type RunRoleWorkInput } from '@autocatalyst/core';
+import { asInternalSqliteDatabase, DrizzleConversationIngressRepository, DrizzleDocsStore, DrizzleRepairLaneRepository, DrizzleRepairRepository, createDrizzleDomainRepositories,
   createSqliteDatabase, migrateSqliteDatabase } from '@autocatalyst/persistence';
+import { createDocsGit } from './docs-git.js';
 import { createPublicationGit, materializePublicationReviewSnapshot } from './publication-git.js';
 import { createRunWorkspaceGitPort } from './run-workspace-git-port.js';
 import { createControlPlaneStepResultContractRegistry, createDelegatingExecutionEntryPoint } from './server.js';
@@ -50,6 +51,341 @@ async function setup(root: string) {
   };
   return { gitPort: createPublicationGit(workspaceRoot), input, root, remote, target, work, commit };
 }
+
+describe('early draft publication', () => {
+  it.each(['repair and promote', 'docs and promote', 'create refused then resumed', 'create uncertain', 'cancel during create', 'external close', 'bounded target refresh', 'off'] as const)(
+    '%s on one guarded run branch', async variant => fixture(async f => {
+    const path = join(f.root, 'draft.sqlite');
+    let database = createSqliteDatabase({ path });
+    try {
+      await migrateSqliteDatabase(database);
+      let repos = createDrizzleDomainRepositories(database);
+      let lanes = new DrizzleRepairLaneRepository(database);
+      const owner = { kind: 'human' as const, tenantId: 'draft-tenant', id: 'maintainer' };
+      const policy = { requiredCheckNames: ['Tests'] };
+      const project = await repos.projects.create({
+        owner, tenant: owner.tenantId, displayName: 'Draft fixture', repoUrl: `file://${f.remote}`,
+        hostRepository: { provider: 'github', owner: 'test', name: 'repo' }, workspaceRootOverride: null,
+        issueTrackerSetting: null, codeHostSetting: { provider: 'github', credentialRef: { id: 'test', purpose: 'code_host' } },
+        credentialRefs: [], ...(variant !== 'off' ? { earlyDraftPullRequest: policy } : {})
+      });
+      const conversation = await repos.conversations.create({ projectId: project.id, owner, tenant: owner.tenantId,
+        identity: 'draft', activeTopicId: null });
+      const topic = await repos.topics.create({ conversationId: conversation.id, owner, tenant: owner.tenantId, title: 'Draft fixture', kind: 'main' });
+      let time = Date.now();
+      const clock = () => new Date(time++).toISOString();
+      const { branch } = f.input;
+      const provisionedBase = (await f.gitPort.readTarget(f.input))!;
+      if (variant === 'docs and promote') await mkdir(join(f.work, '..', 'scratch'));
+      let providerDraft = true;
+      let providerState: 'open' | 'closed' = 'open';
+      let waitCreate: Promise<void> | undefined;
+      let createStarted: (() => void) | undefined;
+      let reportedHead: string | undefined;
+      let providerContent: PullRequestContent | undefined;
+      let created = false;
+      let createCalls = 0;
+      let readyCalls = 0;
+      let pushes = 0;
+      let namedResult: 'missing' | 'failure' | 'success' = 'missing';
+      let holdObservation: Promise<void> | undefined;
+      let readStarted: (() => void) | undefined;
+      const facts = async () => ({
+        provider: 'github', number: 42, url: 'https://github.com/test/repo/pull/42', state: providerState,
+        branch, baseBranch: 'main', headRepository: 'test/repo', headSha: reportedHead ?? (await f.gitPort.readSource(f.input))!, draft: providerDraft,
+        ...(providerContent ? { content: providerContent } : {})
+      });
+      const port: CodeHostPort = {
+        create: async input => {
+          expect(input.draft).toBe(true);
+          expect(input.branchAlreadyPushed).toBe(true);
+          createCalls++;
+          if (variant === 'create refused then resumed' && createCalls === 1) throw new CodeHostError('draft_create_not_supported', 'Unavailable.');
+          if (variant === 'create uncertain') throw new CodeHostError('provider_unavailable', 'Timed out.');
+          expect(created).toBe(false);
+          created = true;
+          if (waitCreate) { createStarted?.(); await waitCreate; }
+          return facts();
+        },
+        findByBranch: async () => created ? facts() : null,
+        read: facts,
+        observeCi: async () => {
+          const barrier = holdObservation;
+          holdObservation = undefined;
+          const result = namedResult;
+          const snapshot = await facts();
+          if (barrier) { readStarted?.(); await barrier; }
+          return { facts: snapshot, draftChecks: [{ name: 'Tests',
+            state: result === 'failure' ? 'non_success' : result, outcomes: result === 'missing' ? [] : [result] }],
+            failures: result === 'failure' ? [{ kind: 'check_run', id: 'check-1', name: 'Tests', conclusion: 'failure' }] : [] };
+        },
+        update: async ({ content }) => { expect(providerDraft).toBe(true); providerContent = content; },
+        ready: async () => {
+          readyCalls++;
+          providerDraft = false;
+          // The ready write applied but its response was lost.
+          throw new CodeHostError('provider_unavailable', 'Timed out.');
+        },
+        merge: async () => { throw new Error('No merge authorized'); }
+      };
+      const hosts = createCodeHostRegistry([{ provider: 'github', create: () => port }]);
+      const runGit = createRunWorkspaceGitPort({ workspacesRoot: join(f.work, '..') });
+      const orchestrator = () => {
+        const engine = createConvergenceEngine({
+          git: runGit, feedback: repos.feedback, runSteps: repos.runSteps,
+          routing: { resolveDistinctAgentRoutes: async () => ({
+            resolutionsByRole: { implementer: { profileId: 'impl' }, reviewer: { profileId: 'review' } }
+          }) } as ModelRoutingResolver,
+          dispatcher: { runRole: async input => {
+            if (input.role === 'reviewer') return { workResult: { directive: 'advance' }, reviewerResult: { status: 'satisfied', findings: [] } };
+            await writeFile(join(f.work, 'repair.txt'), 'fix for the draft CI failure');
+            return { workResult: { directive: 'advance' }, dispositions: [] };
+          } }
+        });
+        return new DefaultOrchestrator({
+          runs: repos.runs, conversationIngress: new DrizzleConversationIngressRepository(database),
+          ...(variant === 'docs and promote' ? {
+            workflowResolver: createPinnedRunWorkflowResolver(repos.runs, true),
+            checkDocsReadiness: async () => null,
+            docs: { store: new DrizzleDocsStore(database), git: createDocsGit(async () => join(f.work, '..')),
+              workspace: async () => ({ root: f.work, branch, provisionedBase }) }
+          } : {}),
+          runSteps: repos.runSteps, runWorkspaceMetadata: repos.runWorkspaceMetadata,
+          events: new InMemoryRunEventBus(), dispatchQueue: new RunDispatchQueue({ maxConcurrent: 1 }), clock,
+          resolveWorkspaceContext: async () => ({ workspaceRepoRoot: f.work, workspaceHandle: branch }),
+          verification: { prepare: async () => undefined, executor: {
+            platform: 'darwin', readLog: async () => null, execute: async () => ({ outcome: 'passed', phases: [] })
+          } },
+          convergenceEngine: { run: async () => {
+            const sha = await f.commit(f.work, 'candidate.txt', 'initial implementation');
+            return { workResult: { directive: 'advance' }, checkpointResult: {
+              kind: 'convergence_review', step: 'implementation.build', maxRounds: 1, routing: { distinct: true },
+              rounds: [{ round: 1, implementerCommitSha: sha, changedFileCount: 1, changedFilePaths: ['candidate.txt'],
+                findings: [], dispositions: [], outcome: 'converged', altitude: 'build' }],
+              outcome: 'converged', openFeedbackIds: [], lastPositions: {}
+            } };
+          } },
+          feedbackLifecycleDependencies: { feedback: repos.feedback, ids: () => 'draft-feedback', clock },
+          testingGuides: repos.testingGuides,
+          unitOfWork: { run: async input => ({ directive: 'advance', result: input.run.currentStep === 'implementation.testing_guide'
+            ? { instructions: 'Check the candidate', items: [{ text: 'Verify the fixture' }] }
+            : input.run.currentStep === 'docs.update' ? { agentEdits: [], humanEdits: [], dispositions: [] }
+            : { directive: 'advance', findings: [] } }) },
+          pullRequestOpenDependencies: {
+            projects: repos.projects, conversations: repos.conversations, topics: repos.topics, pullRequests: repos.pullRequests,
+            codeHosts: hosts, resolveCredential: async () => ({ token: 'fixture' }), runWorkspaceGit: runGit,
+            publicationRemoteOverride: f.remote,
+            publicationGit: { ...f.gitPort, async pushCandidate(...args) { pushes++; return f.gitPort.pushCandidate(...args); } },
+            repairLane: { store: lanes, cap: 1, ciLimit: 1, engine }
+          }
+        });
+      };
+      let host = orchestrator();
+      const started = await host.createRun({ owner, tenant: owner.tenantId, workKind: 'chore', topicId: topic.id });
+      const scope = { runId: started.run.id, tenant: owner.tenantId };
+      await repos.runWorkspaceMetadata.upsert({ ...scope, workspaceHandle: branch, workspaceRepoRoot: f.work, createdAt: clock() });
+      const dispatch = async (next: string) => {
+        const result = await host.dispatch(scope);
+        expect(result.run, JSON.stringify(result.run)).toHaveProperty('currentStep', next);
+        return result;
+      };
+      const gate = () => repos.runs.findLatestOpenRunStep({ runId: scope.runId, step: 'implementation.human_review' });
+      const review = async () => ((await gate())?.checkpointResult as { draftReview?: DraftReview } | null)?.draftReview;
+      const approve = async (candidateSha: string) => host.replyToRun({ ...scope, principal: owner, request: {
+        kind: 'approve', implementationReviewStepId: (await gate())!.id, candidateSha
+      } });
+      const restart = () => {
+        database.close();
+        database = createSqliteDatabase({ path });
+        repos = createDrizzleDomainRepositories(database);
+        lanes = new DrizzleRepairLaneRepository(database);
+        host = orchestrator();
+      };
+
+      await dispatch('implementation.plan');
+      await dispatch('implementation.integrate_before_build');
+      await dispatch('implementation.build');
+      await dispatch(variant === 'off' ? 'implementation.integrate' : 'implementation.draft_open');
+      const a = (await f.gitPort.readCandidate(f.input))!;
+      if (variant === 'off') {
+        await repos.projects.update(owner.tenantId, project.id, { earlyDraftPullRequest: policy });
+        await dispatch('implementation.verify');
+        await dispatch('implementation.testing_guide');
+        await dispatch('implementation.human_review');
+        expect(await review()).toBeUndefined();
+        expect([createCalls, pushes]).toEqual([0, 0]);
+        return;
+      }
+      if (variant === 'cancel during create') {
+        const started = new Promise<void>(resolve => { createStarted = resolve; });
+        let release!: () => void;
+        waitCreate = new Promise<void>(resolve => { release = resolve; });
+        const dispatching = host.dispatch(scope);
+        await started;
+        await host.cancelRun({ ...scope, principal: owner });
+        release();
+        await dispatching.catch(() => undefined);
+        expect((await repos.runs.findById(scope.runId))?.currentStep).toBe('canceled');
+        expect(await gate()).toBeNull();
+        expect(await f.gitPort.readSource(f.input)).toBe(a);
+        expect([created, createCalls, readyCalls]).toEqual([true, 1, 0]);
+        return;
+      }
+      if (variant === 'create refused then resumed' || variant === 'create uncertain') {
+        const failed = await dispatch('failed');
+        expect(failed.run.failureReason).toBe(variant === 'create uncertain' ? 'draft_create_unconfirmed' : 'draft_create_not_supported');
+        expect(await repos.pullRequests.findByRun(scope.runId)).toBeNull();
+        expect(await f.gitPort.readSource(f.input)).toBe(a);
+        expect(await gate()).toBeNull();
+        restart();
+        await host.reopenFailedRun({ runId: scope.runId, reDispatchStep: 'implementation.draft_open',
+          runStep: { step: 'implementation.draft_open', phase: 'implementation', role: 'none', startedAt: clock(), endedAt: null, durationMs: null } }, scope.tenant);
+        if (variant === 'create uncertain') {
+          await dispatch('failed');
+          expect([createCalls, pushes]).toEqual([1, 1]);
+          return;
+        }
+        await dispatch('implementation.integrate');
+        expect([createCalls, pushes]).toEqual([2, 1]);
+        return;
+      }
+      await dispatch('implementation.integrate');
+      const draft = (await repos.pullRequests.findByRun(scope.runId))!;
+      const marker = () => repos.pullRequests.readPublishedHead({ ...scope, pullRequestId: draft.id });
+      expect(draft).toMatchObject({ publicationStage: 'draft', draft: { headSha: a } });
+      expect(await marker()).toBeNull();
+      if (variant === 'external close') {
+        providerState = 'closed';
+        await host.detectMerges(scope.tenant);
+        expect((await repos.runs.findById(scope.runId))?.failureReason).toBe('draft_no_longer_open');
+        expect(await repos.pullRequests.findByRun(scope.runId)).toMatchObject({ id: draft.id, state: 'closed', publicationStage: 'draft' });
+        expect(await marker()).toBeNull();
+        return;
+      }
+      await f.commit(f.target, 'target.txt', 'target change before integration');
+      await git(f.target, 'push', 'origin', 'main');
+      await dispatch('implementation.verify');
+      await dispatch('implementation.testing_guide');
+      await dispatch('implementation.human_review');
+      const b = (await review())!.candidateSha;
+      expect(b).not.toBe(a);
+      expect((await review())?.ci).toBeUndefined();
+      await expect(approve(a)).rejects.toMatchObject({ details: { code: 'draft_review_changed' } });
+      await expect(approve(b)).rejects.toMatchObject({ details: { code: 'draft_review_changed' } });
+
+      if (variant === 'docs and promote') {
+        namedResult = 'success';
+        const approved = await approve(b);
+        expect(approved.run.currentStep).toBe('docs.update');
+        expect(approved.runStep.checkpointResult).toMatchObject({ basis: { comparisonSha: provisionedBase, implementationSha: b } });
+        expect(approved.runStep.checkpointResult).not.toHaveProperty('basis.pr');
+        await dispatch('pr.integrate');
+        await dispatch('pr.verify');
+        await dispatch('pr.finalize');
+        await dispatch('pr.open');
+        await dispatch('pr.human_review');
+        expect(await marker()).toBe(b);
+        expect(await repos.pullRequests.findByRun(scope.runId)).toMatchObject({ id: draft.id, publicationStage: 'ready' });
+        expect([createCalls, pushes, readyCalls]).toEqual([1, 2, 1]);
+        return;
+      }
+
+      if (variant === 'bounded target refresh') {
+        for (let i = 1; i <= 3; i++) {
+          await f.commit(f.target, `target-${i}.txt`, 'new target');
+          await git(f.target, 'push', 'origin', 'main');
+          const checked = await host.refreshRunPullRequest(scope);
+          expect(checked).toMatchObject({ kind: 'refreshed', run: { currentStep: i === 3 ? 'failed' : 'implementation.integrate' } });
+          if (i === 3) break;
+          await dispatch('implementation.verify');
+          await dispatch('implementation.testing_guide');
+          await dispatch('implementation.human_review');
+          restart();
+        }
+        const stopped = (await repos.runs.findById(scope.runId))!;
+        expect(stopped.failureReason).toBe('draft_target_refresh_exhausted');
+        const failed = (await repos.runs.findLatestOpenRunStep({ runId: stopped.id, step: 'failed' }))!;
+        const head = await f.gitPort.readCandidate(f.input);
+        await host.reopenFailedRun({ runId: stopped.id, expectedFailedOccurrenceId: failed.id,
+          reDispatchStep: 'implementation.integrate',
+          runStep: { phase: 'implementation', step: 'implementation.integrate', role: 'none', startedAt: clock(), endedAt: null, durationMs: null },
+          destinationCheckpointResult: { draftEpochReset: true, draftSource: head } }, scope.tenant);
+        await dispatch('implementation.verify');
+        await dispatch('implementation.testing_guide');
+        await dispatch('implementation.human_review');
+        expect((await repos.pullRequests.findByRun(scope.runId))?.id).toBe(draft.id);
+        expect(await marker()).toBeNull();
+        expect(createCalls).toBe(1);
+        restart();
+        await f.commit(f.target, 'new-epoch.txt', 'change after successful Resume');
+        await git(f.target, 'push', 'origin', 'main');
+        await host.refreshRunPullRequest(scope);
+        expect((await repos.runs.findById(scope.runId))?.currentStep).toBe('implementation.integrate');
+        return;
+      }
+
+      reportedHead = a;
+      namedResult = 'success';
+      await host.refreshRunPullRequest(scope);
+      expect((await review())?.ci).toMatchObject({ state: 'unavailable', checkedSha: b });
+      namedResult = 'failure';
+      await host.detectMerges(scope.tenant, true);
+      expect(await lanes.active(scope.runId)).toBeNull();
+      reportedHead = undefined;
+
+      namedResult = 'failure';
+      await repos.projects.update(scope.tenant, project.id, { repairCheckNames: ['Other'] });
+      await host.detectMerges(scope.tenant, true);
+      expect((await review())?.ci?.repair).toBe('excluded');
+      expect(await lanes.active(scope.runId)).toBeNull();
+      await repos.projects.update(scope.tenant, project.id, { repairCheckNames: null });
+      expect(await lanes.active(scope.runId)).toBeNull();
+      await host.refreshRunPullRequest(scope);
+      expect(await lanes.active(scope.runId)).toBeNull();
+      expect((await review())?.ci).toMatchObject({ state: 'failed', checkedSha: b });
+      const staleStarted = new Promise<void>(resolve => { readStarted = resolve; });
+      let releaseStale!: () => void;
+      holdObservation = new Promise<void>(resolve => { releaseStale = resolve; });
+      const stale = host.refreshRunPullRequest(scope);
+      await staleStarted;
+      // Batch is the only path that can admit repair; dispatch executes the existing lane.
+      await host.detectMerges(scope.tenant, true);
+      await vi.waitFor(async () => expect((await repos.runs.findById(scope.runId))?.currentStep).not.toBe('implementation.human_review'));
+      for (const next of ['repair', 'implementation.integrate', 'implementation.verify', 'implementation.testing_guide', 'implementation.human_review']) {
+        const current = (await repos.runs.findById(scope.runId))!.currentStep;
+        if (current === 'implementation.human_review') break;
+        const result = await host.dispatch(scope);
+        expect(result.run.currentStep).not.toBe('failed');
+        // With auto-dispatch off, each call takes the next retained occurrence.
+        if (result.run.currentStep !== next) expect(result.run.currentStep).toBe('implementation.human_review');
+      }
+      const c = (await review())!.candidateSha;
+      expect(c).not.toBe(b);
+      releaseStale();
+      await stale;
+      expect((await review())?.ci).toBeUndefined();
+      expect(await marker()).toBeNull();
+      const sqlite = asInternalSqliteDatabase(database).client;
+      expect(sqlite.prepare('SELECT count(*) FROM repair_pr_observations WHERE ci_lifetime_ordinal IS NOT NULL').pluck().get()).toBe(1);
+
+      restart();
+      namedResult = 'success';
+      await expect(approve(b)).rejects.toMatchObject({ details: { code: 'draft_review_changed' } });
+      expect((await approve(c)).run.currentStep).toBe('pr.integrate');
+      // Toggling off after approval does not revoke it.
+      await repos.projects.update(scope.tenant, project.id, { earlyDraftPullRequest: null });
+      await dispatch('pr.verify');
+      await dispatch('pr.finalize');
+      await dispatch('pr.open');
+      await dispatch('pr.human_review');
+      expect(await marker()).toBe(c);
+      expect(await repos.pullRequests.findByRun(scope.runId)).toMatchObject({ id: draft.id, number: 42, publicationStage: 'ready' });
+      expect([createCalls, pushes, readyCalls]).toEqual([1, 3, 1]);
+    } finally {
+      database.close();
+    }
+  }), 60_000);
+});
 
 describe('publication Git', () => {
   it('materializes the pinned tree and diff instead of reading mutable worktree files or links', async () => fixture(async f => {

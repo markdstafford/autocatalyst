@@ -66,6 +66,38 @@ const createRequest: CreateProjectRequest = {
   hostRepository: { provider: 'github', owner: 'example', name: 'repo' }
 };
 
+describe('early draft project policy', () => {
+  const credential = secHandle('draft');
+  const setting = { provider: 'github', credentialRef: { id: credential, purpose: 'code_host' as const } };
+  const policy = { requiredCheckNames: ['Tests'] };
+
+  it('rejects a GitHub-looking binding that would send committed code to a different remote', async () => {
+    for (const repoUrl of ['https://mirror.example/repo', 'https://github.com/example/another']) {
+      const repository = makeRepository();
+      await expect(createProject(repository, makeSecretExistence(), { principal: humanPrincipal, request: {
+        ...createRequest, repoUrl, codeHostSetting: setting, earlyDraftPullRequest: policy
+      } })).rejects.toMatchObject({ code: 'invalid_early_draft_binding' });
+      expect(repository.create).not.toHaveBeenCalled();
+    }
+  });
+
+  it('validates the unchanged credential on opt-in but preserves omission and explicit clearing', async () => {
+    const repository = makeRepository({ findById: vi.fn(async () => makeProject({ codeHostSetting: setting })) as ProjectRepository['findById'] });
+    const principal = humanPrincipal;
+    const id = 'proj_1';
+    const absent = makeSecretExistence({ known: [] });
+    await expect(updateProject(repository, absent, { principal, id, request: { earlyDraftPullRequest: policy } }))
+      .rejects.toMatchObject({ code: 'unknown_credential_reference' });
+    expect(repository.update).not.toHaveBeenCalled();
+    await updateProject(repository, makeSecretExistence(), { principal, id, request: { earlyDraftPullRequest: policy } });
+    expect(repository.update).toHaveBeenLastCalledWith('tenant_1', id, { earlyDraftPullRequest: policy });
+    await updateProject(repository, absent, { principal, id, request: { displayName: 'Renamed' } });
+    expect(repository.update).toHaveBeenLastCalledWith('tenant_1', id, { displayName: 'Renamed' });
+    await updateProject(repository, absent, { principal, id, request: { earlyDraftPullRequest: null } });
+    expect(repository.update).toHaveBeenLastCalledWith('tenant_1', id, { earlyDraftPullRequest: null });
+  });
+});
+
 describe('createProject', () => {
   it('rejects model principals with a forbidden error', async () => {
     const repository = makeRepository();

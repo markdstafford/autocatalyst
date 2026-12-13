@@ -1,4 +1,6 @@
-import type { RequiredCheckEvidence } from '@autocatalyst/core';
+import type { CodeHostCiObservation, RequiredCheckEvidence } from '@autocatalyst/core';
+
+type DraftCheck = NonNullable<CodeHostCiObservation['draftChecks']>[number];
 
 const maxPages = 20;
 const maxEvidence = 20;
@@ -75,11 +77,11 @@ const checkStatuses = new Set(['COMPLETED', 'IN_PROGRESS', 'QUEUED', 'PENDING', 
 const conclusions = new Set(['ACTION_REQUIRED', 'CANCELLED', 'FAILURE', 'NEUTRAL', 'SKIPPED', 'STALE', 'STARTUP_FAILURE', 'SUCCESS', 'TIMED_OUT']);
 const statusStates = new Set(['SUCCESS', 'PENDING', 'EXPECTED', 'FAILURE', 'ERROR']);
 
-function parseCheck(raw: unknown, jobLookup: boolean): Check {
+function parseCheck(raw: unknown, jobLookup: boolean, draft: boolean): Check {
   const node = object(raw);
   const id = boundedString(node['id']);
   if (!/^[a-zA-Z0-9_+=/-]{1,180}$/u.test(id)) throw new Error('ci_id_invalid');
-  const required = node['isRequired'];
+  const required = draft ? false : node['isRequired'];
   if (typeof required !== 'boolean') throw new Error('ci_requiredness_unavailable');
   if (node['__typename'] === 'StatusContext') {
     const name = checkName(node['context']);
@@ -114,13 +116,14 @@ function parseCheck(raw: unknown, jobLookup: boolean): Check {
 
 interface CheckReadInput {
   owner: string; name: string; oid: string; number: number;
-  allChecks?: true; checkNames?: readonly string[]; jobLookup?: true;
+  allChecks?: true; checkNames?: readonly string[]; draftCheckNames?: readonly string[]; jobLookup?: true;
   read: (args: readonly string[], jobLookup: boolean) => Promise<string>;
 }
 
 interface CheckReadResult {
   failures: readonly RequiredCheckEvidence[];
   requiredPending: boolean;
+  draftChecks?: readonly DraftCheck[];
   lookups?: ReadonlyMap<string, ActionsCheckLookup>;
 }
 
@@ -129,6 +132,17 @@ function lookupFieldsRejected(errors: unknown): boolean {
     const extension = error?.extensions;
     return extension?.code === 'undefinedField' && extension.fieldName === 'databaseId' &&
       (extension.typeName === 'CheckRun' || extension.typeName === 'WorkflowRun');
+  });
+}
+
+function draftChecks(names: readonly string[], checks: readonly Check[]): DraftCheck[] {
+  return names.map(name => {
+    const outcomes = [...new Set(checks.filter(check => check.name === name).map(check => check.value.toLowerCase()))].sort();
+    const state = outcomes.length === 0 ? 'missing'
+      : outcomes.some(value => !['success', 'pending', 'expected'].includes(value)) ? 'non_success'
+      : outcomes.some(value => value !== 'success') ? 'pending' : 'success';
+    // Values have already been validated against the provider outcome allowlists.
+    return { name, state, outcomes: outcomes as DraftCheck['outcomes'] };
   });
 }
 
@@ -147,6 +161,9 @@ export async function readGitHubRequiredChecks(input: CheckReadInput): Promise<C
 async function readPages(input: CheckReadInput, jobLookup: boolean): Promise<CheckReadResult> {
   const filter = input.checkNames && new Set(input.checkNames);
   const included = (check: Check) => (input.allChecks || check.required) && (!filter || filter.has(check.name));
+  const draft = input.draftCheckNames !== undefined;
+  const document = jobLookup ? jobLookupQuery : query;
+  const checksQuery = draft ? document.replace(', $number: Int!', '').replaceAll(' isRequired(pullRequestNumber: $number)', '') : document;
   const effective = new Map<string, Check>();
   const seen = new Set<string>();
   const uncertainScopes = new Map<string, string>();
@@ -155,9 +172,9 @@ async function readPages(input: CheckReadInput, jobLookup: boolean): Promise<Che
   let count: number | undefined;
   for (let page = 0; page < maxPages; page++) {
     const output: unknown = JSON.parse(await input.read([
-      'api', 'graphql', '-f', `query=${jobLookup ? jobLookupQuery : query}`,
+      'api', 'graphql', '-f', `query=${checksQuery}`,
       '-f', `owner=${input.owner}`, '-f', `name=${input.name}`,
-      '-f', `oid=${input.oid}`, '-F', `number=${input.number}`,
+      '-f', `oid=${input.oid}`, ...(!draft ? ['-F', `number=${input.number}`] : []),
       ...(after !== undefined ? ['-f', `after=${after}`] : [])
     ], jobLookup));
     const response = object(output);
@@ -165,7 +182,8 @@ async function readPages(input: CheckReadInput, jobLookup: boolean): Promise<Che
     if (response['errors'] !== undefined) throw new Error('ci_response_partial');
     const commit = object(object(object(response['data'])['repository'])['object']);
     if (commit['oid'] !== input.oid) throw new Error('ci_head_changed');
-    if (commit['statusCheckRollup'] === null && page === 0) return { failures: [], requiredPending: false };
+    if (commit['statusCheckRollup'] === null && page === 0) return { failures: [], requiredPending: false,
+      ...(input.draftCheckNames ? { draftChecks: draftChecks(input.draftCheckNames, []) } : {}) };
     const contexts = object(object(commit['statusCheckRollup'])['contexts']);
     const total = contexts['totalCount'];
     if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0 || total > maxPages * 100 ||
@@ -174,10 +192,10 @@ async function readPages(input: CheckReadInput, jobLookup: boolean): Promise<Che
     const nodes = contexts['nodes'];
     if (!Array.isArray(nodes) || nodes.length > 100) throw new Error('ci_response_partial');
     for (const raw of nodes) {
-      const check = parseCheck(raw, jobLookup);
+      const check = parseCheck(raw, jobLookup, draft);
       if (seen.has(check.id)) throw new Error('ci_page_changed');
       seen.add(check.id);
-      if (check.incompleteGrouping !== undefined && included(check)) {
+      if (check.incompleteGrouping !== undefined && (included(check) || input.draftCheckNames?.includes(check.name))) {
         const known = uncertainScopes.get(check.incompleteGrouping);
         if (known !== undefined && known !== check.key) throw new Error('ci_rerun_ambiguous');
         uncertainScopes.set(check.incompleteGrouping, check.key);
@@ -207,6 +225,7 @@ async function readPages(input: CheckReadInput, jobLookup: boolean): Promise<Che
         check.lookup && selectedIds.has(check.id) ? [[check.id, check.lookup] as const] : []));
       return {
         failures: selected,
+        ...(input.draftCheckNames ? { draftChecks: draftChecks(input.draftCheckNames, [...effective.values()]) } : {}),
         ...(lookups.size > 0 ? { lookups } : {}),
         requiredPending: [...effective.values()].some(check => check.required && (check.value === 'PENDING' || check.value === 'EXPECTED'))
       };

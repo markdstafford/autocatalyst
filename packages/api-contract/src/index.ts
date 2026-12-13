@@ -136,6 +136,7 @@ export * from './artifact.js';
 export * from './feedback.js';
 export * from './publication.js';
 export * from './pull-request.js';
+export * from './draft-review.js';
 export * from './run-step.js';
 export * from './run-events.js';
 export * from './session.js';

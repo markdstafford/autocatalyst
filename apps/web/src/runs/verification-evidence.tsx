@@ -4,6 +4,7 @@ import { ControlPlaneClientError } from '@autocatalyst/sdk';
 
 export type ReadVerificationLog = (stepId: string, commandIndex: number, phase: 'setup' | 'check') => Promise<Blob>;
 export const verificationStepLabels: Readonly<Record<string, string>> = {
+  'implementation.draft_open': 'Open draft pull request',
   'implementation.integrate_before_build': 'Integrate target · Before build',
   'implementation.integrate': 'Integrate target · After build',
   'implementation.verify': 'Verify project · After build',

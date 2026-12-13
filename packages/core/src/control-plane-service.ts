@@ -1,4 +1,5 @@
 import { publicBuildCheckpoint } from './implementation-summary.js';
+import { checkpointFields, draftActivity, draftReview, latestDraftOperation, publicDraftCheckpoint } from './early-draft.js';
 import { docsDigest, docsGateSchema, docsProducerSchema, type DocsStore } from './docs-review.js';
 import { runDocDiffProposalPath, runDocDiffProposalSchema, type RunDocDiffProposal } from '@autocatalyst/api-contract';
 import type { RunTestResultsResponse, SaveTestingGuideResultsRequest, TestingGuide, TestingGuideResults } from '@autocatalyst/api-contract';
@@ -820,9 +821,11 @@ export class DefaultControlPlaneService implements ControlPlaneService {
               ? { ...phase, status: 'canceled' as const, termination: 'canceled' as const } : phase)
           } : {}) } : activity] };
       }
+      const draft = draftReview(step);
+      const activity = draftActivity(step);
       const ref = verificationReference(step);
       const confirmedHead = fullGitSha.safeParse((step.checkpointResult as { confirmedHeadSha?: unknown } | null)?.confirmedHeadSha);
-      return { ...step, ...(confirmedHead.success ? { confirmedHeadSha: confirmedHead.data } : {}), checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(step.checkpointResult)), ...(ref ? { verificationStepId: ref } : {}) };
+      return { ...step, ...(draft ? { draftReview: draft } : {}), ...(activity ? { draftActivity: activity } : {}), ...(confirmedHead.success ? { confirmedHeadSha: confirmedHead.data } : {}), checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(step.checkpointResult))), ...(ref ? { verificationStepId: ref } : {}) };
     }) };
   }
 
@@ -1765,7 +1768,16 @@ export class DefaultControlPlaneService implements ControlPlaneService {
     const handoff = repairHandoff(stoppedStep);
     const slot = verificationSlot(stoppedStep.step);
     const stoppedPhase = getRunStepDefinition(stoppedStep.step)?.phase ?? null;
-    const publication = stoppedPhase === 'pr' ? await this.#pullRequests.findByRun(run.id) : null;
+    const recordedPr = stoppedPhase === 'pr' || run.earlyDraftPullRequest ? await this.#pullRequests.findByRun(run.id) : null;
+    const publication = stoppedPhase === 'pr' ? recordedPr : null;
+    const draftStopped = Boolean(run.earlyDraftPullRequest && run.failureReason?.startsWith('draft_'));
+    const draftCustody = recordedPr?.publicationStage === 'draft' || latestDraftOperation(steps, 'create', run) !== undefined;
+    if (input.request.mode === 'start_over' && (draftStopped || draftCustody)) {
+      throw new ControlPlaneServiceError('conflict', 'Use Resume to preserve draft publication custody, or cancel the run.');
+    }
+    if (draftStopped && input.principal.kind !== 'human') {
+      throw new ControlPlaneServiceError('forbidden', 'Only a human operator may resume a stopped draft.');
+    }
     const stoppedVerification = verificationCheckpoint(stoppedStep);
     const rework = input.request.mode !== 'start_over' ? verificationRecovery(steps, stoppedStep) : undefined;
     const continuing = rework?.recovery;
@@ -1851,13 +1863,14 @@ export class DefaultControlPlaneService implements ControlPlaneService {
     try {
       plan = resolveRecoveryPlan({
         stoppedStep,
+        ...(draftStopped ? { draftStopped } : {}),
         ...(continuing ? { continuingVerificationRecovery: true } : {}),
         ...(publication ? { existingPublication: true } : {}),
         ...(expectedPublication ? { hasPublicationLineage: true } : {}),
         ...(reconcilePublicationPush ? { reconcilePublicationPush } : {}),
         ...(run.failureReason != null ? { failureReason: run.failureReason } : {}),
         ...(input.request.mode !== undefined ? { explicitMode: input.request.mode } :
-          stoppedStep.step === 'spec.author' && recoverableSelectedSpecCheckpoint(stoppedStep.checkpointResult)
+          draftCustody || stoppedStep.step === 'spec.author' && recoverableSelectedSpecCheckpoint(stoppedStep.checkpointResult)
             ? { explicitMode: 'resume' } : {}),
         hasCommittedCheckpoints
       });
@@ -1906,7 +1919,14 @@ export class DefaultControlPlaneService implements ControlPlaneService {
         reDispatchStep: plan.reDispatchStep,
         ...(failedOccurrence ? { expectedFailedOccurrenceId: failedOccurrence.id } : {}),
         runStep: buildEntryRunStep(reDispatchDefinition, startedAt),
-        ...(plan.mode === 'resume' && plan.reDispatchStep === 'pr.integrate' && partialPublication?.kind === 'docs_verification_upgrade'
+        ...(draftStopped && plan.reDispatchStep === 'implementation.integrate'
+          ? { destinationCheckpointResult: {
+              draftSource: checkpointFields(stoppedStep.checkpointResult)['draftSource'] ?? null,
+              ...(run.failureReason === 'draft_target_refresh_exhausted' ? { draftEpochReset: true } : {})
+            } }
+          : draftStopped && (plan.reDispatchStep === 'implementation.draft_open' || plan.reDispatchStep === 'pr.open')
+          ? { destinationCheckpointResult: stoppedStep.checkpointResult }
+          : plan.mode === 'resume' && plan.reDispatchStep === 'pr.integrate' && partialPublication?.kind === 'docs_verification_upgrade'
           ? { destinationCheckpointResult: stoppedVerification!.publicationInput as import('@autocatalyst/api-contract').JsonValue } :
           plan.mode === 'resume' && plan.reDispatchStep === 'pr.integrate' &&
             (expectedPublication || carriedRecovery || storedDocs.success || publicationRecoveryStep(stoppedStep, run.failureReason ?? undefined))

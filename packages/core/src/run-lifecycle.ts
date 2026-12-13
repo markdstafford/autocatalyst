@@ -1,5 +1,6 @@
+import type { DraftPullRequestTransition } from './domain-repositories.js';
 import type { DocsTransition } from './docs-review.js';
-import type { CreateRunInput, JsonValue, NonModelPrincipal, Run, RunStep, TestingGuideResult, TrackedIssue } from '@autocatalyst/api-contract';
+import type { CreateRunInput, DraftReview, JsonValue, NonModelPrincipal, Run, RunStep, TestingGuideResult, TrackedIssue } from '@autocatalyst/api-contract';
 
 import { RunTransitionConflictError, type LifecycleRunStepInput, type TestingGuidePassDecision, type RunRepository } from './domain-repositories.js';
 import { deriveRunTerminal, getRunStepDefinition, type RunStepDefinition } from './run-step-catalog.js';
@@ -46,6 +47,7 @@ export interface StartRunLifecycleInput {
     readonly tenant: string;
     readonly workKind: string;
     readonly trackedIssue?: TrackedIssue;
+    readonly earlyDraftPullRequest?: Run['earlyDraftPullRequest'];
     readonly testingGuideResult?: TestingGuideResult;
   };
   readonly clock?: () => string;
@@ -64,6 +66,10 @@ export interface ApplyRunDirectiveInput {
   readonly destinationCheckpointResult?: JsonValue;
   readonly reason?: string;
   readonly refreshPublication?: true;
+  readonly openDraft?: true;
+  readonly draftPullRequest?: DraftPullRequestTransition;
+  readonly expectedDraftReview?: DraftReview;
+  readonly refreshDraftReview?: true;
   readonly verifyPublicationRefresh?: true;
   readonly reopenVerifiedDocs?: true;
   readonly publicationProvenance?: { readonly pullRequestId: string; readonly headSha: string; readonly expectedHeadSha?: string };
@@ -120,6 +126,7 @@ export async function startRunLifecycle(input: StartRunLifecycleInput): Promise<
     workKind: input.run.workKind,
     currentStep: step.id,
     terminal: deriveRunTerminal(step.id),
+    ...(input.run.earlyDraftPullRequest ? { earlyDraftPullRequest: input.run.earlyDraftPullRequest } : {}),
     ...(input.run.trackedIssue === undefined ? {} : { trackedIssue: input.run.trackedIssue }),
     ...(input.run.testingGuideResult === undefined ? {} : { testingGuideResult: input.run.testingGuideResult })
   };
@@ -147,7 +154,11 @@ export async function applyRunDirective(input: ApplyRunDirectiveInput): Promise<
   const workflow = await requireRunWorkflow({ kind: 'existing_run', run: existing },
     input.workflowResolver ?? createPinnedRunWorkflowResolver(input.runs, false));
   const transition: TransitionResult =
-    input.reopenVerifiedDocs && existing.currentStep === 'pr.verify' && input.directive === 'advance' &&
+    input.openDraft && existing.currentStep === 'implementation.build' && input.directive === 'advance'
+      ? { ok: true, workflowId: workflow.id, from: existing.currentStep, directive: 'advance', to: 'implementation.draft_open' }
+      : input.refreshDraftReview && input.directive === 'revise' && (existing.currentStep === 'implementation.human_review' || existing.currentStep === 'pr.finalize')
+      ? { ok: true, workflowId: workflow.id, from: existing.currentStep, directive: 'revise', to: 'implementation.integrate' }
+      : input.reopenVerifiedDocs && existing.currentStep === 'pr.verify' && input.directive === 'advance' &&
       workflow.steps.includes('docs.human_review')
       ? { ok: true, workflowId: workflow.id, from: 'pr.verify', directive: 'advance', to: 'docs.human_review' }
       : input.refreshPublication && (existing.currentStep === 'pr.open' || existing.currentStep === 'pr.finalize') && input.directive === 'revise' &&
@@ -175,6 +186,8 @@ export async function applyRunDirective(input: ApplyRunDirectiveInput): Promise<
         : sourceRunStep !== null ? { sourceRunStepId: sourceRunStep.id } : {}),
       ...(input.docsTransition === undefined ? {} : { docsTransition: input.docsTransition }),
       ...(input.testingGuideDecision !== undefined ? { testingGuideDecision: input.testingGuideDecision } : {}),
+      ...(input.expectedDraftReview ? { expectedDraftReview: input.expectedDraftReview } : {}),
+      ...(input.draftPullRequest ? { draftPullRequest: input.draftPullRequest } : {}),
       ...(input.publicationProvenance !== undefined ? { publicationProvenance: input.publicationProvenance } : {}),
       ...(input.checkpointResult !== undefined ? { checkpointResult: input.checkpointResult } : {}),
       ...(input.destinationCheckpointResult !== undefined ? { destinationCheckpointResult: input.destinationCheckpointResult } : {}),

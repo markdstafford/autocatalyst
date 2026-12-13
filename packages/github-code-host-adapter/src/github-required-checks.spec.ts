@@ -11,6 +11,51 @@ const check = (id: string, app: string, status: string, date: string | null, req
   startedAt: date, checkSuite: { id: `suite_${app}`, app: { id: app } }, isRequired: required
 });
 
+describe('exact draft checks', () => {
+  it('requires explicit success for every name and every distinct effective result', async () => {
+    const status = (context: string, state: string, id: string) => ({
+      __typename: 'StatusContext', id, context, state, createdAt: now
+    });
+    const read = (nodes: unknown[]) => readGitHubRequiredChecks({
+      owner: 'test', name: 'repo', oid, number: 7, allChecks: true, draftCheckNames: ['Tests', 'lint'],
+      read: async args => {
+        expect(args).toContain(`oid=${oid}`);
+        expect(args.join(' ')).not.toContain('isRequired(');
+        return page(nodes, nodes.length);
+      }
+    });
+    const success = { ...check('pass', 'app', 'COMPLETED', now), conclusion: 'SUCCESS' };
+    expect((await read([])).draftChecks).toEqual([
+      { name: 'Tests', state: 'missing', outcomes: [] }, { name: 'lint', state: 'missing', outcomes: [] }
+    ]);
+    expect((await read([success, status('lint', 'SUCCESS', 'lint')])).draftChecks?.map(check => check.state)).toEqual(['success', 'success']);
+    for (const conclusion of ['NEUTRAL', 'SKIPPED', 'FAILURE']) {
+      const concurrent = { ...check('other', 'other_app', 'COMPLETED', now), conclusion };
+      expect((await read([success, concurrent, status('lint', 'PENDING', 'lint')])).draftChecks?.map(check => check.state))
+        .toEqual(['non_success', 'pending']);
+    }
+    await expect(readGitHubRequiredChecks({ owner: 'test', name: 'repo', oid, number: 7, draftCheckNames: ['Tests'],
+      read: async () => page([success], 2) })).rejects.toThrow('ci_response_partial');
+  });
+
+  it('does not certify checks if the draft is promoted during the read', async () => {
+    let views = 0;
+    const adapter = createGitHubCodeHostAdapter({ git: { pushBranch: vi.fn() }, executeGh: async ({ args }) => {
+      if (args[0] === 'api') return { stdout: page([{ ...check('pass', 'app', 'COMPLETED', now), conclusion: 'SUCCESS' }], 1), truncated: false };
+      return { truncated: false, stdout: JSON.stringify({
+        number: 7, url: 'https://github.com/test/repo/pull/7', state: 'OPEN', isDraft: ++views === 1,
+        headRefName: 'feature/run', headRefOid: oid, baseRefName: 'main',
+        headRepository: { name: 'repo' }, headRepositoryOwner: { login: 'test' }
+      }) };
+    } });
+    const read = await adapter.observeCi!({ target: { provider: 'github', owner: 'test', name: 'repo' },
+      credential: { token: 'fixture' }, number: 7, deadlineMs: Date.now() + 10000, draftCheckNames: ['Tests'], allChecks: true });
+    expect(read.facts.draft).toBe(false);
+    expect(read.draftChecks).toBeUndefined();
+    expect(read.failures).toBeNull();
+  });
+});
+
 describe('observation-bound Actions job logs', () => {
   const repo = 'test/repo';
   const facts = { url: `https://github.com/${repo}/pull/7`, number: 7, state: 'OPEN', headRefName: 'feature/run',

@@ -3,6 +3,15 @@ import { z } from 'zod';
 import { runSchema } from './run.js';
 import { nonModelPrincipalSchema, requireTenantMatchesOwner } from './domain-value-objects.js';
 
+import { verificationShaSchema } from './verification-activity.js';
+
+export const draftPullRequestBindingSchema = z.object({
+  repository: z.string().min(1),
+  base: z.string().min(1),
+  headSha: verificationShaSchema
+}).strict();
+export type DraftPullRequestBinding = z.infer<typeof draftPullRequestBindingSchema>;
+
 export const pullRequestStateSchema = z.enum(['open', 'merged', 'closed']);
 
 export const pullRequestSchema = z.object({
@@ -15,6 +24,8 @@ export const pullRequestSchema = z.object({
   url: z.string().url(),
   state: pullRequestStateSchema,
   branch: z.string().min(1),
+  publicationStage: z.enum(['draft', 'ready']).optional(),
+  draft: draftPullRequestBindingSchema.optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime()
 }).strict().superRefine(requireTenantMatchesOwner);
@@ -27,7 +38,8 @@ export const createPullRequestInputSchema = z.object({
   number: z.number().int().min(1),
   url: z.string().url(),
   state: pullRequestStateSchema,
-  branch: z.string().min(1)
+  branch: z.string().min(1),
+  draft: draftPullRequestBindingSchema.optional()
 }).strict().superRefine(requireTenantMatchesOwner);
 
 export const runPullRequestPath = '/v1/runs/:id/pull-request' as const;

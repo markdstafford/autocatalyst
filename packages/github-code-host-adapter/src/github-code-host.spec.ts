@@ -82,6 +82,38 @@ const prClosedWithMergedAtJson = JSON.stringify({
 const PR_URL = 'https://github.com/myorg/myrepo/pull/73';
 
 describe('GitHubCodeHostAdapter.create', () => {
+  it('uses the host-pushed draft branch, and requests ready on that PR without repushing', async () => {
+    const git = makeGit();
+    const { fn, calls } = makeFakeExecuteGh({ responses: [
+      { stdout: PR_URL, truncated: false },
+      { stdout: JSON.stringify({ ...JSON.parse(prOpenJson), isDraft: true }), truncated: false },
+      { stdout: '', truncated: false }
+    ] });
+    const adapter = createGitHubCodeHostAdapter({ git, executeGh: fn });
+    const input = { target: makeTarget(), credential: makeCredential(), workspaceRepoRoot: '/fixture',
+      branch: 'run/abc', baseBranch: 'main', draft: true as const, content: { title: 'Draft', body: 'Pending verification.' } };
+    await expect(adapter.create(input)).rejects.toMatchObject({ code: 'unsafe_provider_error' });
+    const draft = await adapter.create({ ...input, branchAlreadyPushed: true });
+    expect(draft).toMatchObject({ draft: true, number: 73 });
+    await adapter.ready?.({ target: input.target, credential: input.credential, number: draft.number });
+    expect(calls[0]?.args).toContain('--draft');
+    expect(calls[2]?.args).toEqual(['pr', 'ready', '73', '--repo', 'myorg/myrepo']);
+    expect(git.pushBranch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['gh_draft_not_supported', 'draft_create_not_supported'],
+    ['gh_draft_rejected', 'draft_create_rejected'],
+    ['gh_timeout', 'provider_unavailable']
+  ] as const)('preserves the bounded %s classification', async (failure, code) => {
+    const adapter = createGitHubCodeHostAdapter({ git: makeGit(), executeGh: async input => {
+      expect(input.responseMode).toBe('draft_create');
+      throw new GhExecError(failure, 'raw response must not escape');
+    } });
+    await expect(adapter.create({ target: makeTarget(), credential: makeCredential(), workspaceRepoRoot: '/fixture',
+      branch: 'run/abc', baseBranch: 'main', draft: true, branchAlreadyPushed: true, content: { title: 'Draft', body: '' }
+    })).rejects.toMatchObject({ code });
+  });
   it('pushes the branch, calls gh pr create (no --json) then gh pr view, and maps OPEN → open', async () => {
     const { fn, calls } = makeFakeExecuteGh({
       responses: [

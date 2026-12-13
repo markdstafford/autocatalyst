@@ -1,10 +1,12 @@
 import { verificationCheckpoint, verificationSatisfied } from './run-verification.js';
 import { docsPublicationSchema } from './docs-review.js';
 import { randomUUID } from 'node:crypto';
+import { checkpointFields, draftReview, latestDraftOperation, runDraftOperation } from './early-draft.js';
 
 import type { ClientRunEvent, JsonValue, NonModelPrincipal, PullRequest, Run, RunStep } from '@autocatalyst/api-contract';
 
 import type {
+  DraftPullRequestTransition,
   ConversationRepository,
   ProjectRepository,
   PullRequestRepository,
@@ -27,8 +29,8 @@ import {
 import type { ApplyOrchestratedDirectiveInput, OrchestratedRunResult } from './orchestrator.js';
 import type { RunWorkspaceGitPort } from './run-workspace-git.js';
 import {
-  findPublicationReceipt, fullGitSha, initialPullRequestBase, publicationAttestation, publicationEpoch, publicationRefreshLimit,
-  resolvePublicationBinding, type PublicationGitPort, type PublicationPushReceipt, type PublicationWorkspace
+  findPublicationReceipt, fullGitSha, initialPullRequestBase, matchesEarlyDraftRemote, publicationAttestation, publicationEpoch, publicationRefreshLimit,
+  resolvePublicationBinding, resolvePublicationProject, type PublicationGitPort, type PublicationPushReceipt, type PublicationWorkspace
 } from './pr-publication.js';
 
 // --- Error type ---
@@ -95,6 +97,7 @@ export interface PullRequestOpenHandlerDependencies {
   readonly repairPreparePush?: (intent: Parameters<import('./repair-lane.js').RepairLaneStore['preparePublication']>[1]) => Promise<boolean>;
   readonly repairRecordReceipt?: (receipt: PublicationPushReceipt, checkpoint: JsonValue) => Promise<void>;
   readonly repairTerminal?: (state: 'merged' | 'closed') => Promise<OrchestratedRunResult>;
+  readonly draftAwaitConfirmation?: () => Promise<OrchestratedRunResult>;
   readonly repairAwaitConfirmation?: (receipt: PublicationPushReceipt) => Promise<OrchestratedRunResult>;
   readonly repairBinding?: import('./repair-lane.js').RepairEvidence['pr'];
   readonly publicationRemoteOverride?: string;
@@ -307,6 +310,9 @@ export async function handlePullRequestOpen(
 
   // 3. Idempotency: if a local PR is already recorded, refresh state from the provider.
   const existingPullRequest = await deps.pullRequests.findByRun(runId);
+  if (deps.publicationGit === undefined && existingPullRequest?.publicationStage === 'draft') {
+    throw new PullRequestOpenHandlerError('invalid_step', 'Draft publication requires a guarded workspace.');
+  }
   if (deps.publicationGit === undefined && existingPullRequest !== null && existingPullRequest.state === 'open') {
     let providerFacts: CodeHostPullRequestFacts | null = null;
     try {
@@ -363,6 +369,12 @@ export async function handlePullRequestOpen(
 
   // 5. Load pr.finalize checkpoint and implementation cumulative summary.
   const runSteps = await deps.runSteps.listByRun(runId);
+  if (existingPullRequest === null && run.earlyDraftPullRequest &&
+      runSteps.some(step => step.step === 'implementation.draft_open' &&
+        (checkpointFields(step.checkpointResult)['kind'] === 'draft_opened' ||
+        checkpointFields(step.checkpointResult)['draftOperation'] !== undefined))) {
+    return deps.applyDirective({ runId, tenant, directive: 'fail', origin: 'system', reason: 'draft_binding_changed' });
+  }
   const finalizeStep = [...runSteps]
     .sort((a, b) => b.occurrence.index - a.occurrence.index)
     .find((s) => s.step === 'pr.finalize');
@@ -378,7 +390,7 @@ export async function handlePullRequestOpen(
     : undefined;
   const liveOpen = runSteps.find(step => step.step === 'pr.open' && step.endedAt === null);
   const openCheckpoint = liveOpen?.checkpointResult as { kind?: string; docsPublication?: unknown } | null;
-  const docsBinding = docsPublicationSchema.safeParse(openCheckpoint?.kind === 'publication_pushed'
+  const docsBinding = docsPublicationSchema.safeParse((openCheckpoint?.kind === 'publication_pushed' || openCheckpoint?.kind === 'draft_publication')
     ? openCheckpoint.docsPublication : openCheckpoint);
   const returning = docsBinding.success ? docsBinding.data.pr : undefined;
   const priorReceipt = returning && guard ? runSteps.filter(step => step.step === 'pr.open' && step.endedAt !== null)
@@ -394,7 +406,12 @@ export async function handlePullRequestOpen(
       branch !== deps.repairBinding.branch || guard.workspace.repository.toLowerCase() !== deps.repairBinding.repository.toLowerCase())) {
     throw new PullRequestOpenHandlerError('invalid_step', 'Repair publication binding changed.');
   }
-  if (guard !== undefined) {
+  if (guard && existingPullRequest?.publicationStage === 'draft') {
+    const candidate = publicationAttestation(finalizeStep, guard.workspace);
+    if (returning || !existingPullRequest.draft || !candidate || !guard.verificationMatches(candidate)) {
+      return guard.stop('pr_publication_candidate_changed', 'attestation_missing', candidate, null);
+    }
+  } else if (guard !== undefined) {
     if (!returning && existingPullRequest !== null) {
       return updateRecordedPublication({
         run, runSteps, guard, pr: existingPullRequest, deps,
@@ -512,6 +529,78 @@ export async function handlePullRequestOpen(
     reconciledSummary: finalize.reconciledSummary,
     titleSubject: finalize.titleSubject
   });
+
+  if (existingPullRequest?.publicationStage === 'draft' && existingPullRequest.draft && guard && candidate) {
+    const pr = existingPullRequest;
+    const prior = latestDraftOperation(runSteps, 'promote', run);
+    const approval = [...runSteps].filter(row => row.step === 'implementation.human_review' && row.endedAt !== null)
+      .sort((a,b) => b.occurrence.index - a.occurrence.index)[0];
+    const review = draftReview(approval);
+    if (!review || checkpointFields(approval?.checkpointResult)['draftApproved'] !== true ||
+        review.pullRequestId !== pr.id || review.ci?.checkedSha !== review.candidateSha || review.ci?.state !== 'passed') {
+      return guard.stop('pr_publication_candidate_changed', 'attestation_missing', candidate, null);
+    }
+    const transport = await resolvePublicationBinding(run, deps);
+    if (!matchesEarlyDraftRemote(transport.target, transport.workspace.remote, deps.publicationRemoteOverride)) {
+      return deps.applyDirective({ runId, tenant, expectedStepId: guard.stepId, origin: 'system', directive: 'fail', reason: 'draft_binding_changed' });
+    }
+    const scope = { runId, tenant, expectedStepId: guard.stepId, origin: 'system' as const };
+    const write = (operation: NonNullable<typeof prior>) => ({
+      ...checkpointFields(guard.current.checkpointResult), kind: 'draft_publication', draftOperation: operation,
+      ...(docsBinding.success ? { docsPublication: docsBinding.data } : {})
+    });
+    const authorize = async () => {
+      const current = await deps.runs.findById(runId);
+      const step = await deps.runSteps.findById(guard.stepId);
+      const live = await resolvePublicationProject(run, deps).catch(() => null);
+      return current?.tenant === tenant && current.currentStep === 'pr.open' && !current.terminal &&
+        step?.endedAt === null && !!live &&
+        JSON.stringify(live.codeHostSetting) === JSON.stringify(transport.project.codeHostSetting) &&
+        JSON.stringify(live.hostRepository) === JSON.stringify(transport.project.hostRepository);
+    };
+    let journal = guard.current.checkpointResult;
+    const outcome = await runDraftOperation({ kind: 'promote', run, step: guard.current, binding: transport, git: guard.git,
+      port: codeHostPort, head: candidate.publishSha, target: candidate.targetSha, pr, prior, content, authorize,
+      save: async operation => {
+        const result = await commitResult(async () => ({ run, runStep: await deps.runSteps.updateCheckpoint({
+          runId, tenant, runStepId: guard.stepId, expectedOpen: true, expectedCheckpoint: journal, checkpointResult: write(operation)
+        }) }));
+        journal = result.runStep.checkpointResult;
+      }
+    });
+    if (outcome.kind === 'target_changed' && (!outcome.operation || outcome.confirmedHead) && !deps.repairBinding) {
+      const observed = await guard.git.readTarget(guard.workspace);
+      const synced = outcome.confirmedHead
+        ? { kind: 'sync' as const, id: pr.id, from: existingPullRequest.draft, headSha: candidate.publishSha } : undefined;
+      return observed ? guard.refresh(candidate, observed, undefined, undefined, synced) :
+        guard.stop('pr_target_verification_failed', 'target_unavailable', candidate, null);
+    }
+    if (outcome.kind === 'stopped' && outcome.code === 'draft_head_confirmation_pending') {
+      if (deps.draftAwaitConfirmation) return deps.draftAwaitConfirmation();
+      return commitResult(async () => ({ run, runStep: await deps.runSteps.findById(guard.stepId) ?? guard.current }));
+    }
+    if (outcome.kind === 'stopped' && outcome.terminal && deps.repairTerminal) return deps.repairTerminal(outcome.terminal);
+    return commitResult(async apply => {
+      if (outcome.kind !== 'confirmed') {
+        const reason = outcome.kind === 'target_changed' ? 'draft_target_changed' : outcome.code;
+        if (outcome.kind === 'stopped' && outcome.terminal) {
+          await deps.pullRequests.updateState({ runId, tenant, state: outcome.terminal, expectedState: 'open', updatedAt: deps.clock() });
+        }
+        return apply({ ...scope, directive: 'fail', reason, checkpointResult: {
+          ...(outcome.operation ? write(outcome.operation) : checkpointFields(guard.current.checkpointResult)),
+          code: reason, timestamp: deps.clock()
+        } });
+      }
+      if (!await authorize()) return apply({ ...scope, directive: 'fail', reason: 'draft_binding_changed' });
+      return apply({ ...scope, directive: 'advance',
+        draftPullRequest: { kind: 'promote', id: pr.id, from: existingPullRequest.draft!, headSha: candidate.publishSha },
+        destinationCheckpointResult: { confirmedHeadSha: candidate.publishSha,
+          ...(candidate.verificationStepId ? { verificationStepId: candidate.verificationStepId } : {}) },
+        checkpointResult: { kind: 'pull_request_open', draftOperationComplete: 'promote',
+          provider: pr.provider, number: pr.number, url: pr.url, branch: pr.branch, completedAt: deps.clock() }
+      });
+    });
+  }
 
   if (guard !== undefined && candidate !== null) {
     const currentTarget = await guard.git.readTarget(guard.workspace);
@@ -826,14 +915,15 @@ function makePublicationGuard(
   const current = steps.find(step => step.step === 'pr.open' && step.endedAt === null);
   if (current === undefined) throw new PullRequestOpenHandlerError('invalid_step', 'Missing current publication occurrence.');
   const checkpoint = current.checkpointResult as { kind?: string; docsPublication?: unknown; repair?: JsonValue; verificationStepId?: string } | null;
-  const docsBinding = docsPublicationSchema.safeParse(checkpoint?.kind === 'publication_pushed' ? checkpoint.docsPublication : checkpoint);
+  const docsBinding = docsPublicationSchema.safeParse((checkpoint?.kind === 'publication_pushed' || checkpoint?.kind === 'draft_publication') ? checkpoint.docsPublication : checkpoint);
   const finalize = [...steps].filter(step => step.step === 'pr.finalize' && step.endedAt !== null && step.occurrence.index < current.occurrence.index)
     .sort((a, b) => b.occurrence.index - a.occurrence.index)[0];
   const finalizationEvidence = finalize?.checkpointResult as { kind?: string; refreshSourceSha?: string } | null;
   const epoch = publicationEpoch(steps);
   const stop = (
     code: string, safeReason: string, candidate: ReturnType<typeof publicationAttestation>,
-    observedTargetSha: string | null, receipt: PublicationPushReceipt | null = null, priorPublication?: PriorPublication
+    observedTargetSha: string | null, receipt: PublicationPushReceipt | null = null, priorPublication?: PriorPublication,
+    synced?: DraftPullRequestTransition
   ) => deps.applyDirective({
     runId: run.id, tenant: run.tenant, expectedStepId: current.id, origin: 'system',
     ...(code === 'pr_publication_refreshed'
@@ -845,12 +935,14 @@ function makePublicationGuard(
                 refreshSourceSha: (candidate?.publishSha ?? finalizationEvidence?.refreshSourceSha)! }
             } : {}) }
       : { directive: 'fail', reason: code }),
+    ...(synced ? { draftPullRequest: synced } : {}),
     checkpointResult: {
       kind: 'publication_stop', code, safeReason, timestamp: deps.clock(), base: workspace.base,
       repository: workspace.repository, branch: workspace.branch, reviewedSha: candidate?.reviewedSha ?? null,
       targetSha: candidate?.targetSha ?? null, observedTargetSha, publishSha: candidate?.publishSha ?? null,
       refreshCount: epoch.count + (code === 'pr_publication_refreshed' ? 1 : 0),
       sourcePushed: epoch.sourcePushed || receipt !== null,
+      ...(synced ? { draftOperationComplete: 'promote' } : {}),
       ...(receipt !== null ? { receipt } : {}),
       ...(receipt !== null && priorPublication !== undefined ? { priorPublication } : {}),
       ...(docsBinding.success ? { docsGateStepId: docsBinding.data.gateStepId } : {})
@@ -886,10 +978,10 @@ function makePublicationGuard(
       }
     },
     refresh: (candidate: ReturnType<typeof publicationAttestation>, observed: string, receipt?: PublicationPushReceipt | null,
-      priorPublication?: PriorPublication) =>
+      priorPublication?: PriorPublication, synced?: DraftPullRequestTransition) =>
       stop(epoch.count < publicationRefreshLimit ? 'pr_publication_refreshed' : 'pr_publication_refresh_exhausted',
         candidate === null ? 'attestation_missing' : candidate.targetSha !== observed ? 'target_changed' : 'candidate_changed',
-        candidate, observed, receipt, priorPublication),
+        candidate, observed, receipt, priorPublication, synced),
     advanceUnchanged(pr: PullRequest, headSha: string) {
       return commitResult(applyDirective => applyDirective({
         runId: run.id, tenant: run.tenant, expectedStepId: current.id, origin: 'system', directive: 'advance',

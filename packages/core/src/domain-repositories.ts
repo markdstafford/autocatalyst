@@ -50,6 +50,7 @@ import type {
 export interface UpdateProjectInput {
   readonly verification?: Project['verification'] | null;
   readonly allowUnsandboxedHostVerification?: boolean;
+  readonly earlyDraftPullRequest?: Project['earlyDraftPullRequest'] | null;
   readonly repairCheckNames?: readonly string[] | null;
   readonly displayName?: string;
   readonly issueTrackerSetting?: Project['issueTrackerSetting'];
@@ -167,7 +168,14 @@ export class TestingGuidePassConflictError extends Error {
   }
 }
 
+export type DraftPullRequestTransition =
+  | { readonly kind: 'create'; readonly facts: CreatePullRequestInput & { readonly draft: NonNullable<PullRequest['draft']> } }
+  | { readonly kind: 'sync' | 'promote'; readonly id: string; readonly from: NonNullable<PullRequest['draft']>; readonly headSha: string };
+
 export interface RecordRunStepTransitionInput {
+  readonly draftPullRequest?: DraftPullRequestTransition;
+  readonly expectedDraftReview?: import('@autocatalyst/api-contract').DraftReview;
+  readonly cancelFailedDraft?: true;
   readonly expectedStep: string;
   readonly abandonInput?: boolean;
   readonly docsVerificationSupersession?: true;
@@ -387,6 +395,8 @@ export interface PullRequestRepository {
 }
 
 export interface UpdateRunStepCheckpointInput {
+  readonly expectedOpen?: true;
+  readonly expectedCheckpoint?: JsonValue;
   readonly runStepId: string;
   readonly runId: string;
   readonly tenant: string;

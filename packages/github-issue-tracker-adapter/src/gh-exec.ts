@@ -11,6 +11,8 @@ export type GhExecErrorCode =
   | 'gh_timeout'
   | 'gh_access_denied'
   | 'gh_output_too_large'
+  | 'gh_draft_not_supported'
+  | 'gh_draft_rejected'
   | 'gh_error';
 
 export interface GhExecInput {
@@ -19,7 +21,7 @@ export interface GhExecInput {
   readonly executablePath?: string;
   readonly timeoutMs?: number;
   /** Opt-in handling for bounded GitHub API errors; ordinary callers retain the default behavior. */
-  readonly responseMode?: 'graphql_validation' | 'actions_job_log';
+  readonly responseMode?: 'graphql_validation' | 'actions_job_log' | 'draft_create';
 }
 
 export interface GhExecResult {
@@ -104,6 +106,17 @@ export async function executeGh(input: GhExecInput): Promise<GhExecResult> {
     const rawStderr = nodeError.stderr ?? '';
     if (input.responseMode === 'actions_job_log' && /\bHTTP (?:401|403)\b/u.test(rawStderr)) {
       throw new GhExecError('gh_access_denied', 'GitHub job log access denied.');
+    }
+
+    if (input.responseMode === 'draft_create' && nodeError.code === 1) {
+      // Only affirmative GitHub createPullRequest refusals prove no create. A
+      // transport error, duplicate, timeout or unrecognized message does not.
+      if (/^pull request create failed: GraphQL: (?:Draft pull requests are not supported (?:in|for|on) this repository|Draft pull requests are not supported in this repository's plan)\.? \(createPullRequest\)$/imu.test(rawStderr)) {
+        throw new GhExecError('gh_draft_not_supported', 'This repository does not support draft pull requests.');
+      }
+      if (/^pull request create failed: GraphQL: (?:No commits between [^\r\n]+|Resource not accessible by integration) \(createPullRequest\)$/imu.test(rawStderr)) {
+        throw new GhExecError('gh_draft_rejected', 'GitHub rejected draft creation.');
+      }
     }
 
     // Auth failure patterns

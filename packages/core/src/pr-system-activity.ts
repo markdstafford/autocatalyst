@@ -87,7 +87,8 @@ export function createPrActivityReader(input: {
       }
     }
     for (const { stepId, entry } of await input.laneActivity?.(run, steps) ?? []) add(stepId, entry);
-    const openGate = pr?.state === 'open' && !run.terminal && run.currentStep === 'pr.human_review';
+    const gateStep = pr?.publicationStage === 'draft' ? 'implementation.human_review' : 'pr.human_review';
+    const openGate = pr?.state === 'open' && !run.terminal && run.currentStep === gateStep;
     const coverage = openGate ? await input.coverage(run.tenant) : undefined;
     return steps.map(step => {
       const integration = integrationEntry(step);
@@ -98,7 +99,7 @@ export function createPrActivityReader(input: {
       const activity = [...(entries.get(step.id) ?? []), ...(healthEntry.success ? [healthEntry.data] : []), ...(integration === undefined ? [] : [integration])];
       return {
         ...step, ...(activity.length > 0 ? { systemActivity: activity } : {}),
-        ...(coverage !== undefined && step.step === 'pr.human_review' && step.endedAt === null ? { prCiCoverage: coverage } : {})
+        ...(coverage !== undefined && step.step === gateStep && step.endedAt === null ? { prCiCoverage: coverage } : {})
       };
     });
   };

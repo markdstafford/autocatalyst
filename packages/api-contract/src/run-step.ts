@@ -5,6 +5,8 @@ import { prCiCoverageSchema, runSystemActivitySchema } from './run-system-activi
 import { convergenceCheckpointSchema } from './convergence.js';
 import { jsonValueSchema, sessionRoleSchema } from './domain-value-objects.js';
 
+import { draftActivitySchema, draftReviewSchema } from './draft-review.js';
+
 const occurrenceSchema = z.object({
   index: z.number().int().min(0),
   attempt: z.number().int().min(1),
@@ -45,6 +47,8 @@ export const runStepSchema = z.object({
   occurrence: occurrenceSchema,
   checkpointResult: checkpointResultSchema,
   verificationStepId: z.string().min(1).optional(),
+  draftReview: draftReviewSchema.optional(),
+  draftActivity: draftActivitySchema.optional(),
   confirmedHeadSha: verificationShaSchema.optional(),
   systemActivity: z.array(runSystemActivitySchema).optional(),
   prCiCoverage: prCiCoverageSchema.optional()

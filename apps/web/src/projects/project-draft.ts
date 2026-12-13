@@ -1,5 +1,6 @@
 import {
   conflictErrorCode,
+  earlyDraftPullRequestPolicySchema,
   createProjectRequestSchema,
   secretStoreLockedErrorCode,
   unknownCredentialReferenceErrorCode,
@@ -32,6 +33,8 @@ export interface ProjectDraft {
   readonly issueTrackerSetting: SettingDraft;
   readonly codeHostSetting: SettingDraft;
   readonly agentSandbox: ProjectAgentSandbox;
+  readonly earlyDraftEnabled: boolean;
+  readonly earlyDraftCheckNames: string;
 }
 
 export function settingDraft(saved: ProjectSettingReference | null): SettingDraft {
@@ -51,12 +54,15 @@ export function projectDraft(saved?: Project): ProjectDraft {
     hostRepository: { provider: host?.provider ?? '', owner: host?.owner ?? '', name: host?.name ?? '' },
     issueTrackerSetting: settingDraft(saved?.issueTrackerSetting ?? null),
     codeHostSetting: settingDraft(saved?.codeHostSetting ?? null),
-    agentSandbox: { ...(saved?.agentSandbox ?? DEFAULT_AGENT_SANDBOX) }
+    agentSandbox: { ...(saved?.agentSandbox ?? DEFAULT_AGENT_SANDBOX) },
+    earlyDraftEnabled: saved?.earlyDraftPullRequest !== undefined,
+    earlyDraftCheckNames: saved?.earlyDraftPullRequest?.requiredCheckNames.join('\n') ?? ''
   };
 }
 
 const FIELD_COPY = {
   displayName: 'Enter a display name.',
+  earlyDraftPullRequest: 'Enter distinct check names, one per line, and configure a GitHub code host.',
   repoUrl: 'Enter a valid HTTPS URL.',
   'hostRepository.provider': 'Select a repository provider.',
   'hostRepository.owner': 'Enter the repository owner.',
@@ -88,8 +94,8 @@ function issueFields(issues: unknown): FieldErrors {
   for (const issue of issues) {
     if (typeof issue !== 'object' || issue === null || !('path' in issue)) continue;
     const path: unknown = issue.path;
-    if (!Array.isArray(path) || !path.every((part) => typeof part === 'string')) continue;
-    const name = path.join('.').replace(/\.credentialRef\..*$/u, '.credentialRef');
+    if (!Array.isArray(path) || (path[0] !== 'earlyDraftPullRequest' && !path.every((part) => typeof part === 'string'))) continue;
+    const name = path[0] === 'earlyDraftPullRequest' ? 'earlyDraftPullRequest' : path.join('.').replace(/\.credentialRef\..*$/u, '.credentialRef');
     if (isFieldName(name)) errors[name] = FIELD_COPY[name];
   }
   return errors;
@@ -131,6 +137,15 @@ export function prepareSave(draft: ProjectDraft, saved?: Project): { plan?: Save
     draft.agentSandbox.allowLocalBinding !== previousSandbox.allowLocalBinding
     ? { agentSandbox: draft.agentSandbox }
     : {};
+  let earlyDraft: Project['earlyDraftPullRequest'] | null = null;
+  if (draft.earlyDraftEnabled) {
+    const policy = earlyDraftPullRequestPolicySchema.safeParse({
+      requiredCheckNames: draft.earlyDraftCheckNames.trim().split(/\r?\n/u)
+    });
+    if (!policy.success || draft.hostRepository.provider !== 'github' || draft.codeHostSetting.provider !== 'github') {
+      errors.earlyDraftPullRequest = FIELD_COPY.earlyDraftPullRequest;
+    } else earlyDraft = policy.data;
+  }
   if (saved === undefined) {
     const result = createProjectRequestSchema.safeParse({
       displayName,
@@ -142,6 +157,7 @@ export function prepareSave(draft: ProjectDraft, saved?: Project): { plan?: Save
       },
       issueTrackerSetting: issueTrackerSetting ?? null,
       codeHostSetting: codeHostSetting ?? null,
+      ...(earlyDraft ? { earlyDraftPullRequest: earlyDraft } : {}),
       ...sandboxUpdate
     });
     if (!result.success) return { errors: { ...errors, ...issueFields(result.error.issues) } };
@@ -152,6 +168,7 @@ export function prepareSave(draft: ProjectDraft, saved?: Project): { plan?: Save
     ...(draft.displayName !== saved.displayName && displayName !== saved.displayName ? { displayName } : {}),
     ...(issueTrackerSetting !== undefined ? { issueTrackerSetting } : {}),
     ...(codeHostSetting !== undefined ? { codeHostSetting } : {}),
+    ...(JSON.stringify(earlyDraft) !== JSON.stringify(saved.earlyDraftPullRequest ?? null) ? { earlyDraftPullRequest: earlyDraft } : {}),
     ...sandboxUpdate
   };
   if (Object.keys(patch).length === 0) return { errors };
@@ -203,6 +220,10 @@ export function saveFailure(error: unknown): SaveFailure {
       return { message: 'Failed: a credential was not found', fix: 'Enter the credential again and save.', errors, rejected };
     }
     if (error.status === 409 && code === conflictErrorCode) {
+      if ('code' in info && info.code === 'invalid_early_draft_binding') return {
+        message: 'Failed: early draft publication requires a GitHub code host', fix: 'Configure a GitHub credential or turn off early draft publication.',
+        errors: { earlyDraftPullRequest: FIELD_COPY.earlyDraftPullRequest }
+      };
       const message = 'This repository already has a project.';
       return {
         message: 'Failed: a project for this repository already exists',

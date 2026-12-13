@@ -78,7 +78,11 @@ export function ImplementationGateDecision({ run, detail, currentPrincipalId, po
   const { owner, state } = acceptance;
   const counts = state.decision;
   const action = counts && implementationAction(counts);
-  const ready = action !== undefined && actionApplies(getAction(
+  const gate = detail.activity.steps.value?.find(step => step.step === run.currentStep && step.endedAt === null);
+  const draft = gate?.draftReview;
+  const expectsDraft = draft || detail.pullRequest.status === 'success' && detail.pullRequest.value?.publicationStage === 'draft';
+  const draftPassed = draft?.ci?.state === 'passed' && draft.ci.checkedSha === draft.candidateSha && !detail.pullRequestCheck.pending && !detail.pullRequestCheck.error;
+  const ready = (action !== 'approve' || !expectsDraft || draftPassed) && action !== undefined && actionApplies(getAction(
     action === 'approve' ? 'implementation-gate-approve' : 'implementation-gate-request-changes'
   ), { run, implementationDecision: counts });
   const requesting = action === 'request_changes';
@@ -97,15 +101,16 @@ export function ImplementationGateDecision({ run, detail, currentPrincipalId, po
   ) : undefined;
   return (
     <GateDecisionConfirmation
-      key={`${run.id}:${state.scope}`}
+      key={`${run.id}:${state.scope}:${gate?.id ?? ''}:${draft?.generation ?? ''}`}
       testId="implementation-gate-decision"
       label={requesting && counts ? decisionLabel(counts.failed + counts.open) : 'Approve'}
-      prompt={requesting ? 'Request changes to this implementation?' : 'Approve this implementation?'}
+      prompt={requesting ? 'Request changes to this implementation?' : draft ? `Approve commit ${draft.candidateSha.slice(0, 10)}?` : 'Approve this implementation?'}
       confirmLabel={requesting ? 'Request changes' : 'Approve'}
-      confirmCopy={confirmCopy}
-      implementation={{ ready, replying: state.replying }}
+      confirmCopy={draft && !requesting ? <><span className="block break-all font-mono">{draft.candidateSha}</span>{confirmCopy}</> : confirmCopy}
+      implementation={{ ready, replying: state.replying, showDisabled: !!expectsDraft && !requesting }}
       popoverContainer={popoverContainer ?? null}
-      submit={() => owner.decide(action ?? 'approve', detail.replyToGate)}
+      submit={() => owner.decide(action ?? 'approve', kind => detail.replyToGate(kind, undefined,
+        gate && draft ? { stepId: gate.id, candidateSha: draft.candidateSha } : undefined))}
     />
   );
 }
@@ -116,7 +121,7 @@ interface GateDecisionConfirmationProps {
   readonly prompt: string;
   readonly confirmLabel: string;
   readonly confirmCopy?: ReactNode;
-  readonly implementation?: { readonly ready: boolean; readonly replying: boolean };
+  readonly implementation?: { readonly ready: boolean; readonly replying: boolean; readonly showDisabled?: boolean };
   readonly side?: 'top' | 'bottom';
   readonly popoverContainer?: HTMLElement | null;
   submit(): Promise<RunActionResult>;
@@ -174,13 +179,13 @@ export function GateDecisionConfirmation({
       ((result.error instanceof ControlPlaneClientError && result.error.status === 409) || code === 'feedback_gate_blocked');
     setError({
       message: implementation && result.error instanceof Error && info.code === undefined ? result.error.message : info.message,
-      retryable: !isFeedbackGateBlocked(result.error) && code !== 'feedback_gate_blocked'
+      retryable: !isFeedbackGateBlocked(result.error) && code !== 'feedback_gate_blocked' && code !== 'draft_review_changed'
     });
   }
 
   // The Base UI Popover trigger owns the open/close toggle through `onOpenChange`; the button itself
   // carries no onClick so the two never fight over the controlled `open` state.
-  if (implementation?.ready === false && !open) return null;
+  if (implementation?.ready === false && !open && !implementation.showDisabled) return null;
   const trigger = (
     <Button variant="primary" size="control-sm" data-testid={testId}
       disabled={busy || implementation?.ready === false || implementation?.replying} className={implementation ? 'tabular-nums !text-xs' : 'tabular-nums'}>

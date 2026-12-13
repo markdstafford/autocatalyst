@@ -1,4 +1,6 @@
 import { VerificationEvidence, verificationStepLabels, type ReadVerificationLog } from './verification-evidence.js';
+import { formatRunFailureReason } from './run-failure-reason.js';
+import { DraftCheckEvidence } from './draft-check-evidence.js';
 import { PrSystemActivity } from './pr-system-activity.js';
 import type { Run, Session } from '@autocatalyst/api-contract';
 import { CheckCircle2, ChevronRight, Circle, Hand, Loader2, MinusCircle, Square, XCircle } from 'lucide-react';
@@ -141,6 +143,13 @@ function AttemptRow({ row, now, current, buffer, recordedSessions, sessionsStatu
         </>
       ) : <div className={lineClass}>{header}</div>}
       {attempt ? <div id={'verification-' + attempt.id}><VerificationEvidence step={attempt} readLog={readLog} /><PrSystemActivity step={attempt} /></div> : null}
+      {attempt?.draftActivity ? <div className="ml-3 border-l border-border py-1 pl-3 text-subtext">
+        <p>{formatRunFailureReason(attempt.draftActivity.code)}{attempt.draftActivity.headSha ? <> · <code title={attempt.draftActivity.headSha}>{attempt.draftActivity.headSha.slice(0, 10)}</code></> : null}</p>
+        {attempt.draftActivity.sourcePushed !== undefined ? <p>{attempt.draftActivity.sourcePushed ? 'Branch pushed' : 'Branch not pushed'}</p> : null}
+        {attempt.draftActivity.url ? <a className="underline" href={attempt.draftActivity.url} target="_blank" rel="noreferrer">Pull request</a> : null}
+        <time dateTime={attempt.draftActivity.timestamp}>{new Date(attempt.draftActivity.timestamp).toLocaleString()}</time>
+      </div> : null}
+      {attempt?.draftReview ? <DraftCheckEvidence review={attempt.draftReview} historical={!current} /> : null}
       {docsActivities(attempt).map(entry => (
         <p key={entry.key} className="ml-3 border-l border-border py-1 pl-3 text-subtext">{docsActivityCopy[entry.code]}</p>
       ))}

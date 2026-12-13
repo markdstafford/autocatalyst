@@ -105,7 +105,7 @@ const runAction = (
 
 export const RUN_ACTIONS: readonly RunActionDescriptor[] = [
   runAction('recover-run', 'Recover', { key: 'R', shift: true }, run => run.status === 'failed' && run.archivedAt === undefined),
-  runAction('cancel-run', 'Cancel', { key: 'X', shift: true }, run => run.status === 'in_progress', true),
+  runAction('cancel-run', 'Cancel', { key: 'X', shift: true }, run => run.status === 'in_progress' || (run.status === 'failed' && run.failureReason?.startsWith('draft_') === true), true),
   runAction('archive-run', 'Archive', { key: 'e' }, run => finished(run) && run.archivedAt === undefined),
   runAction('unarchive-run', 'Unarchive', { key: 'E', shift: true }, run => run.archivedAt !== undefined),
   runAction('rename-run', 'Rename', { key: 'n' }, () => true, true),

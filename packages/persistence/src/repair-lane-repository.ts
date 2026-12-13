@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { and, eq, isNull } from 'drizzle-orm';
 import { z } from 'zod';
-import { convergenceCheckpointSchema, feedbackThreadSchema, repairCheckNamesSchema, type JsonValue, type Run, type RunStep } from '@autocatalyst/api-contract';
+import { draftPullRequestBindingSchema, draftReviewSchema, earlyDraftPullRequestPolicySchema, convergenceCheckpointSchema, feedbackThreadSchema, repairCheckNamesSchema, type JsonValue, type Run, type RunStep } from '@autocatalyst/api-contract';
 import { buildEntryRunStep, fullGitSha, getRunStepDefinition, initialPullRequestBase, publicationAttestationSchema, publicationPushReceiptSchema,
   repairEvidenceSchema, repairFailureSchema, repairSessionFailureEvidenceSchema, repairHandoff,
   repairIntegrationStep, repairOccurrence, repairReturnSchema, verificationCheckpoint,
@@ -197,6 +197,21 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
     }, { behavior: 'immediate' });
     return result ? this.#result(result) : null;
   }
+  async recoverDraftPublication(expected: RepairAttempt, now: string) {
+    return this.#db.transaction(tx => {
+      const source = open(tx, expected.runId, expected.stepId);
+      const binding = expected.evidence.pr;
+      if (source?.step.step !== 'pr.open' || !binding?.draft || expected.state !== 'claimed' || !expected.ownerEpoch) return false;
+      const operation = source.step.checkpointResultJson && JSON.parse(source.step.checkpointResultJson)?.draftOperation;
+      if (operation?.kind !== 'promote' || operation.occurrenceId !== expected.stepId || operation.pullRequestId !== binding.id ||
+          operation.runId !== expected.runId || operation.tenant !== source.run.tenant ||
+          !['pushed', 'ready_intent'].includes(operation.phase)) return false;
+      return this.#sql.prepare(`UPDATE repair_attempts SET state='queued',owner_epoch=NULL,updated_at=?
+        WHERE lane_id=? AND ordinal=? AND current_step_id=? AND state='claimed' AND owner_epoch=? AND workspace_hold=0`)
+        .run(now, expected.laneId, expected.ordinal, expected.stepId, expected.ownerEpoch).changes === 1;
+    }, { behavior: 'immediate' });
+  }
+
   async recoverable() {
     return (this.#sql.prepare(`${query} WHERE a.state IN ${active}`).all() as Row[]).map(decode);
   }
@@ -240,8 +255,10 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
       const pr = tx.select().from(pullRequests).where(eq(pullRequests.runId, run.id)).get();
       if (pr && this.#sql.prepare(`SELECT 1 FROM pr_ci_repair_heads WHERE pull_request_id=? AND
         (workspace_hold=1 OR state IN ('queued','running','awaiting_human','publishing')) LIMIT 1`).get(pr.id)) return null;
-      if (bound && (bound.base !== this.#base(run.id) || !pr || pr.id !== bound.id || pr.state !== 'open' || pr.tenant !== run.tenant ||
-          pr.autocatalystHeadSha !== bound.headSha || pr.branch !== bound.branch ||
+      const draft = pr?.publicationStage === 'draft' && pr.draftJson ? draftPullRequestBindingSchema.parse(JSON.parse(pr.draftJson)) : null;
+      if (bound && (bound.base !== (draft?.base ?? this.#base(run.id)) || !pr || pr.id !== bound.id || pr.state !== 'open' || pr.tenant !== run.tenant ||
+          (draft?.headSha ?? pr.autocatalystHeadSha) !== bound.headSha || Boolean(draft) !== Boolean(bound.draft) ||
+          (draft && draft.repository !== bound.repository) || pr.branch !== bound.branch ||
           pr.url.toLowerCase() !== `https://github.com/${bound.repository}/pull/${pr.number}`.toLowerCase() ||
           (input.observedPr && (input.observedPr.id !== pr.id || input.observedPr.provider !== pr.provider ||
             input.observedPr.number !== pr.number || input.observedPr.url !== pr.url)) ||
@@ -251,7 +268,9 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
         const closed = { ...origin, endedAt: now, checkpointResult: input.checkpoint ?? null };
         if (JSON.stringify(repairHandoff(closed)) !== JSON.stringify(cause.handoff) || verificationCheckpoint(closed)?.workspaceHold ||
             (cause.handoff.trigger === 'merge_conflict' && (cause.handoff.cleanup !== 'restored' || cause.handoff.paths.length === 0))) return null;
-      } else if (!bound || current.step.step !== 'pr.human_review' || returnStep !== 'pr.finalize') return null;
+      } else if (!bound || (bound.draft
+        ? cause.kind !== 'ci_failure' || current.step.step !== 'implementation.human_review' || returnStep !== 'implementation.testing_guide'
+        : current.step.step !== 'pr.human_review' || returnStep !== 'pr.finalize')) return null;
       const target = cause.kind === 'pr_conflict' ? cause.targetSha : '';
       const key = remote && bound ? JSON.stringify([bound.id,bound.headSha,cause.kind,target]) : origin.id;
       if (this.#sql.prepare('SELECT 1 FROM repair_lanes WHERE trigger_key=?').get(key)) return { code: 'repair_deduplicated' as const };
@@ -260,9 +279,9 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
       let used = 0;
       if (remote && bound) {
         const project = this.#sql.prepare(`SELECT p.repair_check_names_json AS names,p.host_repository_json AS repo,
-          p.code_host_setting_json AS setting FROM projects p JOIN conversations c ON c.project_id=p.id
+          p.code_host_setting_json AS setting,p.early_draft_pull_request_json AS draft FROM projects p JOIN conversations c ON c.project_id=p.id
           JOIN topics t ON t.conversation_id=c.id WHERE t.id=? AND t.tenant=? AND c.tenant=? AND p.tenant=?`)
-          .get(current.run.topicId,run.tenant,run.tenant,run.tenant) as { names: string | null; repo: string; setting: string | null } | undefined;
+          .get(current.run.topicId,run.tenant,run.tenant,run.tenant) as { names: string | null; repo: string; setting: string | null; draft: string | null } | undefined;
         if (!project?.setting) return null;
         const repo = JSON.parse(project.repo) as { provider: string; owner: string; name: string };
         const setting = JSON.parse(project.setting) as { provider: string; credentialRef?: unknown };
@@ -270,6 +289,19 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
         if (repo.provider !== pr?.provider || setting.provider !== repo.provider || setting.credentialRef === undefined ||
             `${repo.owner}/${repo.name}`.toLowerCase() !== bound.repository.toLowerCase() ||
             JSON.stringify(names) !== JSON.stringify(input.checkNames ?? null)) return null;
+        if (bound.draft) {
+          const stored = current.step.checkpointResultJson && JSON.parse(current.step.checkpointResultJson);
+          const review = draftReviewSchema.safeParse(stored?.draftReview);
+          const policy = earlyDraftPullRequestPolicySchema.safeParse(project.draft && JSON.parse(project.draft));
+          if (cause.kind !== 'ci_failure' || !policy.success || !review.success ||
+              review.data.ci?.state !== 'failed' || review.data.ci.generation !== input.draftReadGeneration ||
+              review.data.pullRequestId !== bound.id || review.data.candidateSha !== bound.headSha ||
+              review.data.ci.checkedSha !== bound.headSha ||
+              policy.data.requiredCheckNames.length !== review.data.requiredCheckNames.length ||
+              !review.data.requiredCheckNames.every(name => policy.data.requiredCheckNames.includes(name)) ||
+              !cause.checks.every(check => review.data.requiredCheckNames.includes(check.name) &&
+                (!names || names.includes(check.name)))) return null;
+        }
         if (this.#sql.prepare('SELECT 1 FROM repair_pr_observations WHERE pull_request_id=? AND head_sha=? AND cause=? AND target_key=?')
             .get(bound.id,bound.headSha,cause.kind,target)) return { code: 'repair_deduplicated' as const };
         if (cause.kind === 'ci_failure') {
@@ -410,6 +442,18 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
         if (!pr || input.state !== 'superseded') return null;
         if (tx.update(pullRequests).set({ state: input.terminalPr, updatedAt: now })
           .where(and(eq(pullRequests.id,pr.id),eq(pullRequests.state,'open'))).run().changes !== 1) return null;
+      }
+      if (input.draftPromotion) {
+        const promotion = input.draftPromotion;
+        const intent = source.step.checkpointResultJson ? JSON.parse(source.step.checkpointResultJson)?.draftOperation : undefined;
+        if (promotion.kind !== 'promote' || !pr?.draft || input.state !== 'succeeded' || input.nextStep !== 'pr.human_review' ||
+            source.step.step !== 'pr.open' || current.state !== 'claimed' || pr.id !== promotion.id ||
+            pr.headSha !== promotion.from.headSha || intent?.phase !== 'ready_intent' || intent.head !== promotion.headSha) return null;
+        if (tx.update(pullRequests).set({ publicationStage: 'ready',
+          draftJson: JSON.stringify({ ...promotion.from, headSha: promotion.headSha }), autocatalystHeadSha: promotion.headSha, updatedAt: now
+        }).where(and(eq(pullRequests.id, pr.id), eq(pullRequests.runId, current.runId), eq(pullRequests.tenant, source.run.tenant),
+          eq(pullRequests.state, 'open'), eq(pullRequests.publicationStage, 'draft'), isNull(pullRequests.autocatalystHeadSha),
+          eq(pullRequests.draftJson, JSON.stringify(promotion.from)))).run().changes !== 1) return null;
       }
       if (input.publication) {
         if ((pr && (pr.id !== input.publication.pullRequestId || pr.headSha !== input.publication.expectedHeadSha)) ||
