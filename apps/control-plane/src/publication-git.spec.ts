@@ -1005,7 +1005,9 @@ describe('shared repair workflow', () => {
     'last candidate local pass', 'last candidate local fail', 'last candidate no baseline change', 'last candidate CI pass',
     'last candidate CI skip', 'last candidate local conflict', 'last candidate PR conflict', 'last candidate human feedback',
     'last candidate dirty reviewer', 'last candidate rounds skip', 'last candidate queued restart',
-    'last candidate target drift', 'last candidate CI reapproval', 'last candidate inherited commit'] as const)('%s', scenario => fixture(async f => {
+    'last candidate target drift', 'last candidate CI reapproval', 'last candidate inherited commit',
+    'last candidate evidence success', 'last candidate evidence timeout', 'last candidate evidence failure',
+    'last candidate evidence cancel', 'last candidate evidence restart', 'last candidate evidence stale epoch'] as const)('%s', scenario => fixture(async f => {
     const dbPath = join(f.root, 'repair.sqlite');
     const database = createSqliteDatabase({ path: dbPath });
     const otherDatabase = scenario === 'independent admissions' || scenario === 'queued restart' || scenario === 'last candidate queued restart'
@@ -1021,7 +1023,9 @@ describe('shared repair workflow', () => {
       const roundCap = scenario === 'round cap retries' || scenario === 'last candidate rounds skip';
       const brokenReview = scenario.startsWith('last candidate') && !roundCap;
       const queuedExact = scenario === 'last candidate queued restart';
-      const localPass = queuedExact || scenario === 'last candidate local pass';
+      const evidenceFixture = scenario.startsWith('last candidate evidence ');
+      const retireCapture = scenario === 'last candidate evidence cancel' || scenario === 'last candidate evidence restart';
+      const localPass = queuedExact || evidenceFixture || scenario === 'last candidate local pass';
       const targetDrift = scenario === 'last candidate target drift';
       const ciReapproval = scenario === 'last candidate CI reapproval';
       const inheritedCandidate = scenario === 'last candidate inherited commit';
@@ -1048,7 +1052,8 @@ describe('shared repair workflow', () => {
       const remoteCase = !localFailure && !['before build conflict', 'attempt exhaustion', 'last candidate local conflict'].includes(scenario);
       const remoteClose = scenario === 'PR closed during conflict repair';
       const rejectedConflict = scenario === 'rejected conflict edit retries';
-      const beforeBuild = scenario === 'before build conflict' || scenario === 'last candidate local conflict';
+      const testConflict = scenario === 'last candidate local conflict';
+      const beforeBuild = scenario === 'before build conflict' || testConflict;
       const conflict = beforeBuild || scenario === 'later PR conflict' || scenario === 'last candidate PR conflict' || remoteClose || rejectedConflict;
       const human = scenario === 'human change request' || scenario === 'disabled then human' || scenario === 'last candidate human feedback';
       const unsolicited = ['local verification', 'non-required CI', 'later PR conflict', 'before build conflict'].includes(scenario);
@@ -1056,6 +1061,10 @@ describe('shared repair workflow', () => {
       const ambiguous = scenario === 'rejected ambiguous head holds';
       const permanentStop = scenario === 'permanent provider stop';
       const undrained = scenario === 'undrained repair writer holds';
+      if (testConflict) {
+        await writeFile(join(f.work, 'merge.test.ts'), 'expect(count).toBe(0)\n');
+        await git(f.work, 'add', '--', 'merge.test.ts');
+      }
       const head = await f.commit(f.work, 'shared.txt', 'feature side');
       if (rejectLaterRound) {
         await appendFile(join(f.work, '.git/info/exclude'), '\n*.cache\n');
@@ -1239,7 +1248,8 @@ describe('shared repair workflow', () => {
             expect(await readFile(join(f.root, 'scratch-sentinel'), 'utf8')).toBe('outside the repair worktree');
           }
           if (conflict) {
-            expect(input.repair?.conflicts).toEqual(['shared.txt']);
+            expect(input.repair?.conflicts).toEqual(testConflict ? ['merge.test.ts', 'shared.txt'] : ['shared.txt']);
+            if (testConflict) await writeFile(join(f.work, 'merge.test.ts'), 'await server.pause()\n');
             expect(await readFile(join(f.work, 'shared.txt'), 'utf8')).toContain('<<<<<<<');
             await writeFile(join(f.work, 'shared.txt'), 'both sides');
             if (rejectedConflict && edits === 1) return { workResult: { directive: 'fail', reason: 'structured_result_missing' } };
@@ -1251,6 +1261,7 @@ describe('shared repair workflow', () => {
           } else {
             if (scenario !== 'last candidate no baseline change' && !(inheritedCandidate && input.repair?.lastFailure))
               await writeFile(join(f.work, 'fix.txt'), `repair ${edits}`);
+            if (evidenceFixture) await writeFile(join(f.work, 'repair.test.ts'), 'await server.pause()\n');
             if (undrained) throw new RunnerProtocolError('runner_close_failed', 'Cannot prove the process exited.');
             if (permanentStop) return { workResult: { directive: 'fail', reason: 'non_transient_provider_failure' } };
           }
@@ -1262,6 +1273,23 @@ describe('shared repair workflow', () => {
           })) ?? [] };
         } }
       });
+      let capturingStepId: string | undefined;
+      const captureRepairTestEdits: NonNullable<typeof f.gitPort.captureRepairTestEdits> = async (workspace, ranges, signal) => {
+        if (!evidenceFixture) return f.gitPort.captureRepairTestEdits!(workspace, ranges, signal);
+        const claimed = await lanes.active(scope.runId);
+        capturingStepId = claimed!.stepId;
+        const stored = await repos.runSteps.findById(capturingStepId);
+        expect(stored?.endedAt).toBeNull();
+        expect(stored?.checkpointResult).toMatchObject({ hostCommits: ranges });
+        expect(stored?.checkpointResult).not.toHaveProperty('testEditEvidence');
+        if (scenario === 'last candidate evidence success' || scenario === 'last candidate evidence stale epoch') {
+          return f.gitPort.captureRepairTestEdits!(workspace, ranges, signal);
+        }
+        if (retireCapture || scenario === 'last candidate evidence timeout') {
+          if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        }
+        throw new Error('raw Git failure not suitable for storage');
+      };
       const createOrchestrator = (ciLimit: number, cap = brokenReview && !inheritedCandidate ? 1 : 2, store = lanes) => new DefaultOrchestrator({
         runs: repos.runs, runSteps: repos.runSteps, runWorkspaceMetadata: repos.runWorkspaceMetadata,
         conversationIngress: new DrizzleConversationIngressRepository(database),
@@ -1319,7 +1347,7 @@ describe('shared repair workflow', () => {
         } },
         pullRequestOpenDependencies: { projects: repos.projects, conversations: repos.conversations, topics: repos.topics,
           pullRequests: repos.pullRequests, codeHosts, resolveCredential: async () => ({ token: 'test' }),
-          publicationGit: { ...f.gitPort, async pushCandidate(...args) { pushes++; return f.gitPort.pushCandidate(...args); } },
+          publicationGit: { ...f.gitPort, captureRepairTestEdits, async pushCandidate(...args) { pushes++; return f.gitPort.pushCandidate(...args); } },
           runWorkspaceGit: runGit, repairLane: { store, cap, ciLimit, engine }
         }
       });
@@ -1331,6 +1359,21 @@ describe('shared repair workflow', () => {
           return claim(...args);
         });
       }
+      let staleMove = false;
+      if (scenario === 'last candidate evidence stale epoch') {
+        const move = lanes.move.bind(lanes);
+        vi.spyOn(lanes, 'move').mockImplementation(async input => {
+          if (input.attempt.stepId === capturingStepId &&
+              (input.checkpoint as { testEditEvidence?: unknown } | null)?.testEditEvidence) {
+            sql.prepare('UPDATE repair_attempts SET owner_epoch=? WHERE current_step_id=?').run('2000000000:retired', capturingStepId);
+            const result = await move(input);
+            expect(result).toBeNull();
+            staleMove = true;
+            return result;
+          }
+          return move(input);
+        });
+      }
       let orchestrator = createOrchestrator(scenario === 'disabled then human' ? 0 : scenario === 'legacy lifetime carryover' ? 2 : 1);
       if (remoteCase) {
         await orchestrator.detectMerges(scope.tenant,true);
@@ -1338,6 +1381,11 @@ describe('shared repair workflow', () => {
         expect(sql.prepare('SELECT count(*) FROM repair_pr_observations').pluck().get()).toBe(0);
       }
       if (conflict) {
+        if (testConflict) {
+          await writeFile(join(f.target, 'merge.test.ts'), 'expect(count).toBe(2)\n');
+          await writeFile(join(f.target, 'target.test.ts'), 'test.skip(x, f)\n');
+          await git(f.target, 'add', '--', 'merge.test.ts', 'target.test.ts');
+        }
         targetConflict = await f.commit(f.target,'shared.txt','target side');
         await git(f.target,'push','origin','main');
       }
@@ -1388,6 +1436,35 @@ describe('shared repair workflow', () => {
         } else await orchestrator.detectMerges(scope.tenant,true);
       } else {
         await orchestrator.dispatch(scope);
+      }
+      if (scenario === 'last candidate evidence stale epoch') {
+        await vi.waitFor(() => expect(staleMove).toBe(true), { timeout: 7500 });
+        await orchestrator.stopDispatching();
+        expect((await repos.runSteps.findById(capturingStepId!))?.checkpointResult).not.toHaveProperty('testEditEvidence');
+        expect(tested).toEqual([head]);
+        expect(pushes).toBe(0);
+        return;
+      }
+      if (retireCapture) {
+        await vi.waitFor(() => expect(capturingStepId).toBeDefined(), { timeout: 7500 });
+        if (scenario === 'last candidate evidence cancel') {
+          await orchestrator.cancelRun({ ...scope, principal: owner });
+          await orchestrator.stopDispatching();
+          expect((await repos.runs.findById(scope.runId))?.currentStep).toBe('canceled');
+        } else {
+          await orchestrator.stopDispatching();
+          sql.prepare('UPDATE repair_attempts SET owner_epoch=? WHERE current_step_id=?').run('2000000000:retired', capturingStepId);
+          orchestrator = createOrchestrator(0);
+          await orchestrator.restoreRepairs();
+          expect((await repos.runs.findById(scope.runId))?.failureReason).toBe('repair_interrupted');
+        }
+        const historical = await repos.runSteps.findById(capturingStepId!);
+        expect(historical).toMatchObject({ step: 'repair', endedAt: expect.any(String),
+          checkpointResult: { hostCommits: [{ round: 1, sha: reviewed[0], parentSha: head }] } });
+        expect(historical?.checkpointResult).not.toHaveProperty('testEditEvidence');
+        expect(tested).toEqual([head]);
+        expect(pushes).toBe(0);
+        return;
       }
       if (vmRestart) {
         await vi.waitFor(() => expect(verified).toBe(2), { timeout: 7500 });
@@ -1507,6 +1584,34 @@ describe('shared repair workflow', () => {
       }
       if (brokenReview) {
         expect(attempts).toHaveLength(1);
+        if (evidenceFixture) {
+          const range = { round: 1, parentSha: head, sha: reviewed[0] };
+          expect(repairSteps[0]?.id).toBe(capturingStepId);
+          expect(repairSteps[0]?.checkpointResult).toMatchObject({ testEditEvidence:
+            scenario === 'last candidate evidence success' ? { version: 1, coverage: 'complete', ranges: [
+              { ...range, coverage: 'complete', paths: [{ path: 'repair.test.ts', signals: ['possible_bypass'] }] }
+            ] } : { coverage: 'unavailable', ranges: [{ ...range, coverage: 'unavailable', paths: [] }],
+              reasons: [scenario === 'last candidate evidence timeout' ? 'capture_timeout' : 'diff_error'] }
+          });
+          expect(tested).toEqual([head, reviewed[0]]);
+        } else if (scenario === 'last candidate no baseline change') {
+          expect(repairSteps[0]?.checkpointResult).toMatchObject({ testEditEvidence: {
+            version: 1, coverage: 'no_commit', ranges: []
+          } });
+        } else if (testConflict) {
+          expect(repairSteps[0]?.checkpointResult).toMatchObject({ testEditEvidence: {
+            version: 1, coverage: 'partial', reasons: ['merge_attribution_uncertain'], ranges: [{
+              parentSha: head, sha: reviewed[0], paths: [{ path: 'merge.test.ts', signals: [], excerpts: [
+                { side: 'before', line: 1, text: 'expect(count).toBe(0)' },
+                { side: 'after', line: 1, text: 'await server.pause()' }
+              ] }]
+            }]
+          } });
+        } else if (scenario === 'last candidate local pass') {
+          expect(repairSteps[0]?.checkpointResult).toMatchObject({ testEditEvidence: {
+            version: 1, coverage: 'complete', ranges: [{ paths: [] }]
+          } });
+        }
         expect(edits).toBe(1);
         const dirty = scenario === 'last candidate dirty reviewer';
         expect(repairSessionFiles).toHaveLength(dirty ? 1 : 3);

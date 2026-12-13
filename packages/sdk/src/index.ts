@@ -10,6 +10,8 @@ export type {
   RunEventsResponse
 } from './client.js';
 
+export * from './repair-test-edit-report.js';
+
 export type {
   BillingKey, ModelRateBand, ModelRatePublication, ModelRateRecord, ModelRateSettings,
   PricedSessionCost, RenameRunRequest, RunActionResponse, RunArchiveFilter, SetRunStepRequest, RunSessionListResponse, SessionCostGap, SessionCostTotal, SessionCostTotals, SessionUsage, UsageGroup

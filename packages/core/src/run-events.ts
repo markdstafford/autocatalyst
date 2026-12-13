@@ -1,3 +1,4 @@
+import { withoutTestEditEvidence } from './repair-test-edit-checkpoint.js';
 import { publicBuildCheckpoint } from './implementation-summary.js';
 import { publicSpecCheckpoint } from './spec-convergence.js';
 import { randomUUID } from 'node:crypto';
@@ -43,7 +44,7 @@ export function createRunStateTransitionEvent(input: CreateRunStateTransitionEve
       ...(input.directive === 'fail' && input.reason !== undefined ? { reason: input.reason } : {})
     },
     run: input.run,
-    runStep: { ...input.runStep, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(input.runStep.checkpointResult)) },
+    runStep: { ...input.runStep, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(withoutTestEditEvidence(input.runStep.checkpointResult))) },
     tenant: input.tenant,
     createdAt
   });
@@ -76,7 +77,7 @@ export function createRunRecoveryEvent(input: CreateRunRecoveryEventInput): RunR
       provisioningOutcome: input.provisioningOutcome
     },
     run: input.run,
-    runStep: { ...input.runStep, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(input.runStep.checkpointResult)) },
+    runStep: { ...input.runStep, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(withoutTestEditEvidence(input.runStep.checkpointResult))) },
     tenant: input.tenant,
     createdAt
   });
