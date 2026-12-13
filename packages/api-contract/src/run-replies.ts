@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { verificationShaSchema } from './verification-activity.js';
 
 import { docsReviewReferenceSchema } from './docs-review.js';
 import { feedbackAnchorSchema } from './domain-value-objects.js';
@@ -14,6 +15,7 @@ export const runReplyRequestSchema = z.discriminatedUnion('kind', [
     prReviewStepId: z.string().min(1).optional(),
     docsReview: docsReviewReferenceSchema.optional(),
     implementationReviewStepId: z.string().min(1).optional(),
+    candidateSha: verificationShaSchema.optional(),
     body: z.string().min(1).optional()
   }).strict(),
   z.object({

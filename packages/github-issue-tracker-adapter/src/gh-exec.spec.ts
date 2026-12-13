@@ -85,6 +85,20 @@ describe('executeGh', () => {
     expect(JSON.parse(result.stdout)).toEqual({ errors });
   });
 
+  it('classifies only affirmative draft create refusals; duplicates and timeouts stay uncertain', async () => {
+    const command = { args: ['pr', 'create', '--draft'], token: 'secret-token', responseMode: 'draft_create' } as const;
+    const unsupported = await createFakeGh(tmpDir,
+      'echo "pull request create failed: GraphQL: Draft pull requests are not supported in this repository. (createPullRequest)" >&2; exit 1');
+    await expect(executeGh({ ...command, executablePath: unsupported })).rejects.toMatchObject({ code: 'gh_draft_not_supported' });
+    const rejected = await createFakeGh(tmpDir,
+      'echo "pull request create failed: GraphQL: No commits between main and feature/test (createPullRequest)" >&2; exit 1');
+    await expect(executeGh({ ...command, executablePath: rejected })).rejects.toMatchObject({ code: 'gh_draft_rejected' });
+    const duplicate = await createFakeGh(tmpDir, 'echo "a pull request already exists" >&2; exit 1');
+    await expect(executeGh({ ...command, executablePath: duplicate })).rejects.toMatchObject({ code: 'gh_error' });
+    const timeout = await createFakeGh(tmpDir, 'exec sleep 10');
+    await expect(executeGh({ ...command, executablePath: timeout, timeoutMs: 50 })).rejects.toMatchObject({ code: 'gh_timeout' });
+  });
+
   it('reports log download denials and overflow without carrying the output', async () => {
     const input = { args: [], token: 'secret-token', responseMode: 'actions_job_log' } as const;
     const denied = await createFakeGh(tmpDir, 'echo "gh: HTTP 403 raw-message" >&2; exit 1');

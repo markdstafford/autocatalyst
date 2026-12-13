@@ -305,6 +305,11 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
             })() : null}
             <RunDetailSummary
               run={run}
+              {...(() => {
+                const gate = run.currentStep === 'implementation.human_review' && !run.terminal
+                  ? detail.activity.steps.value?.find(step => step.step === run.currentStep && step.endedAt === null) : undefined;
+                return gate?.draftReview ? { draftReview: gate.draftReview, draftCoverage: gate.prCiCoverage } : {};
+              })()}
               pullRequest={detail.pullRequest}
               pullRequestCheck={detail.pullRequestCheck}
               {...(detail.checkPullRequest !== undefined ? { onCheckPullRequest: detail.checkPullRequest } : {})}

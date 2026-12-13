@@ -1,3 +1,4 @@
+import { earlyDraftPullRequestPolicySchema } from './project.js';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -134,5 +135,14 @@ describe('openapi document', () => {
     expect(post.responses[String(createProjectSuccessStatusCode)]).toBeDefined();
     const patch = doc.paths['/v1/projects/{id}']?.['patch'] as { responses: Record<string, unknown> };
     expect(patch.responses[String(updateProjectSuccessStatusCode)]).toBeDefined();
+  });
+});
+
+describe('early draft policy', () => {
+  it('trims unique case-sensitive names and rejects missing, duplicated or blank lists', () => {
+    expect(earlyDraftPullRequestPolicySchema.parse({ requiredCheckNames: [' Tests ', 'tests'] })).toEqual({ requiredCheckNames: ['Tests', 'tests'] });
+    for (const requiredCheckNames of [[], [' '], ['Tests ', 'Tests'], ['Tests', 4], null]) {
+      expect(earlyDraftPullRequestPolicySchema.safeParse({ requiredCheckNames }).success).toBe(false);
+    }
   });
 });

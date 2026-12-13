@@ -5,13 +5,14 @@ import {
   type Project,
   type ProjectAgentSandbox
 } from '@autocatalyst/api-contract';
-import { useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 
 import { useControlPlaneClient } from '../client/client-provider.js';
 import { SettingsPage } from '../settings/settings-page.js';
 import { Button } from '../ui/button.js';
 import { Field } from '../ui/field.js';
 import { Input } from '../ui/input.js';
+import { Textarea } from '../ui/textarea.js';
 import { Select, type SelectOption } from '../ui/select.js';
 import { WriteOnlySecretField } from '../ui/write-only-secret-field.js';
 import {
@@ -128,6 +129,7 @@ interface Props {
 
 export function ProjectEditor({ initialProject, fromRuns, onCreated, onCancel, onDone }: Props): ReactNode {
   const client = useControlPlaneClient();
+  const draftCheckId = useId();
   const { publish } = useProjectDirectory();
   const [saved, setSaved] = useState(initialProject);
   const [draft, setDraft] = useState(() => projectDraft(initialProject));
@@ -324,6 +326,39 @@ export function ProjectEditor({ initialProject, fromRuns, onCreated, onCancel, o
         {SETTING_KEYS.every((key) => draft[key].provider === null) ? (
           <p className="text-sm text-subtext">Runs cannot read issues or open pull requests for this project.</p>
         ) : null}
+        <FormGroup title="Pull request workflow">
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={draft.earlyDraftEnabled} disabled={saving || draft.hostRepository.provider !== 'github'}
+              onChange={event => {
+                const enabled = event.currentTarget.checked;
+                setDraft(current => ({ ...current, earlyDraftEnabled: enabled }));
+                clearErrors(field => field === 'earlyDraftPullRequest');
+              }} />
+            Open a draft PR when the build converges
+          </label>
+          <p className="text-sm text-subtext">
+            This sends committed code to GitHub before implementation approval and can trigger workflows,
+            notifications, and integrations. A draft is not private.
+          </p>
+          {draft.earlyDraftEnabled ? (
+            <div className="flex flex-col gap-1">
+              <label htmlFor={draftCheckId} className="text-sm font-medium">Required CI check names</label>
+              <Textarea rows={3} id={draftCheckId} value={draft.earlyDraftCheckNames} disabled={saving}
+                error={!!fieldError('earlyDraftPullRequest')}
+                aria-describedby={fieldError('earlyDraftPullRequest') ? draftCheckId + '-error' : undefined}
+                onChange={event => {
+                  const names = event.currentTarget.value;
+                  setDraft(current => ({ ...current, earlyDraftCheckNames: names }));
+                  clearErrors(field => field === 'earlyDraftPullRequest');
+                }} />
+              {fieldError('earlyDraftPullRequest') ? <p id={draftCheckId + '-error'} className="text-sm text-red">{fieldError('earlyDraftPullRequest')}</p> : null}
+            </div>
+          ) : null}
+          {draft.earlyDraftEnabled ? <p className="text-sm text-subtext">
+            Enter one case-sensitive name per line. Confirm the repository supports drafts and each check
+            runs on draft opens and subsequent pushes and reports against the source commit.
+          </p> : null}
+        </FormGroup>
         <FormGroup title="Implementer sandbox">
           <p className="text-sm text-subtext">
             Applies to subsequent writable Codex and Claude implementer sessions only. Reviewers and private-read sessions are unaffected.

@@ -47,8 +47,10 @@ function sdk(initial?: Project) {
         ...(patch.displayName !== undefined ? { displayName: patch.displayName } : {}),
         ...(patch.issueTrackerSetting !== undefined ? { issueTrackerSetting: patch.issueTrackerSetting } : {}),
         ...(patch.codeHostSetting !== undefined ? { codeHostSetting: patch.codeHostSetting } : {}),
-        ...(patch.agentSandbox !== undefined ? { agentSandbox: patch.agentSandbox } : {})
+        ...(patch.agentSandbox !== undefined ? { agentSandbox: patch.agentSandbox } : {}),
+        ...(patch.earlyDraftPullRequest ? { earlyDraftPullRequest: patch.earlyDraftPullRequest } : {})
       };
+      if (patch.earlyDraftPullRequest === null) delete current.earlyDraftPullRequest;
       return current;
     })
   };
@@ -102,6 +104,27 @@ function failure(status: number, code: string, details?: unknown): ControlPlaneC
 beforeEach(() => { writeBearerToken('test-token'); });
 
 describe('Projects page and editor', () => {
+  it('requires distinct CI check names before enabling early GitHub drafts and can clear the policy', async () => {
+    const client = sdk({ ...PROJECT, codeHostSetting: HOST });
+    const user = open(EDIT);
+    const option = await screen.findByRole<HTMLInputElement>('checkbox', { name: 'Open a draft PR when the build converges' });
+    expect(option.checked).toBe(false);
+    await user.click(option);
+    expect(screen.getByText(/A draft is not private/u)).toBeTruthy();
+    expect(button('Save').disabled).toBe(true);
+    const field = screen.getByLabelText('Required CI check names');
+    fireEvent.change(field, { target: { value: ' Tests \nTests' } });
+    expect(button('Save').disabled).toBe(true);
+    fireEvent.change(field, { target: { value: ' Tests \nlint' } });
+    await user.click(button('Save'));
+    await waitFor(() => expect(client.updateProject).toHaveBeenCalledWith(PROJECT.id, {
+      earlyDraftPullRequest: { requiredCheckNames: ['Tests', 'lint'] }
+    }));
+    await waitFor(() => expect(feedback().textContent).toBe('Saved'));
+    await user.click(option);
+    await user.click(button('Save'));
+    await waitFor(() => expect(client.updateProject).toHaveBeenLastCalledWith(PROJECT.id, { earlyDraftPullRequest: null }));
+  });
   it('validates HTTPS before writing; creates with both settings explicitly null and preserves Saved at the edit address', async () => {
     const client = sdk();
     const user = open(NEW);

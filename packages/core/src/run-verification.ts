@@ -99,6 +99,8 @@ export const verificationCheckpointSchema = z.object({
   repairHandoff: repairHandoffSchema.optional(),
   recovery: verificationRecoverySchema.optional(),
   publicationInput: z.unknown().optional(),
+  draftSource: verificationShaSchema.optional(),
+  draftEpochReset: z.literal(true).optional(),
   workspaceHold: z.boolean().optional()
 }).strict();
 export type VerificationCheckpoint = z.infer<typeof verificationCheckpointSchema>;

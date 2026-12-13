@@ -113,7 +113,7 @@ export interface RunDetailState {
    */
   createPrComment?(gateId: string, title: string, body: string): Promise<RunActionResult>;
   updatePrComment?(gateId: string, feedbackId: string, status: 'resolved' | 'open', body?: string): Promise<RunActionResult>;
-  replyToGate(kind: 'approve' | 'request_changes', prReviewStepId?: string): Promise<RunActionResult>;
+  replyToGate(kind: 'approve' | 'request_changes', prReviewStepId?: string, draft?: { stepId: string; candidateSha: string }): Promise<RunActionResult>;
   /** Resolve an addressed comment (`updateRunFeedback` with `status: 'resolved'`), then refresh. */
   resolveComment(feedbackId: string): Promise<RunActionResult>;
   /** Reopen a declined comment with a reason (`updateRunFeedback` with `status: 'open'`), then refresh. */
@@ -278,6 +278,7 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
     let trailingRefresh = false;
     let initialRead = true;
     let skipSelectionCheck = false;
+    let lastCheckedDraftGate: string | undefined;
     let readRun: Run | undefined;
     let gone = false;
     let stopStream: (() => void) | undefined;
@@ -350,6 +351,7 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
           publishFact({ status: 'success', value: result.pullRequest });
         }
         if (runReadVersion === getRunReadVersion?.()) applyRun(result.run);
+        if (pr.publicationStage === 'draft') void refresh();
         publishCheck(
           result.pullRequest.state === 'open' && fact.status === 'success' && fact.value?.state === 'open'
             ? { checkedAt: new Date().toISOString() }
@@ -439,7 +441,7 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
       });
 
       reads.push(Promise.all([runRead.catch(() => undefined), prRead]).then(([loadedRun, loadedPr]) => {
-        if (trySelectionCheck && !skipSelectionCheck && loadedPr && canCheckPullRequest(loadedRun, fact)) {
+        if (trySelectionCheck && !skipSelectionCheck && loadedRun?.currentStep === 'pr.human_review' && loadedPr && canCheckPullRequest(loadedRun, fact)) {
           void check();
         }
       }));
@@ -462,6 +464,14 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
           throw error;
         }
       })();
+      reads.push(Promise.all([runRead.catch(() => undefined), prRead, stepsRead.catch(() => [])]).then(([loadedRun, loadedPr, steps]) => {
+        if (!loadedPr || loadedRun?.currentStep !== 'implementation.human_review' || !canCheckPullRequest(loadedRun, fact)) return;
+        const draftGate = steps.find(step => step.step === 'implementation.human_review' && step.endedAt === null && step.draftReview);
+        if (draftGate && lastCheckedDraftGate !== draftGate.id && !checkInFlight) {
+          lastCheckedDraftGate = draftGate.id;
+          void check();
+        }
+      }));
       const listFeedback = async () => [...(await client.listRunFeedback(id)).feedback];
       const feedbackRead = listFeedback();
       reads.push(acceptanceOwner.read(acceptanceGeneration, runRead, stepsRead, feedbackRead));
@@ -778,13 +788,13 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
   function refreshPrReviewConflict(error: unknown, selection: typeof selectionRef.current) {
     if (!(error instanceof ControlPlaneClientError) || error.status !== 409 || !selection || selection !== selectionRef.current) return;
     const details = error.response.error.details;
-    if (details && typeof details === 'object' && 'code' in details && details.code === 'stale_pr_review') {
+    if (details && typeof details === 'object' && 'code' in details && ['stale_pr_review', 'draft_review_changed'].includes(String(details.code))) {
       setPrReviewNotice({ generation: selection.generation, message: error.response.error.message });
     }
     selection.refresh();
   }
 
-  async function replyToGate(kind: 'approve' | 'request_changes', prReviewStepId?: string): Promise<RunActionResult> {
+  async function replyToGate(kind: 'approve' | 'request_changes', prReviewStepId?: string, draft?: { stepId: string; candidateSha: string }): Promise<RunActionResult> {
     const currentRunId = runId;
     const selection = selectionRef.current;
     if (currentRunId === undefined) {
@@ -800,7 +810,8 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
       const gate = run?.currentStep === 'implementation.human_review'
         ? cache.get(currentRunId)?.steps?.find(step => step.step === 'implementation.human_review' && step.endedAt === null)
         : undefined;
-      const response = await client.replyToRun(currentRunId, prReviewStepId ? { kind, prReviewStepId } : kind === 'approve' && gate?.verificationStepId
+      const response = await client.replyToRun(currentRunId, prReviewStepId ? { kind, prReviewStepId } : kind === 'approve' && draft
+        ? { kind, implementationReviewStepId: draft.stepId, candidateSha: draft.candidateSha } : kind === 'approve' && gate?.verificationStepId
         ? { kind, implementationReviewStepId: gate.id } : { kind });
       if ((run?.currentStep === 'implementation.human_review' || prReviewStepId) && selection === selectionRef.current &&
         readVersion === getRunReadVersion?.() && response?.run?.id === currentRunId) selection?.applyReply(response.run);
@@ -808,7 +819,7 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
       selection?.refresh();
       return { status: 'ok' };
     } catch (error: unknown) {
-      if (prReviewStepId) refreshPrReviewConflict(error, selection);
+      if (prReviewStepId || kind === 'approve' && run?.currentStep === 'implementation.human_review') refreshPrReviewConflict(error, selection);
       return { status: 'error', error };
     }
   }

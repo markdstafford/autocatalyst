@@ -2,7 +2,7 @@ import type { RunRepository } from './domain-repositories.js';
 import type { Run } from '@autocatalyst/api-contract';
 
 import { isKnownRunStepId, runStepCatalog, type RunPhase, type RunStepId } from './run-step-catalog.js';
-import { getRunWorkflowForWorkKind, isKnownRunWorkflowId, supportsDocsWorkflow, type RunWorkflowDefinition } from './run-workflows.js';
+import { getRunWorkflowForWorkKind, isKnownRunWorkflowId, supportsDocsWorkflow, withEarlyDraftStep, type RunWorkflowDefinition } from './run-workflows.js';
 
 export type RunWorkflowResolverInput =
   | { readonly kind: 'new_conversation'; readonly workKind: string; readonly tenant: string; readonly projectId: string }
@@ -112,5 +112,6 @@ export async function resolveRunWorkflow(
   resolver: RunWorkflowResolver = defaultRunWorkflowResolver
 ): Promise<CheckedRunWorkflow | null> {
   const definition = await resolver(input);
-  return definition === null ? null : validateRunWorkflow(requestedWorkflowWorkKind(input), definition);
+  return definition === null ? null : validateRunWorkflow(requestedWorkflowWorkKind(input),
+    input.kind === 'existing_run' && input.run.earlyDraftPullRequest ? withEarlyDraftStep(definition) : definition);
 }

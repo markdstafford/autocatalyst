@@ -337,6 +337,9 @@ async function handleProjectServiceError(
     case 'not_found':
       await reply.status(404).send(errorResponse(notFoundErrorCode, error.message));
       return;
+    case 'invalid_early_draft_binding':
+      await reply.status(409).send(errorResponse(conflictErrorCode, error.message, { code: error.code }));
+      return;
     case 'unknown_credential_reference':
       await reply.status(422).send(errorResponse(unknownCredentialReferenceErrorCode, error.message, error.details));
       return;

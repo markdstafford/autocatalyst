@@ -72,6 +72,9 @@ import {
   principalSchema,
   projectAgentSandboxSchema,
   projectVerificationSchema,
+  earlyDraftPullRequestPolicySchema,
+  draftPullRequestBindingSchema,
+  draftReviewSchema,
   repairCheckNamesSchema,
   projectSchema,
   publicationSchema,
@@ -283,6 +286,7 @@ export class DrizzleProjectRepository implements ProjectRepository {
       codeHostSetting: parsed.codeHostSetting,
       credentialRefs: parsed.credentialRefs,
       ...(parsed.verification ? { verification: parsed.verification } : {}),
+      ...(parsed.earlyDraftPullRequest ? { earlyDraftPullRequest: parsed.earlyDraftPullRequest } : {}),
       ...(parsed.repairCheckNames ? { repairCheckNames: parsed.repairCheckNames } : {}),
       allowUnsandboxedHostVerification: parsed.allowUnsandboxedHostVerification ?? false,
       ...(parsed.agentSandbox !== undefined ? { agentSandbox: parsed.agentSandbox } : {}),
@@ -301,6 +305,7 @@ export class DrizzleProjectRepository implements ProjectRepository {
       issueTrackerSettingJson: nullableJsonForRow(projectSettingReferenceSchema, project.issueTrackerSetting),
       codeHostSettingJson: nullableJsonForRow(projectSettingReferenceSchema, project.codeHostSetting),
       credentialRefsJson: stringifyJsonValue(credentialReferenceArraySchema, project.credentialRefs),
+      earlyDraftPullRequestJson: nullableJsonForRow(earlyDraftPullRequestPolicySchema, project.earlyDraftPullRequest),
       repairCheckNamesJson: nullableJsonForRow(repairCheckNamesSchema, project.repairCheckNames ?? null),
       verificationJson: nullableJsonForRow(projectVerificationSchema, project.verification ?? null),
       allowUnsandboxedHostVerification: project.allowUnsandboxedHostVerification ? 1 : 0,
@@ -365,6 +370,9 @@ export class DrizzleProjectRepository implements ProjectRepository {
     if (input.verification !== undefined) {
       changes.verificationJson = nullableJsonForRow(projectVerificationSchema, input.verification);
     }
+    if (input.earlyDraftPullRequest !== undefined) {
+      changes.earlyDraftPullRequestJson = nullableJsonForRow(earlyDraftPullRequestPolicySchema, input.earlyDraftPullRequest);
+    }
     if (input.repairCheckNames !== undefined) {
       changes.repairCheckNamesJson = nullableJsonForRow(repairCheckNamesSchema, input.repairCheckNames);
     }
@@ -418,6 +426,7 @@ export class DrizzleProjectRepository implements ProjectRepository {
       codeHostSetting: parseNullableJsonValue(projectSettingReferenceSchema, row.codeHostSettingJson),
       credentialRefs: parseJsonValue(credentialReferenceArraySchema, row.credentialRefsJson),
       ...(verification ? { verification } : {}),
+      ...(row.earlyDraftPullRequestJson !== null ? { earlyDraftPullRequest: parseJsonValue(earlyDraftPullRequestPolicySchema, row.earlyDraftPullRequestJson) } : {}),
       ...(row.repairCheckNamesJson !== null ? { repairCheckNames: parseJsonValue(repairCheckNamesSchema, row.repairCheckNamesJson) } : {}),
       allowUnsandboxedHostVerification: row.allowUnsandboxedHostVerification === 1,
       ...(agentSandboxState.kind === 'valid' ? { agentSandbox: agentSandboxState.value } : {}),
@@ -722,6 +731,7 @@ export class DrizzleRunRepository implements RunRepository {
       workKind: parsed.workKind,
       currentStep: parsed.currentStep,
       terminal: parsed.terminal,
+      ...(parsed.earlyDraftPullRequest ? { earlyDraftPullRequest: parsed.earlyDraftPullRequest } : {}),
       ...(parsed.trackedIssue === undefined ? {} : { trackedIssue: parsed.trackedIssue }),
       ...(parsed.testingGuideResult === undefined ? {} : { testingGuideResult: parsed.testingGuideResult }),
       createdAt: now,
@@ -736,6 +746,7 @@ export class DrizzleRunRepository implements RunRepository {
       workKind: entity.workKind,
       currentStep: entity.currentStep,
       terminal: entity.terminal,
+      earlyDraftPullRequestJson: nullableJsonForRow(earlyDraftPullRequestPolicySchema, entity.earlyDraftPullRequest),
       trackedIssueJson: nullableJsonForRow(trackedIssueSchema, entity.trackedIssue),
       testingGuideResultJson: nullableJsonForRow(testingGuideResultSchema, entity.testingGuideResult),
       createdAt: entity.createdAt,
@@ -881,6 +892,7 @@ export class DrizzleRunRepository implements RunRepository {
       workKind: row.workKind,
       currentStep: row.currentStep,
       terminal: row.terminal,
+      ...(row.earlyDraftPullRequestJson !== null ? { earlyDraftPullRequest: parseJsonValue(earlyDraftPullRequestPolicySchema, row.earlyDraftPullRequestJson) } : {}),
       ...(context === undefined ? {} : { projectId: context.projectId, title: context.title }),
       ...(row.archivedAt === null ? {} : { archivedAt: row.archivedAt }),
       ...(trackedIssue === null ? {} : { trackedIssue }),
@@ -910,6 +922,7 @@ export class DrizzleRunRepository implements RunRepository {
         workKind: parsedRun.workKind,
         currentStep: parsedRun.currentStep,
         terminal: parsedRun.terminal,
+        ...(parsedRun.earlyDraftPullRequest ? { earlyDraftPullRequest: parsedRun.earlyDraftPullRequest } : {}),
         ...(parsedRun.trackedIssue === undefined ? {} : { trackedIssue: parsedRun.trackedIssue }),
         ...(parsedRun.testingGuideResult === undefined ? {} : { testingGuideResult: parsedRun.testingGuideResult }),
         createdAt: now,
@@ -925,6 +938,7 @@ export class DrizzleRunRepository implements RunRepository {
           workKind: run.workKind,
           currentStep: run.currentStep,
           terminal: run.terminal,
+          earlyDraftPullRequestJson: nullableJsonForRow(earlyDraftPullRequestPolicySchema, run.earlyDraftPullRequest),
           trackedIssueJson: nullableJsonForRow(trackedIssueSchema, run.trackedIssue),
           testingGuideResultJson: nullableJsonForRow(testingGuideResultSchema, run.testingGuideResult),
           createdAt: run.createdAt,
@@ -945,7 +959,9 @@ export class DrizzleRunRepository implements RunRepository {
     return this.#database.drizzle.transaction((tx) => {
       const existing = tx.select().from(runs).where(eq(runs.id, input.runId)).get();
       if (existing === undefined) throw new RunTransitionConflictError('missing_run');
-      if (existing.terminal) throw new RunTransitionConflictError('terminal_run');
+      const cancelFailedDraft = input.cancelFailedDraft === true && existing.currentStep === 'failed' && existing.terminal &&
+        existing.archivedAt === null && existing.failureReason?.startsWith('draft_') === true && input.currentStep === 'canceled' && input.terminal;
+      if (existing.terminal && !cancelFailedDraft) throw new RunTransitionConflictError('terminal_run');
       if (existing.currentStep !== input.expectedStep) throw new RunTransitionConflictError('source_step_mismatch');
 
       const source = tx.select().from(runSteps)
@@ -971,6 +987,25 @@ export class DrizzleRunRepository implements RunRepository {
         commitDocsTransition(tx, docsScope, source, input.docsTransition, input.runStep.startedAt, input);
       }
 
+      if (input.expectedDraftReview) {
+        const expected = input.expectedDraftReview;
+        const stored = source?.checkpointResultJson && JSON.parse(source.checkpointResultJson)?.draftReview;
+        const review = draftReviewSchema.safeParse(stored);
+        const pr = tx.select().from(pullRequests).where(eq(pullRequests.runId, input.runId)).get();
+        const project = tx.select({ policy: projects.earlyDraftPullRequestJson }).from(projects)
+          .innerJoin(conversations, eq(conversations.projectId, projects.id))
+          .innerJoin(topics, eq(topics.conversationId, conversations.id))
+          .where(and(eq(topics.id, existing.topicId), eq(projects.tenant, existing.tenant),
+            eq(topics.tenant, existing.tenant), eq(conversations.tenant, existing.tenant))).get();
+        const live = earlyDraftPullRequestPolicySchema.safeParse(project?.policy && JSON.parse(project.policy));
+        if (!review.success || JSON.stringify(review.data) !== JSON.stringify(expected) || expected.ci?.state !== 'passed' ||
+            pr?.id !== expected.pullRequestId || pr.publicationStage !== 'draft' || pr.state !== 'open' ||
+            !pr.draftJson || draftPullRequestBindingSchema.parse(JSON.parse(pr.draftJson)).headSha !== expected.candidateSha ||
+            !live.success || live.data.requiredCheckNames.length !== expected.requiredCheckNames.length ||
+            !expected.requiredCheckNames.every(name => live.data.requiredCheckNames.includes(name))) {
+          throw new RunTransitionConflictError('source_occurrence_mismatch');
+        }
+      }
       if (input.testingGuideDecision !== undefined) {
         if (source?.step !== 'implementation.human_review' || input.sourceRunStepId !== source.id ||
             input.testingGuideDecision.pass.gateStepId !== source.id || input.testingGuideDecision.pass.runId !== input.runId) {
@@ -987,7 +1022,7 @@ export class DrizzleRunRepository implements RunRepository {
         terminal: input.terminal,
         failureReason: input.currentStep === 'failed' ? (input.failureReason ?? null) : null,
         updatedAt: nowIso()
-      }).where(and(eq(runs.id, input.runId), eq(runs.terminal, false), eq(runs.currentStep, input.expectedStep)))
+      }).where(and(eq(runs.id, input.runId), eq(runs.terminal, cancelFailedDraft), eq(runs.currentStep, input.expectedStep)))
         .returning().all();
       if (updated === undefined) throw new RunTransitionConflictError('source_step_mismatch');
       const run = this.#rowToRun(updated);
@@ -1004,6 +1039,35 @@ export class DrizzleRunRepository implements RunRepository {
           durationMs: Number.isFinite(duration) && duration >= 0 ? duration : null,
           ...(checkpoint === undefined ? {} : { checkpointResultJson: stringifyJsonValue(jsonValueSchema, checkpoint) })
         }).where(eq(runSteps.id, source.id)).run();
+      }
+      const draft = input.draftPullRequest;
+      if (draft?.kind === 'create') {
+        const facts = createPullRequestInputSchema.parse(draft.facts);
+        if (input.expectedStep !== 'implementation.draft_open' || input.currentStep !== 'implementation.integrate' ||
+            facts.runId !== run.id || facts.tenant !== run.tenant || facts.state !== 'open') {
+          throw new Error('Invalid draft transition.');
+        }
+        tx.insert(pullRequests).values({
+          id: `pr_${randomUUID()}`, runId: run.id, tenant: run.tenant, ownerJson: stringifyJsonValue(nonModelPrincipalSchema, run.owner),
+          provider: facts.provider, number: facts.number, url: facts.url, branch: facts.branch, state: 'open',
+          draftJson: nullableJsonForRow(draftPullRequestBindingSchema, facts.draft), publicationStage: 'draft',
+          createdAt: run.updatedAt, updatedAt: run.updatedAt
+        }).run();
+      } else if (draft) {
+        const promotes = draft.kind === 'promote';
+        if (promotes ? input.expectedStep !== 'pr.open' || input.currentStep !== 'pr.human_review'
+          : !((input.expectedStep === 'implementation.testing_guide' && ['implementation.human_review', 'implementation.integrate', 'failed'].includes(input.currentStep)) ||
+              (input.expectedStep === 'pr.open' && ['pr.integrate', 'pr.finalize', 'failed'].includes(input.currentStep)))) {
+          throw new Error('Invalid draft custody transition.');
+        }
+        const changed = tx.update(pullRequests).set({
+          draftJson: stringifyJsonValue(draftPullRequestBindingSchema, { ...draft.from, headSha: draft.headSha }),
+          ...(promotes ? { publicationStage: 'ready' as const, autocatalystHeadSha: draft.headSha } : {}),
+          updatedAt: run.updatedAt
+        }).where(and(eq(pullRequests.id, draft.id), eq(pullRequests.runId, run.id), eq(pullRequests.tenant, run.tenant),
+          eq(pullRequests.state, 'open'), eq(pullRequests.publicationStage, 'draft'), isNull(pullRequests.autocatalystHeadSha),
+          eq(pullRequests.draftJson, stringifyJsonValue(draftPullRequestBindingSchema, draft.from)))).run();
+        if (changed.changes !== 1) throw new RunTransitionConflictError('source_occurrence_mismatch');
       }
       if (input.publicationProvenance !== undefined) {
         const { pullRequestId, headSha, expectedHeadSha } = input.publicationProvenance;
@@ -1524,6 +1588,7 @@ export class DrizzlePullRequestRepository implements PullRequestRepository {
       url: parsed.url,
       state: parsed.state,
       branch: parsed.branch,
+      ...(parsed.draft ? { draft: parsed.draft, publicationStage: 'draft' } : {}),
       createdAt: now,
       updatedAt: now
     });
@@ -1538,6 +1603,8 @@ export class DrizzlePullRequestRepository implements PullRequestRepository {
       url: entity.url,
       state: entity.state,
       branch: entity.branch,
+      draftJson: nullableJsonForRow(draftPullRequestBindingSchema, entity.draft),
+      publicationStage: entity.publicationStage ?? null,
       createdAt: entity.createdAt,
       updatedAt: entity.updatedAt
     }).run();
@@ -1612,6 +1679,8 @@ export class DrizzlePullRequestRepository implements PullRequestRepository {
       url: row.url,
       state: row.state,
       branch: row.branch,
+      ...(row.draftJson !== null ? { draft: parseJsonValue(draftPullRequestBindingSchema, row.draftJson) } : {}),
+      ...(row.publicationStage !== null ? { publicationStage: row.publicationStage } : {}),
       createdAt: row.createdAt,
       updatedAt: row.updatedAt
     });
@@ -1702,11 +1771,12 @@ export class DrizzleRunStepRepository implements RunStepRepository {
     }
 
     const checkpointResultJson = stringifyJsonValue(jsonValueSchema, input.checkpointResult);
-    this.#database.drizzle
-      .update(runSteps)
-      .set({ checkpointResultJson })
-      .where(eq(runSteps.id, input.runStepId))
-      .run();
+    const changed = this.#database.drizzle.update(runSteps).set({ checkpointResultJson })
+      .where(and(eq(runSteps.id, input.runStepId), input.expectedOpen ? isNull(runSteps.endedAt) : undefined,
+        input.expectedCheckpoint === undefined ? undefined : input.expectedCheckpoint === null
+          ? or(isNull(runSteps.checkpointResultJson), eq(runSteps.checkpointResultJson, 'null'))
+          : eq(runSteps.checkpointResultJson, stringifyJsonValue(jsonValueSchema, input.expectedCheckpoint)))).run();
+    if (changed.changes !== 1) throw new RunTransitionConflictError('source_occurrence_mismatch');
 
     const updatedRow = this.#database.drizzle
       .select()
@@ -2264,6 +2334,7 @@ export class DrizzleConversationIngressRepository implements ConversationIngress
         workKind: input.run.workKind,
         currentStep: input.run.currentStep,
         terminal: input.run.terminal,
+        ...(input.run.earlyDraftPullRequest ? { earlyDraftPullRequest: input.run.earlyDraftPullRequest } : {}),
         ...(input.run.trackedIssue === undefined ? {} : { trackedIssue: input.run.trackedIssue }),
         ...(input.run.testingGuideResult === undefined ? {} : { testingGuideResult: input.run.testingGuideResult }),
         createdAt: now,
@@ -2279,6 +2350,7 @@ export class DrizzleConversationIngressRepository implements ConversationIngress
           workKind: run.workKind,
           currentStep: run.currentStep,
           terminal: run.terminal,
+          earlyDraftPullRequestJson: nullableJsonForRow(earlyDraftPullRequestPolicySchema, run.earlyDraftPullRequest),
           trackedIssueJson: nullableJsonForRow(trackedIssueSchema, run.trackedIssue),
           testingGuideResultJson: nullableJsonForRow(testingGuideResultSchema, run.testingGuideResult),
           createdAt: run.createdAt,

@@ -2484,10 +2484,12 @@ export async function createControlPlaneServer(
           const pr = await domainRepos.pullRequests.findByRun(run.id);
           if (!git || !pr || !credential || pr.id !== id || pr.tenant !== run.tenant ||
               pr.state !== 'open' || pr.branch !== workspace.branch) return false;
-          const marker = await domainRepos.pullRequests.readPublishedHead({ runId: run.id, tenant: run.tenant, pullRequestId: id });
+          const marker = pr.publicationStage === 'draft' ? pr.draft?.headSha :
+            await domainRepos.pullRequests.readPublishedHead({ runId: run.id, tenant: run.tenant, pullRequestId: id });
           const provider = await pullRequestOpenDependencies.codeHosts.get(target.provider).read({ target, credential, number: pr.number });
           const local = await git.readCandidate(workspace);
           return Boolean(marker && provider && provider.number === pr.number && provider.url === pr.url &&
+            (pr.publicationStage !== 'draft' || provider.draft === true) &&
             matchesPublication(provider, workspace, marker, target.provider) && await git.readSource(workspace) === marker && local &&
             (source === undefined || local === source) && (local === marker || await git.isAncestor?.(workspace, marker, local)));
         } catch { return false; }
@@ -2718,7 +2720,8 @@ export async function createControlPlaneServer(
       // Recovery owns lane claims and existing push receipts, not the generic verification upgrader.
       if (await repairLaneRepository.active(run.id)) continue;
       const scope = { runId: run.id, tenant: run.tenant };
-      const reenter = verificationSlot(run.currentStep) !== undefined
+      const draftStep = run.earlyDraftPullRequest && ['implementation.draft_open', 'implementation.testing_guide', 'pr.open'].includes(run.currentStep);
+      const reenter = verificationSlot(run.currentStep) !== undefined || draftStep
         ? orchestrator.admitForDispatch(scope)
         : orchestrator.supersedeUnverifiedGate(scope);
       void reenter.catch(() => {

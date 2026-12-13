@@ -19,7 +19,7 @@ export const repairCauseSchema = z.discriminatedUnion('kind', [
 
 export const repairPrBindingSchema = z.object({
   id: z.string().min(1), headSha: verificationShaSchema, branch: z.string().min(1),
-  base: z.string().min(1), repository: z.string().min(1)
+  base: z.string().min(1), repository: z.string().min(1), draft: z.literal(true).optional()
 }).strict();
 
 export const repairEvidenceSchema = z.object({
@@ -103,6 +103,7 @@ export interface RepairAdmission {
   readonly observedPr?: PullRequest;
   readonly checkNames?: readonly string[];
   readonly ciLimit?: number;
+  readonly draftReadGeneration?: number;
   readonly deadlineMs?: number;
   readonly createFeedback?: { id: string; input: import('@autocatalyst/api-contract').CreateFeedbackInput };
   readonly reopenFeedback?: { id: string; actor: import('@autocatalyst/api-contract').NonModelPrincipal; body: string };
@@ -123,6 +124,7 @@ export interface RepairLaneStore {
   clearDrainedHold(attempt: RepairAttempt, now: string): Promise<void>;
   resume(input: { readonly attempt: RepairAttempt; readonly candidateSha: string; readonly now: string }): Promise<OrchestratedRunResult | null>;
   recoverable(): Promise<readonly RepairAttempt[]>;
+  recoverDraftPublication?(attempt: RepairAttempt, now: string): Promise<boolean>;
   preparePublication(attempt: RepairAttempt, intent: {
     readonly expectedHeadSha: string;
     readonly attestation: NonNullable<ReturnType<typeof import('./pr-publication.js').publicationAttestation>>;
@@ -144,6 +146,7 @@ export interface RepairLaneStore {
     readonly retainWriter?: true;
     readonly candidateSha?: string;
     readonly publication?: { readonly pullRequestId: string; readonly headSha: string; readonly expectedHeadSha?: string };
+    readonly draftPromotion?: Extract<import('./domain-repositories.js').DraftPullRequestTransition, { kind: 'sync' | 'promote' }>;
     readonly terminalPr?: 'merged' | 'closed';
   }): Promise<OrchestratedRunResult | null>;
 }

@@ -18,6 +18,7 @@ const expectedCatalog = {
   'spec.human_review': { phase: 'spec', kind: 'gate', waitingOn: 'human', roles: [] },
   'implementation.plan': { phase: 'implementation', kind: 'work', waitingOn: 'ai', roles: ['implementer'] },
   'implementation.integrate_before_build': { phase: 'implementation', kind: 'work', waitingOn: 'system', roles: [] },
+  'implementation.draft_open': { phase: 'implementation', kind: 'work', waitingOn: 'system', roles: [] },
   'implementation.integrate': { phase: 'implementation', kind: 'work', waitingOn: 'system', roles: [] },
   'implementation.verify': { phase: 'implementation', kind: 'work', waitingOn: 'system', roles: [] },
   'implementation.build': { phase: 'implementation', kind: 'work', waitingOn: 'ai', roles: ['implementer', 'reviewer'] },

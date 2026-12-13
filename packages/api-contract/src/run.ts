@@ -2,6 +2,8 @@ import { z } from 'zod';
 
 import { nonModelPrincipalSchema, requireTenantMatchesOwner, testingGuideResultSchema, trackedIssueSchema } from './domain-value-objects.js';
 
+import { earlyDraftPullRequestPolicySchema } from './project.js';
+
 export const runWorkKindSchema = z.string().min(1);
 
 export const waitingOnSchema = z.enum(['system', 'ai', 'human', 'none']);
@@ -33,6 +35,7 @@ export const runSchema = z.object({
   // terminality to the workflow step catalog's waiting_on-derived source of truth when that feature lands.
   terminal: z.boolean(),
   trackedIssue: trackedIssueSchema.optional(),
+  earlyDraftPullRequest: earlyDraftPullRequestPolicySchema.optional(),
   testingGuideResult: testingGuideResultSchema.optional(),
   failureReason: z.string().min(1).optional(),
   createdAt: z.string().datetime(),
@@ -49,6 +52,7 @@ export const createRunInputSchema = z.object({
   // terminality to the workflow step catalog's waiting_on-derived source of truth when that feature lands.
   terminal: z.boolean(),
   trackedIssue: trackedIssueSchema.optional(),
+  earlyDraftPullRequest: earlyDraftPullRequestPolicySchema.optional(),
   testingGuideResult: testingGuideResultSchema.optional()
 }).strict().superRefine(requireTenantMatchesOwner);
 

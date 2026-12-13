@@ -6,6 +6,15 @@ import type { SpecFreezeResult } from './spec-freeze.js';
 
 export const initialPullRequestBase = 'main';
 export const publicationRefreshLimit = 2;
+export function matchesEarlyDraftRemote(target: CodeHostTarget, remote: string, fixtureOverride?: string): boolean {
+  if (target.provider !== 'github' || !/^[a-z\d_.-]+\/[a-z\d_.-]+$/iu.test(repositorySlug(target)) ||
+      repositorySlug(target).split('/').some(part => part === '.' || part === '..')) return false;
+  const canonical = `https://github.com/${repositorySlug(target)}`.toLowerCase();
+  const value = remote.toLowerCase();
+  return value === canonical || value === canonical + '.git' ||
+    remote === fixtureOverride && (remote.startsWith('/') || remote.startsWith('file:///'));
+}
+
 export const fullGitSha = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u);
 
 export interface PublicationWorkspace {
@@ -55,7 +64,7 @@ export interface PublicationGitPort {
   readTree?(input: PublicationWorkspace, commit: string): Promise<string | null>;
   verifyFreeze(input: PublicationWorkspace, reviewedSha: string, freeze: SpecFreezeResult): Promise<boolean>;
   sameTree(input: PublicationWorkspace, first: string, second: string): Promise<boolean>;
-  pushCandidate(input: PublicationWorkspace, headSha: string, expectedOldHead?: string, authorize?: () => Promise<boolean>): Promise<'pushed' | 'already_present' | 'unverified'>;
+  pushCandidate(input: PublicationWorkspace, headSha: string, expectedOldHead?: string | null, authorize?: () => Promise<boolean>): Promise<'pushed' | 'already_present' | 'unverified'>;
 }
 
 export interface PublicationBindingDependencies {

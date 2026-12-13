@@ -1,3 +1,8 @@
+import { draftCheckSchema, type DraftReview, type Project, type PullRequest } from '@autocatalyst/api-contract';
+import { checkedDraftState, checkpointFields, draftRefreshCount, draftReview, latestDraftOperation,
+  matchesDraftIdentity, publicDraftCheckpoint, runDraftOperation, sameDraftPolicy } from './early-draft.js';
+import { matchesEarlyDraftRemote, safePublicationText } from './pr-publication.js';
+import type { DraftPullRequestTransition } from './domain-repositories.js';
 import type { DocsReadinessCategory } from "@autocatalyst/api-contract";
 import { authorDocsCompaction, type DocsCompactionFailure } from './docs-compaction.js';
 import {
@@ -23,7 +28,7 @@ import { repairHostCommits, repairIntegrationStep, repairOccurrence, repairRetur
   type RepairPosition } from './repair-lane.js';
 import { loadRepairPromptEvidence } from './repair-prompt-evidence.js';
 import { executeRepair, recoverRepairAttempt, type RepairWorkerDependencies } from './pr-repair-worker.js';
-import { readPullRequest } from './pr-lifecycle.js';
+import { enrichCiFailure, readPullRequest } from './pr-lifecycle.js';
 import type { Feedback } from '@autocatalyst/api-contract';
 import { eligibleSpecFinding, publicSpecCheckpoint, type SpecQuestionPause } from './spec-convergence.js';
 import type {
@@ -215,7 +220,14 @@ export interface CreateOrchestratedConversationInput {
   readonly testingGuideResult?: TestingGuideResult;
 }
 
+const draftApprovalProof = Symbol('draftApprovalProof');
+type DraftApprovalProof = { review: DraftReview; project: Project; docsBasis?: DocsBasis };
+
 export interface ApplyOrchestratedDirectiveInput {
+  readonly [draftApprovalProof]?: DraftApprovalProof;
+  readonly openDraft?: true;
+  readonly refreshDraftReview?: true;
+  readonly draftPullRequest?: DraftPullRequestTransition;
   readonly runId: string;
   readonly directive: RunDirective;
   readonly tenant: string;
@@ -316,7 +328,7 @@ type CreateImplementationFeedbackInput = ImplementationGateMutationInput & {
 interface PrReviewObservation {
   readonly run: Run;
   readonly gate: RunStep;
-  readonly pr?: import('@autocatalyst/api-contract').PullRequest;
+  readonly pr?: PullRequest;
   readonly binding?: NonNullable<import('./repair-lane.js').RepairEvidence['pr']>;
 }
 
@@ -521,13 +533,25 @@ export class DefaultOrchestrator implements Orchestrator {
     this.#pullRequestOpenDependencies = options.pullRequestOpenDependencies;
   }
 
+  async #pinEarlyDraft(workKind: string, tenant: string, projectId?: string, topicId?: string) {
+    const deps = this.#pullRequestOpenDependencies;
+    if (!deps || !['feature', 'enhancement', 'bug', 'chore'].includes(workKind)) return {};
+    if (!projectId && topicId) {
+      const topic = await deps.topics.findById(topicId);
+      const conversation = topic?.tenant === tenant ? await deps.conversations.findById(topic.conversationId) : null;
+      if (conversation?.tenant === tenant) projectId = conversation.projectId;
+    }
+    const project = projectId ? await deps.projects.findById(projectId) : null;
+    return project?.tenant === tenant && project.earlyDraftPullRequest ? { earlyDraftPullRequest: project.earlyDraftPullRequest } : {};
+  }
+
   async createRun(input: CreateOrchestratedRunInput): Promise<OrchestratedRunResult> {
     let state: RunLifecycleState;
     try {
       state = await startRunLifecycle({
         runs: this.#runs,
         workflowResolver: this.#workflowResolver,
-        run: input,
+        run: { ...input, ...await this.#pinEarlyDraft(input.workKind, input.tenant, undefined, input.topicId) },
         beforePersist: workflow => this.#requireDocsReadiness(workflow, input.tenant),
         ...(this.#clock !== undefined ? { clock: this.#clock } : {})
       });
@@ -615,6 +639,7 @@ export class DefaultOrchestrator implements Orchestrator {
           owner: input.owner,
           tenant: input.tenant,
           workKind: input.workKind,
+          ...await this.#pinEarlyDraft(workKind, tenant, projectId),
           currentStep: step.id,
           terminal: deriveRunTerminal(step.id),
           ...(input.trackedIssue !== undefined ? { trackedIssue: input.trackedIssue } : {}),
@@ -695,7 +720,7 @@ export class DefaultOrchestrator implements Orchestrator {
         const result = await this.#applyDirectiveUnderLock(directive, source, decision, docsTransition);
         // The next dispatch needs its persisted checkpoint, including a private spec answer.
         await admit(result);
-        return { ...result, runStep: { ...result.runStep, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(result.runStep.checkpointResult)) } };
+        return { ...result, runStep: { ...result.runStep, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(result.runStep.checkpointResult))) } };
       }, admit);
     } finally {
       if (this.#runMutationTails.get(key) === tail) this.#runMutationTails.delete(key);
@@ -727,6 +752,18 @@ export class DefaultOrchestrator implements Orchestrator {
 
   cancelRun(input: OperatorTransitionInput): Promise<OrchestratedRunResult> {
     return this.#withRunMutation(input, async (applyDirective) => {
+      const stopped = await this.#runs.findById(input.runId);
+      if (stopped?.tenant === input.tenant && stopped.currentStep === 'failed' && !stopped.archivedAt &&
+          stopped.failureReason?.startsWith('draft_') && input.principal.kind === 'human') {
+        const gate = await this.#openRunStep(stopped);
+        if (!gate) throw this.#draftConflict();
+        const moved = await this.#runs.recordRunStepTransition({ runId: stopped.id, expectedStep: 'failed',
+          currentStep: 'canceled', terminal: true, cancelFailedDraft: true, sourceRunStepId: gate.id,
+          runStep: buildEntryRunStep(getRunStepDefinition('canceled')!, this.#repairClock()) });
+        this.#signalCommittedCancellation(input);
+        await this.#publishEvent({ ...input, ...moved, directive: 'cancel', fromStep: 'failed', toStep: 'canceled' });
+        return moved;
+      }
       for (let attempt = 0; attempt < 3; attempt++) {
         const run = await this.#requireOperatorRun(input);
         try {
@@ -847,7 +884,25 @@ export class DefaultOrchestrator implements Orchestrator {
     return this.#withRunMutation(input, (applyDirective) => applyDirective(input));
   }
 
-  reopenFailedRun(input: RecoverFailedRunInput, tenant: string): Promise<RecoverFailedRunResult> {
+  async reopenFailedRun(input: RecoverFailedRunInput, tenant: string): Promise<RecoverFailedRunResult> {
+    const stoppedRun = await this.#runs.findById(input.runId);
+    if (stoppedRun?.tenant === tenant && stoppedRun.currentStep === 'failed' && stoppedRun.failureReason?.startsWith('draft_')) {
+      const transport = await this.#draftTransport(stoppedRun, input.reDispatchStep !== 'pr.open').catch(() => null);
+      if (!transport) throw this.#draftConflict();
+      const { binding, git, port, deps, repository } = transport;
+      const source = checkpointFields(input.destinationCheckpointResult)['draftSource'];
+      if (await git.workspaceHeld?.(binding.workspace) || !await git.readTarget(binding.workspace) ||
+          typeof source === 'string' && await git.readCandidate(binding.workspace) !== source) throw this.#draftConflict();
+      const pr = await deps.pullRequests.findByRun(stoppedRun.id);
+      if (input.reDispatchStep === 'implementation.integrate' && pr?.publicationStage === 'draft') {
+        const facts = await port.read({ target: binding.target, credential: binding.credential, number: pr.number, deadlineMs: Date.now() + 15_000 }).catch(() => null);
+        if (!facts || facts.state !== 'open' || facts.draft !== true || !matchesDraftIdentity(facts, binding, pr) ||
+            facts.headSha !== pr.draft?.headSha || await git.readSource(binding.workspace) !== pr.draft?.headSha) throw this.#draftConflict();
+      }
+      const history = await repository.listByRun(stoppedRun.id);
+      const create = latestDraftOperation(history, 'create', stoppedRun);
+      if (create?.phase === 'push_intent') throw this.#draftConflict();
+    }
     return this.#withRunMutation({ runId: input.runId, tenant }, async () => {
       if (this.#runs.recoverFailedRun === undefined) {
         throw new OrchestratorError('persistence_failed', 'Run repository does not support recovery.');
@@ -871,6 +926,9 @@ export class DefaultOrchestrator implements Orchestrator {
           await docs.git.requireBase(workspace, input.reDispatchStep === 'docs.update' ? basis.baseline : undefined);
         } catch { throw this.#docsConflict('stale_docs_base'); }
       }
+      if (stoppedRun?.failureReason?.startsWith('draft_') && (run.failureReason !== stoppedRun.failureReason ||
+          (input.reDispatchStep !== 'pr.open' && this.#pullRequestOpenDependencies && !await resolvePublicationProject(run, this.#pullRequestOpenDependencies)
+            .then(project => sameDraftPolicy(run, project)).catch(() => false)))) throw this.#draftConflict();
       if (run.archivedAt !== undefined && run.currentStep === 'failed') throw new ArchivedRunRecoveryError();
       return this.#runs.recoverFailedRun(input);
     });
@@ -900,6 +958,32 @@ export class DefaultOrchestrator implements Orchestrator {
       throw new OrchestratorError('terminal_run', `Run '${input.runId}' is terminal.`);
     }
     const fromStep = existing.currentStep;
+    let approvedDraft: DraftReview | undefined;
+    const prDeps = this.#pullRequestOpenDependencies;
+    const draftPr = existing.earlyDraftPullRequest && (fromStep === 'implementation.human_review' || fromStep === 'pr.finalize')
+      ? await prDeps?.pullRequests.findByRun(existing.id) : undefined;
+    const implementationGate = fromStep === 'implementation.human_review' && input.directive === 'advance' && existing.earlyDraftPullRequest
+      ? await this.#openRunStep(existing) : undefined;
+    if (implementationGate && (draftPr?.publicationStage === 'draft' || draftReview(implementationGate))) {
+      const gate = implementationGate;
+      const proof = input[draftApprovalProof];
+      const current = draftReview(gate);
+      const project = prDeps && await resolvePublicationProject(existing, prDeps).catch(() => null);
+      if (input.origin !== 'human' || input.principal?.kind !== 'human' || !proof || !current || !gate ||
+          input.expectedStepId !== gate.id || current.ci?.state !== 'passed' || current.ci.checkedSha !== current.candidateSha ||
+          current.pullRequestId !== draftPr?.id || draftPr.state !== 'open' || draftPr.publicationStage !== 'draft' ||
+          draftPr.draft?.headSha !== current.candidateSha ||
+          current.generation !== proof.review.generation || current.ci.generation !== proof.review.ci?.generation ||
+          project?.id !== proof.project.id || !sameDraftPolicy(existing, project) ||
+          JSON.stringify(project.hostRepository) !== JSON.stringify(proof.project.hostRepository) ||
+          JSON.stringify(project.codeHostSetting) !== JSON.stringify(proof.project.codeHostSetting)) throw this.#draftConflict();
+      approvedDraft = current;
+    }
+    if ((input.openDraft || input.refreshDraftReview || input.draftPullRequest) && input.origin !== 'system') {
+      throw new OrchestratorError('invalid_transition', 'Only the host can authorize a draft transition.');
+    }
+    const finalizerReturn = draftPr?.publicationStage === 'draft' && fromStep === 'pr.finalize' &&
+      input.directive === 'revise' && !input.refreshPublication;
     const lanes = this.#pullRequestOpenDependencies?.repairLane;
     if (lanes) {
       const active = await lanes.store.active(existing.id);
@@ -954,13 +1038,14 @@ export class DefaultOrchestrator implements Orchestrator {
           if (workflow.steps.includes(continuation)) {
             const pullRequests = this.#pullRequestOpenDependencies?.pullRequests;
             const pr = await pullRequests?.findByRun(existing.id);
-            const head = pr?.state === 'open' ? await pullRequests?.readPublishedHead?.({
+            const head = pr?.state === 'open' && pr.publicationStage === 'draft' ? pr.draft?.headSha : pr?.state === 'open' ? await pullRequests?.readPublishedHead?.({
               runId: existing.id, tenant: existing.tenant, pullRequestId: pr.id
             }) : undefined;
             if (!pr || (continuation === 'pr.finalize' && pr.state === 'open' && pr.tenant === existing.tenant && head)) {
               const opened = await lanes.store.admit({ run: existing, origin: occurrence,
                 evidence: { cause: { kind: 'local', handoff }, ...(pr && head ? {
-                  pr: { id: pr.id, headSha: head, branch: handoff.branch, base: handoff.base, repository: handoff.repository }
+                  pr: { id: pr.id, headSha: head, branch: handoff.branch, base: handoff.base, repository: handoff.repository,
+                    ...(pr.publicationStage === 'draft' ? { draft: true as const } : {}) }
                 } : {}) }, returnStep: continuation, cap: lanes.cap,
                 now: this.#repairClock(), ...(input.checkpointResult !== undefined ? { checkpoint: input.checkpointResult } : {})
               });
@@ -1022,8 +1107,14 @@ export class DefaultOrchestrator implements Orchestrator {
       : undefined;
 
     const origin = input.origin ?? 'runner';
-    const checkpoint = fromStep === 'implementation.human_review' && input.directive === 'revise' &&
-      origin === 'human' && input.principal?.kind === 'human' ? implementationRevisionMarker : input.checkpointResult;
+    const revisionDraftReview = fromStep === 'implementation.human_review' && input.directive === 'revise' && origin === 'human' && existing.earlyDraftPullRequest
+      ? draftReview(source?.runStep ?? await this.#openRunStep(existing)) : undefined;
+    const checkpoint = approvedDraft ? { verificationStepId: approvedDraft.verificationStepId, draftReview: approvedDraft, draftApproved: true }
+      : fromStep === 'implementation.human_review' && input.directive === 'revise' &&
+      origin === 'human' && input.principal?.kind === 'human' ? {
+        ...implementationRevisionMarker,
+        ...(revisionDraftReview ? { draftReview: revisionDraftReview } : {})
+      } : input.checkpointResult;
     if (origin === 'system' && (fromStep === 'pr.finalize' || fromStep === 'pr.open') &&
         checkpoint !== null && typeof checkpoint === 'object' && !Array.isArray(checkpoint) &&
         'kind' in checkpoint && checkpoint.kind === 'publication_stop' && 'code' in checkpoint) {
@@ -1130,13 +1221,19 @@ export class DefaultOrchestrator implements Orchestrator {
         ...(docsTransition === undefined ? {} : { docsTransition }),
         ...(input.refreshPublication ? { refreshPublication: true, ...(this.#verification ? { verifyPublicationRefresh: true } : {}) } : {}),
         ...(input.reopenVerifiedDocs ? { reopenVerifiedDocs: true } : {}),
+        ...(input.openDraft ? { openDraft: true } : {}),
+        ...(approvedDraft ? { expectedDraftReview: approvedDraft } : {}),
+        ...(input.draftPullRequest ? { draftPullRequest: input.draftPullRequest } : {}),
+        ...(finalizerReturn || input.refreshDraftReview ? { refreshDraftReview: true } : {}),
         ...(input.publicationProvenance !== undefined ? { publicationProvenance: input.publicationProvenance } : {}),
         ...(checkpoint !== undefined ? { checkpointResult: checkpoint } : {}),
-        ...(input.destinationCheckpointResult !== undefined ? { destinationCheckpointResult: input.destinationCheckpointResult } : {}),
+        ...(finalizerReturn ? { destinationCheckpointResult: { draftEpochReset: true } } :
+          input.destinationCheckpointResult !== undefined ? { destinationCheckpointResult: input.destinationCheckpointResult } : {}),
         ...(normalizedFailureReason !== undefined ? { reason: normalizedFailureReason } : {}),
         ...(this.#clock !== undefined ? { clock: this.#clock } : {})
       });
     } catch (error) {
+      if (approvedDraft && error instanceof RunLifecycleError && error.code === 'source_occurrence_mismatch') throw this.#draftConflict();
       if (error instanceof RunLifecycleError && decision !== undefined) {
         if (error.cause instanceof TestingGuidePassConflictError) throw testingPassConflict(error.cause);
         if (error.code === 'source_occurrence_mismatch' || error.code === 'source_step_mismatch') {
@@ -1247,7 +1344,7 @@ export class DefaultOrchestrator implements Orchestrator {
           const current = await this.#runs.findById(run.id);
           const step = current === null ? null : await this.#openRunStep(current);
           if (current !== null && step !== null) {
-            result = { run: current, runStep: { ...step, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(step.checkpointResult)) } };
+            result = { run: current, runStep: { ...step, checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(step.checkpointResult))) } };
           } else failure = new OrchestratorError('conflict', 'Dispatch source changed.');
         } else {
           failure = error;
@@ -1276,7 +1373,9 @@ export class DefaultOrchestrator implements Orchestrator {
     this.#shuttingDown = true;
     const active = [...this.#dispatchReservations.values()].filter(job => job.controller);
     for (const job of active) job.controller?.abort();
-    await Promise.allSettled(active.filter(job => verificationSlot(job.run.currentStep) || repairOccurrence(job.runStep)).map(job => job.result));
+    await Promise.allSettled(active.filter(job => verificationSlot(job.run.currentStep) || repairOccurrence(job.runStep) ||
+      job.run.earlyDraftPullRequest && ['implementation.draft_open','implementation.testing_guide','pr.open'].includes(job.run.currentStep)
+    ).map(job => job.result));
   }
 
   async dispatch(input: DispatchRunInput): Promise<OrchestratedRunResult> {
@@ -1614,6 +1713,22 @@ export class DefaultOrchestrator implements Orchestrator {
           // Non-fatal: pr-open-handler will surface a clear error if summary is missing
         }
       }
+      if (run.earlyDraftPullRequest && source.runStep && result.checkpointResult.outcome === 'converged') {
+        const deps = this.#pullRequestOpenDependencies;
+        const project = deps && await resolvePublicationProject(run, deps).catch(() => null);
+        const existing = await deps?.pullRequests.findByRun(run.id);
+        const history = await this.#runSteps?.listByRun(run.id) ?? [];
+        const draftWasAttempted = history.some(step => step.step === 'implementation.draft_open' &&
+          checkpointFields(step.checkpointResult)['draftOperation'] !== undefined);
+        if (!existing && draftWasAttempted) return apply({ ...input, directive: 'fail', origin: 'system', reason: 'draft_binding_changed' });
+        if (!existing && (!project || sameDraftPolicy(run, project))) {
+          const head = result.checkpointResult.reworkSourceSha ?? [...result.checkpointResult.rounds].reverse()
+            .map(round => round.implementerCommitSha).find(sha => fullGitSha.safeParse(sha).success) ??
+            verificationCheckpoint(priorOccurrence(history, source.runStep))?.activity.candidateSha;
+          return apply({ ...input, directive: 'advance', origin: 'system', openDraft: true,
+            checkpointResult: enrichedCheckpoint as JsonValue, destinationCheckpointResult: { draftSource: head ?? null } });
+        }
+      }
       return apply({
         runId: input.runId,
         directive: 'advance',
@@ -1864,7 +1979,7 @@ export class DefaultOrchestrator implements Orchestrator {
         // run never advances to pr.open with an unfrozen spec.
         let publishSha = integrated?.headSha;
         const isSpecBearingWorkflow = run.workKind === 'feature' || run.workKind === 'enhancement';
-        if (!claimed?.evidence.pr && isSpecBearingWorkflow && this.#specFreezeDependencies !== undefined) {
+        if ((!claimed?.evidence.pr || claimed.evidence.pr.draft) && isSpecBearingWorkflow && this.#specFreezeDependencies !== undefined) {
           if (this.#resolveWorkspaceContext === undefined) {
             this.#logger?.warn('Spec freeze configured without workspace context resolver.', { runId: input.runId });
             return apply({
@@ -1990,6 +2105,8 @@ export class DefaultOrchestrator implements Orchestrator {
     const publicationInput = !lane && slot.placement === 'pr_finalization'
       ? existing?.publicationInput ?? (slot.integrate ? step.checkpointResult : verificationCheckpoint(previous)?.publicationInput ?? step.checkpointResult)
       : undefined;
+    const draftInput = checkpointFields(step.checkpointResult);
+    const draftSource = fullGitSha.safeParse(draftInput['draftSource']);
     let state: VerificationCheckpoint = {
       kind: 'verification_slot', activity: {
         kind: slot.integrate ? 'target_integration' : 'project_verification',
@@ -1998,6 +2115,8 @@ export class DefaultOrchestrator implements Orchestrator {
       ...(position ? { repair: position } : {}),
       ...(lastCheck ? { lastCheck } : {}),
       ...(publicationInput != null ? { publicationInput } : {}),
+      ...(draftSource.success ? { draftSource: draftSource.data } : {}),
+      ...(draftInput['draftEpochReset'] === true ? { draftEpochReset: true } : {}),
       ...(recovery.success ? { recovery: recovery.data } : {})
     };
     const activity = state.activity;
@@ -2072,18 +2191,19 @@ export class DefaultOrchestrator implements Orchestrator {
     const workspace = lane?.evidence.pr ? { ...binding.workspace, base: lane.evidence.pr.base } : binding.workspace;
     const checkExactPr = async () => {
       const pinned = lane?.evidence.pr;
-      if (!lastCheck || !pinned) return true;
+      if (!pinned || (!lastCheck && !pinned.draft)) return true;
       const pr = await deps.pullRequests.findByRun(run.id);
       if (!pr || pr.id !== pinned.id || pr.tenant !== run.tenant || pr.state !== 'open' ||
           await git.readSource(workspace) !== pinned.headSha) return false;
       const read = await readPullRequest(run, pr, this.#pullRequestLifecycleDependencies(), true, Date.now() + 30_000);
       return read.kind === 'observed' && read.facts.state === 'open' && read.facts.headSha === pinned.headSha &&
         read.facts.branch === pinned.branch && read.facts.baseBranch === pinned.base && read.facts.url === pr.url &&
-        read.facts.headRepository?.toLowerCase() === pinned.repository.toLowerCase();
+        read.facts.headRepository?.toLowerCase() === pinned.repository.toLowerCase() &&
+        (!pinned.draft || pr.publicationStage === 'draft' && read.facts.draft === true);
     };
     if (lane?.evidence.pr && (workspace.branch !== lane.evidence.pr.branch ||
         workspace.repository.toLowerCase() !== lane.evidence.pr.repository.toLowerCase() ||
-        (lastCheck ? !await checkExactPr() : await git.readSource(workspace) !== lane.evidence.pr.headSha))) return block('repair_remote_changed');
+        (lastCheck || lane.evidence.pr.draft ? !await checkExactPr() : await git.readSource(workspace) !== lane.evidence.pr.headSha))) return block('repair_remote_changed');
     if (((slot.integrate || lastCheck) && await executor?.workspaceHeld?.(workspace.workspaceRepoRoot)) ||
         (!slot.integrate && await git.workspaceHeld?.(workspace))) return block('verification_workspace_held', true);
     activity.repository = workspace.repository;
@@ -2156,6 +2276,9 @@ export class DefaultOrchestrator implements Orchestrator {
         expectedSource = verificationCheckpoint(lastStopped)?.activity.sourceSha;
       } else if (!expectedSource && step.step === 'implementation.integrate' && lastStopped?.step === 'implementation.verify') {
         expectedSource = verificationCheckpoint(lastStopped)?.activity.candidateSha;
+      }
+      if (expectedSource === undefined) {
+        if (draftSource.success) expectedSource = draftSource.data;
       }
       if (expectedSource === undefined && previous?.step === 'implementation.build') {
         const build = convergenceCheckpointSchema.safeParse(previous.checkpointResult);
@@ -2331,6 +2454,97 @@ export class DefaultOrchestrator implements Orchestrator {
     return finish('passed');
   }
 
+  #draftConflict(): OrchestratorError {
+    return new OrchestratorError('conflict', 'The draft candidate or checks changed. Refresh and confirm again.',
+      { details: { code: 'draft_review_changed' } });
+  }
+
+  async #draftTransport(run: Run, early = true) {
+    const deps = this.#pullRequestOpenDependencies;
+    const repository = this.#runSteps;
+    if (!deps?.publicationGit || !this.#runWorkspaceMetadata || !repository) throw this.#draftConflict();
+    const binding = await resolvePublicationBinding(run, { ...deps, runWorkspaceMetadata: this.#runWorkspaceMetadata });
+    if (!matchesEarlyDraftRemote(binding.target, binding.workspace.remote, deps.publicationRemoteOverride) ||
+        (early && !sameDraftPolicy(run, binding.project))) throw this.#draftConflict();
+    return { deps, binding, repository, git: deps.publicationGit, port: deps.codeHosts.get('github') };
+  }
+
+  async #ownsDraftOperation(source: DispatchSource, transport: { binding: Awaited<ReturnType<typeof resolvePublicationBinding>>; deps: PullRequestOpenWiringDependencies }) {
+    const { run } = source;
+    if (this.#shuttingDown || !await this.#dispatchSourceMatches(source)) return false;
+    const live = await resolvePublicationProject(run, transport.deps).catch(() => null);
+    return !!live && sameDraftPolicy(run, live) &&
+      !await this.#verification?.executor.workspaceHeld?.(transport.binding.workspace.workspaceRepoRoot) &&
+      JSON.stringify(live.hostRepository) === JSON.stringify(transport.binding.project.hostRepository) &&
+      JSON.stringify(live.codeHostSetting) === JSON.stringify(transport.binding.project.codeHostSetting);
+  }
+
+  async #dispatchDraftOpen(source: DispatchSource, commit: CommitDispatchTransition): Promise<OrchestratedRunResult> {
+    const { run, runStep: step } = source;
+    if (!step || !this.#runSteps || !this.#pullRequestOpenDependencies) throw new StaleDispatchError();
+    const scope = { runId: run.id, tenant: run.tenant, expectedStepId: step.id, origin: 'system' as const };
+    const history = await this.#runSteps.listByRun(run.id);
+    const prior = latestDraftOperation(history, 'create', run);
+    const candidate = checkpointFields(step.checkpointResult)['draftSource'] ?? prior?.head;
+    const stop = (code: string, operation = prior) => commit(apply => apply({ ...scope, directive: 'fail',
+      reason: code, checkpointResult: { kind: 'draft_stop', code, timestamp: this.#repairClock(),
+        draftSource: candidate ?? null, ...(operation ? { draftOperation: operation } : {}) } }));
+    const project = await resolvePublicationProject(run, this.#pullRequestOpenDependencies).catch(() => null);
+    if (project && !sameDraftPolicy(run, project) && !prior) return commit(apply => apply({ ...scope, directive: 'advance',
+      checkpointResult: { kind: 'draft_skipped' },
+      ...(typeof candidate === 'string' ? { destinationCheckpointResult: { draftSource: candidate } } : {}) }));
+    if (!fullGitSha.safeParse(candidate).success) return stop('draft_candidate_unavailable');
+    const transport = await this.#draftTransport(run).catch(() => null);
+    if (!transport || !this.#verification || !this.#testingGuides) return stop('draft_binding_changed');
+    const { repository, git, binding, port } = transport;
+    const target = await git.readTarget(binding.workspace);
+    if (!target) return stop('draft_target_unavailable');
+    const build = [...history].sort((a,b) => b.occurrence.index - a.occurrence.index).find(row => row.step === 'implementation.build');
+    const summary = checkpointFields(checkpointFields(build?.checkpointResult)['cumulativeSummary']);
+    const description = typeof summary['cumulativeSummary'] === 'string' ? safePublicationText(summary['cumulativeSummary']) : null;
+    const checkpoint = (operation: NonNullable<typeof prior>) => ({ kind: 'draft_open_operation', draftSource: candidate as string, draftOperation: operation });
+    let journal = step.checkpointResult;
+    const outcome = await runDraftOperation({ kind: 'create', run, step, binding, git, port, head: candidate as string, target, prior,
+      content: { title: 'Draft implementation', body: description ?? 'Implementation has converged. Verification and approval are pending.' },
+      authorize: () => this.#ownsDraftOperation(source, transport),
+      save: async operation => {
+        const result = await commit(async () => ({ run, runStep: await repository.updateCheckpoint({
+          ...scope, runStepId: step.id, checkpointResult: checkpoint(operation), expectedOpen: true, expectedCheckpoint: journal
+        }) }));
+        journal = result.runStep.checkpointResult;
+      }
+    });
+    if (outcome.kind !== 'confirmed') return stop(outcome.kind === 'target_changed' ? 'draft_target_changed' : outcome.code, outcome.operation);
+    return commit(async apply => {
+      if (!await this.#ownsDraftOperation(source, transport)) return apply({ ...scope, directive: 'fail', reason: 'draft_binding_changed' });
+      const { facts } = outcome;
+      return apply({ ...scope, directive: 'advance',
+        draftPullRequest: { kind: 'create', facts: { runId: run.id, tenant: run.tenant, owner: run.owner,
+          provider: facts.provider, number: facts.number, url: facts.url, branch: facts.branch, state: 'open',
+          draft: { repository: binding.workspace.repository, base: binding.workspace.base, headSha: candidate as string } } },
+        checkpointResult: { kind: 'draft_opened', headSha: candidate as string, url: facts.url, timestamp: this.#repairClock(),
+          draftOperationComplete: 'create' },
+        destinationCheckpointResult: { draftSource: candidate as string }
+      });
+    });
+  }
+
+  async #refreshDraftTarget(run: Run, step: RunStep, candidateSha: string,
+    apply: ApplyLockedDirective, sync?: DraftPullRequestTransition): Promise<OrchestratedRunResult> {
+    const history = await this.#runSteps?.listByRun(run.id) ?? [];
+    const exhausted = draftRefreshCount(history) >= 2;
+    return apply({ runId: run.id, tenant: run.tenant, expectedStepId: step.id, origin: 'system',
+      ...(exhausted ? { directive: 'fail', reason: 'draft_target_refresh_exhausted' } :
+        { directive: 'revise', ...(step.step === 'implementation.human_review' ? { refreshDraftReview: true } : {}),
+          destinationCheckpointResult: { draftSource: candidateSha } }),
+      ...(sync ? { draftPullRequest: sync } : {}),
+      checkpointResult: { ...checkpointFields(step.checkpointResult), kind: 'draft_stop',
+        code: exhausted ? 'draft_target_refresh_exhausted' : 'draft_target_changed', draftSource: candidateSha,
+        timestamp: this.#repairClock(), ...(sync ? { draftOperationComplete: 'sync' } : {}),
+        ...(!exhausted ? { draftTargetRefresh: true } : {}) }
+    }, { run, runStep: step });
+  }
+
   async #dispatchTestingGuide(
     source: DispatchSource,
     commitTransition: CommitDispatchTransition,
@@ -2382,7 +2596,62 @@ export class DefaultOrchestrator implements Orchestrator {
           directive: 'fail', origin: 'system', reason: 'verification_candidate_changed' }));
       }
     }
+    const pullRequest = run.earlyDraftPullRequest ? await this.#pullRequestOpenDependencies?.pullRequests.findByRun(run.id) : undefined;
+    let draftGate: DraftReview | undefined;
+    let draftTransition: DraftPullRequestTransition | undefined;
+    let syncTransport: { binding: Awaited<ReturnType<typeof resolvePublicationBinding>>; deps: PullRequestOpenWiringDependencies } | undefined;
+    if (pullRequest?.publicationStage === 'draft' && (!authored || !('reason' in authored))) {
+      const activity = verificationCheckpoint(verifiedStep)?.activity;
+      const target = activity?.targetSha;
+      const stop = (code: string, operation?: JsonValue, terminal?: 'closed' | 'merged') => commitTransition(async apply => {
+        if (terminal && pullRequest.state === 'open') {
+          await this.#pullRequestOpenDependencies?.pullRequests.updateState({ ...scope, state: terminal,
+            updatedAt: this.#repairClock(), expectedState: 'open' });
+        }
+        return apply({ ...scope, expectedStepId: runStep.id, directive: 'fail', origin: 'system', reason: code,
+          checkpointResult: { kind: 'draft_stop', code, timestamp: this.#repairClock(), draftSource: candidateSha ?? null,
+            ...(operation === undefined ? checkpointFields(runStep.checkpointResult) : { draftOperation: operation }) } });
+      });
+      const transport = await this.#draftTransport(run).catch(() => null);
+      if (!transport || !candidateSha || !verifiedStep || !target || !pullRequest.draft ||
+          activity?.repository !== transport.binding.workspace.repository || activity.branch !== transport.binding.workspace.branch ||
+          activity.base !== transport.binding.workspace.base) return stop('draft_binding_changed');
+      const { repository: steps, binding, git, port } = transport;
+      const history = await steps.listByRun(run.id);
+      let journal = runStep.checkpointResult;
+      const sync = await runDraftOperation({ kind: 'sync', run, step: runStep, binding, git, port,
+        head: candidateSha, target, pr: pullRequest, prior: latestDraftOperation(history, 'sync', run),
+        authorize: () => this.#ownsDraftOperation(source, transport),
+        save: async operation => {
+          const result = await commitTransition(async () => ({ run, runStep: await steps.updateCheckpoint({
+            ...scope, runStepId: runStep.id, expectedOpen: true, expectedCheckpoint: journal,
+            checkpointResult: { ...checkpointFields(runStep.checkpointResult), draftOperation: operation }
+          }) }));
+          journal = result.runStep.checkpointResult;
+        }
+      });
+      if (sync.kind === 'target_changed') {
+        if (sync.operation && !sync.confirmedHead) return stop('draft_target_changed', sync.operation);
+        return commitTransition(async apply => {
+          if (!await this.#ownsDraftOperation(source, transport)) throw this.#draftConflict();
+          return this.#refreshDraftTarget(run, runStep, candidateSha, apply, sync.confirmedHead
+            ? { kind: 'sync', id: pullRequest.id, from: pullRequest.draft!, headSha: candidateSha } : undefined);
+        });
+      }
+      if (sync.kind === 'stopped' && sync.code === 'draft_head_confirmation_pending') {
+        return commitTransition(async () => ({ run, runStep: await steps.findById(runStep.id) ?? runStep }));
+      }
+      if (sync.kind === 'stopped') return stop(sync.code, sync.operation, sync.terminal);
+      draftTransition = { kind: 'sync', id: pullRequest.id, from: pullRequest.draft, headSha: candidateSha };
+      draftGate = { candidateSha, pullRequestId: pullRequest.id, generation: runStep.id,
+        targetSha: target, verificationStepId: verifiedStep.id, requiredCheckNames: run.earlyDraftPullRequest!.requiredCheckNames };
+      syncTransport = transport;
+    }
+
     return commitTransition(async apply => {
+      if (syncTransport && !await this.#ownsDraftOperation(source, syncTransport)) {
+        return apply({ ...scope, expectedStepId: runStep.id, directive: 'fail', origin: 'system', reason: 'draft_binding_changed' });
+      }
       if (authored && 'reason' in authored) {
         return apply({ ...scope, directive: 'fail', origin: 'runner', reason: authored.reason });
       }
@@ -2399,11 +2668,12 @@ export class DefaultOrchestrator implements Orchestrator {
       }
       try {
         return await apply({
-          ...scope, expectedStepId: runStep.id, directive: 'advance', origin: 'runner',
-          checkpointResult: { kind: 'testing_guide', revision: stored.revision, itemCount: stored.items.length,
+          ...scope, expectedStepId: runStep.id, directive: 'advance', origin: draftTransition ? 'system' : 'runner',
+          ...(draftTransition ? { draftPullRequest: draftTransition } : {}),
+          checkpointResult: { kind: 'testing_guide', ...(draftTransition ? { draftOperationComplete: 'sync' } : {}), revision: stored.revision, itemCount: stored.items.length,
             ...(candidateSha ? { sourceSha: candidateSha } : {}),
             ...(verifiedStep ? { verificationStepId: verifiedStep.id } : {}) },
-          ...(verifiedStep ? { destinationCheckpointResult: { verificationStepId: verifiedStep.id } } : {})
+          ...(verifiedStep ? { destinationCheckpointResult: { verificationStepId: verifiedStep.id, ...(draftGate ? { draftReview: draftGate } : {}) } } : {})
         });
       } catch (cause) {
         // A durable guide is the receipt for this occurrence. Leave it open if
@@ -2429,12 +2699,18 @@ export class DefaultOrchestrator implements Orchestrator {
       return apply({ runId: input.runId, directive: 'advance', tenant: input.tenant, origin: 'system' });
     }
 
+    if (run.currentStep === 'implementation.draft_open') {
+      return this.#dispatchDraftOpen(source, commitTransition);
+    }
+
     if (run.currentStep === 'pr.open') {
       const workflow = await this.#requireWorkflow({ kind: 'existing_run', run });
       if (!lane && workflow.transitions['implementation.human_review']?.advance === 'docs.update') {
         const checkpoint = source.runStep?.checkpointResult as { kind?: string; docsPublication?: unknown } | null;
-        const binding = docsPublicationSchema.safeParse(checkpoint?.kind === 'publication_pushed' ? checkpoint.docsPublication : checkpoint);
-        if (!binding.success) return apply({ ...input, origin: 'system', directive: 'fail', reason: 'pr_publication_candidate_changed' });
+        const binding = docsPublicationSchema.safeParse(checkpoint?.kind === 'publication_pushed' || checkpoint?.kind === 'draft_publication' ? checkpoint.docsPublication : checkpoint);
+        const resumed = checkpoint?.kind === 'draft_publication' && repairOccurrence(source.runStep) &&
+          (await this.#pullRequestOpenDependencies?.pullRequests.findByRun(run.id))?.publicationStage === 'draft';
+        if (!binding.success && !resumed) return apply({ ...input, origin: 'system', directive: 'fail', reason: 'pr_publication_candidate_changed' });
       }
       if (
         this.#pullRequestOpenDependencies === undefined ||
@@ -2471,6 +2747,12 @@ export class DefaultOrchestrator implements Orchestrator {
           ...(prDeps.publicationGit !== undefined ? { publicationGit: prDeps.publicationGit } : {}),
           ...(this.#verification ? { requireVerification: true } : {}),
           ...(lane?.evidence.pr ? { repairBinding: lane.evidence.pr,
+            ...(lane.evidence.pr.draft ? { draftAwaitConfirmation: () => commitTransition(async () => {
+              if (!await prDeps.repairLane?.store.recoverDraftPublication?.(lane, this.#repairClock())) throw new StaleDispatchError();
+              const step = await this.#openRunStep(run);
+              if (!step || step.id !== lane.stepId) throw new StaleDispatchError();
+              return { run, runStep: step };
+            }) } : {}),
             repairRecordReceipt: async (receipt, checkpoint) => {
               await commitTransition(async () => {
                 const step = await this.#openRunStep(run);
@@ -2482,9 +2764,10 @@ export class DefaultOrchestrator implements Orchestrator {
               const attempt = await prDeps.repairLane?.store.active(run.id);
               if (!attempt || attempt.stepId !== lane.stepId) throw new StaleDispatchError();
               return this.#moveLane(run, { attempt, state: 'superseded', terminalPr: state,
-                nextStep: state === 'merged' ? 'done' : 'failed',
-                ...(state === 'closed' ? { failure: { reason: 'pull_request_closed_without_merge' } } : {})
-              }, state === 'merged' ? 'advance' : 'fail');
+                nextStep: state === 'merged' && !lane.evidence.pr?.draft ? 'done' : 'failed',
+                ...(lane.evidence.pr?.draft ? { failure: { reason: 'draft_no_longer_open' } }
+                  : state === 'closed' ? { failure: { reason: 'pull_request_closed_without_merge' } } : {})
+              }, state === 'merged' && !lane.evidence.pr?.draft ? 'advance' : 'fail');
             }),
             repairPreparePush: async intent => !!await commitTransition(async () => {
               const step = await this.#openRunStep(run);
@@ -2623,6 +2906,10 @@ export class DefaultOrchestrator implements Orchestrator {
       return stop(reason, retryable, hold);
     }
     if (position === 'finalize' && directive.directive === 'revise' && !directive.refreshPublication) {
+      if (attempt.evidence.pr?.draft) {
+        return this.#moveLane(run, { ...common, state: 'succeeded', nextStep: 'implementation.integrate',
+          initial: { draftEpochReset: true, ...(candidateSha ? { draftSource: candidateSha } : {}) } }, 'revise');
+      }
       return this.#moveLane(run, { ...common, state: 'awaiting_human', nextStep: 'implementation.human_review',
         position: 'human_review', initial: directive.destinationCheckpointResult ?? null }, 'revise');
     }
@@ -2681,6 +2968,10 @@ export class DefaultOrchestrator implements Orchestrator {
         return queue('pr.open', 'publish', verifiedId ? { verificationStepId: verifiedId } : carried);
       }
       case 'publish':
+        if (directive.draftPullRequest?.kind === 'promote') {
+          return this.#moveLane(run, { ...common, state: 'succeeded', nextStep: 'pr.human_review',
+            draftPromotion: directive.draftPullRequest, initial: { confirmedHeadSha: directive.draftPullRequest.headSha } }, 'advance');
+        }
         if (!directive.publicationProvenance) return stop('repair_push_unverified');
         return this.#moveLane(run, { ...common, state: 'succeeded', nextStep: 'pr.human_review',
           publication: directive.publicationProvenance,
@@ -2766,6 +3057,42 @@ export class DefaultOrchestrator implements Orchestrator {
     };
     try {
       await requireOwnership();
+      if (lane.evidence.pr?.draft) {
+        const pinned = lane.evidence.pr;
+        const transport = await this.#draftTransport(run, lane.returnStep !== 'pr.finalize').catch(() => null);
+        const pr = await this.#pullRequestOpenDependencies?.pullRequests.findByRun(run.id);
+        if (!transport || !pr || pr.id !== pinned.id || pr.publicationStage !== 'draft' || pr.state !== 'open' ||
+            pr.draft?.headSha !== pinned.headSha || await git.readSource(workspace) !== pinned.headSha) {
+          return apply({ ...args, directive: 'fail', reason: retained ? 'repair_workspace_held' : 'repair_remote_changed' });
+        }
+        const read = { target: transport.binding.target, credential: transport.binding.credential, number: pr.number, deadlineMs: Date.now() + 15_000 };
+        const origin = lane.evidence.cause;
+        const checks = run.earlyDraftPullRequest?.requiredCheckNames ?? [];
+        const filter = transport.binding.project.repairCheckNames;
+        const observed = origin.kind === 'ci_failure'
+          ? await transport.port.observeCi?.({ ...read, allChecks: true, draftCheckNames: checks,
+              checkNames: checks.filter(name => !filter || filter.includes(name)) }).catch(() => null)
+          : { facts: await transport.port.read(read).catch(() => null), failures: null };
+        if (!observed?.facts || !matchesDraftIdentity(observed.facts, transport.binding, pr) ||
+            observed.facts.draft !== true || observed.facts.state !== 'open' || observed.facts.headSha !== pinned.headSha ||
+            (origin.kind === 'ci_failure' && observed.failures === null)) {
+          return apply({ ...args, directive: 'fail', reason: retained ? 'repair_workspace_held' : 'repair_remote_changed' });
+        }
+        if (origin.kind === 'ci_failure' && !observed.failures?.some(check =>
+          checks.includes(check.name) && (!filter || filter.includes(check.name)) &&
+          origin.checks.some(failure => failure.name === check.name))) {
+          if (retained) return apply({ ...args, directive: 'fail', reason: 'repair_workspace_held' });
+          return commitTransition(async () => {
+            await requireOwnership();
+            return this.#moveLane(run, { attempt: lane, state: 'succeeded', nextStep: 'implementation.integrate',
+              candidateSha, initial: { draftSource: candidateSha }, checkpoint: { ...snapshot(), draftRepairCleared: true } }, 'revise');
+          });
+        }
+        await requireOwnership();
+        if (lane.returnStep !== 'pr.finalize' && !await this.#ownsDraftOperation(source, transport)) {
+          return apply({ ...args, directive: 'fail', reason: retained ? 'repair_workspace_held' : 'repair_remote_changed' });
+        }
+      }
       if (!integrationOwnsCandidate || (!retained && !await checkClean())) {
         rejected = true;
       } else {
@@ -3007,7 +3334,9 @@ export class DefaultOrchestrator implements Orchestrator {
           priorOccurrence(await this.#runSteps?.listByRun(run.id) ?? [], step))?.activity.outcome === 'conflict';
         if (attempt.state !== 'publishing' && laneOwnerAlive(attempt.ownerEpoch)) return;
         const receipt = (step.checkpointResult as { kind?: string; receipt?: import('./pr-publication.js').PublicationPushReceipt } | null);
-        if (step.step === 'pr.open' && attempt.state === 'claimed' && receipt?.kind === 'publication_pushed' && receipt.receipt &&
+        if (step.step === 'pr.open' && attempt.evidence.pr?.draft && await lanes?.recoverDraftPublication?.(attempt, this.#repairClock())) {
+          await admit({ run, runStep: step }, true);
+        } else if (step.step === 'pr.open' && attempt.state === 'claimed' && receipt?.kind === 'publication_pushed' && receipt.receipt &&
             await lanes?.publishing(attempt, receipt.receipt, this.#repairClock())) await admit({ run, runStep: step }, true);
         else if (attempt.state === 'publishing' || (attempt.state === 'queued' && !editingMerge)) await admit({ run, runStep: step }, true);
         else if (attempt.state === 'claimed' || editingMerge) {
@@ -3063,6 +3392,10 @@ export class DefaultOrchestrator implements Orchestrator {
     const stopped = await this.#openRunStep(run);
     if (!attempt || attempt.state !== 'stopped' || attempt.stepId !== stopped?.id) return null;
     if (input.principal.kind !== 'human') throw new OrchestratorError('forbidden', 'Only a human operator may resume a stopped repair.');
+    if (attempt.evidence.pr?.draft && run.failureReason?.startsWith('draft_')) {
+      const previous = priorOccurrence(await this.#runSteps?.listByRun(run.id) ?? [], stopped);
+      if (previous?.step === 'pr.open') return null; // Reconcile the existing publication journal, not another code attempt.
+    }
     const git = deps?.publicationGit;
     const binding = await this.#verificationBinding(run).catch(() => null);
     if (!binding || !git) throw new OrchestratorError('conflict', 'Repair workspace is unavailable.');
@@ -3083,7 +3416,9 @@ export class DefaultOrchestrator implements Orchestrator {
       const read = await readPullRequest(run, recorded, this.#pullRequestLifecycleDependencies(), true);
       if (read.kind !== 'observed' || read.facts.state !== 'open' || read.facts.headSha !== pr.headSha ||
           read.facts.baseBranch !== pr.base || read.facts.branch !== pr.branch || read.facts.url !== recorded.url ||
-          read.facts.headRepository?.toLowerCase() !== pr.repository.toLowerCase()) {
+          read.facts.headRepository?.toLowerCase() !== pr.repository.toLowerCase() ||
+          (pr.draft && (read.facts.draft !== true || recorded.publicationStage !== 'draft' ||
+            attempt.returnStep !== 'pr.finalize' && !sameDraftPolicy(run, binding.project)))) {
         throw new OrchestratorError('conflict', 'The existing PR is no longer at the recorded published head.');
       }
     }
@@ -3097,6 +3432,8 @@ export class DefaultOrchestrator implements Orchestrator {
   }
 
   async workspaceHeld(input: DispatchRunInput): Promise<boolean> {
+    const dispatched = this.#dispatchReservations.get(this.#mutationKey(input));
+    if (dispatched?.run.earlyDraftPullRequest && ['implementation.draft_open','implementation.testing_guide','pr.open'].includes(dispatched.run.currentStep)) return true;
     if (await this.#docs?.store.pending(input) ||
         await this.#pullRequestOpenDependencies?.repairLane?.store.held(input.runId)) return true;
     const rows = await this.#pullRequestOpenDependencies?.repair?.repository.listByRun(input.runId, input.tenant) ?? [];
@@ -3117,6 +3454,8 @@ export class DefaultOrchestrator implements Orchestrator {
     const { repair, repairLane: lane, ...lifecycleDeps } = deps;
     return {
       ...lifecycleDeps,
+      reconcileDraft: (run, pr, deadline, admit, allowance) => this.#reconcileDraft(run, pr, deadline, admit, allowance),
+      refreshDraft: async (run, pr) => { await this.#observeDraft(run, pr, Date.now() + 15_000); },
       ...(lane ? { batchCursor: this.#batchCursor, repairLane: {
         admit: async (run, pr, gate, observation, deadlineMs, diagnostics) => this.#withRunMutation(pr, async (_apply, admit) => {
           const { facts, repository, failures, repairCheckNames } = observation;
@@ -3203,6 +3542,182 @@ export class DefaultOrchestrator implements Orchestrator {
       event: 'pr_reconciliation_completed', tenant, durationMs: Date.now() - started, ...result
     });
     return result;
+  }
+
+  #draftReadGeneration = 0;
+
+  async #observeDraft(run: Run, pr: PullRequest, deadlineMs: number, approve?: { stepId: string; sha: string },
+    admitRepair = false, allowance?: { remainingMs: number }): Promise<DraftApprovalProof | undefined> {
+    const step = await this.#openRunStep(run);
+    const gate = draftReview(step);
+    if (!step || !gate || pr.tenant !== run.tenant || pr.id !== gate.pullRequestId ||
+        pr.draft?.headSha !== gate.candidateSha || (approve && (approve.stepId !== step.id || approve.sha !== gate.candidateSha))) return;
+    // Reserve a monotonically ordered read before provider I/O. A restart cannot
+    // have in-flight reads from this process; the persisted floor covers clock rollback.
+    const generation = this.#draftReadGeneration = Math.max(Date.now() * 1000, this.#draftReadGeneration + 1, (gate.ci?.generation ?? 0) + 1);
+    const transport = await this.#draftTransport(run).catch(() => null);
+    const evidence = await this.#runSteps?.findById(gate.verificationStepId);
+    const receipt = verificationCheckpoint(evidence)?.activity;
+    const outcome = transport ? await (async () => {
+      const { binding, git, port } = transport;
+      if (!port.observeCi || evidence?.runId !== run.id || evidence.endedAt === null ||
+          evidence.step !== 'implementation.verify' || !verificationSatisfied(receipt) ||
+          receipt?.candidateSha !== gate.candidateSha || receipt.targetSha !== gate.targetSha ||
+          receipt.repository !== binding.workspace.repository || receipt.base !== binding.workspace.base ||
+          receipt.branch !== binding.workspace.branch || pr.draft?.repository !== receipt.repository || pr.draft.base !== receipt.base) return null;
+      const names = gate.requiredCheckNames;
+      const filter = binding.project.repairCheckNames;
+      const observed = await port.observeCi({ target: binding.target, credential: binding.credential, number: pr.number, deadlineMs,
+        draftCheckNames: names, allChecks: true, checkNames: names.filter(name => !filter || filter.includes(name)) });
+      if (!matchesDraftIdentity(observed.facts, binding, pr)) return { kind: 'mismatch' as const };
+      if (observed.facts.state !== 'open') return { kind: 'terminal' as const, state: observed.facts.state };
+      if (observed.facts.draft !== true || await git.readSource(binding.workspace) !== gate.candidateSha) return { kind: 'mismatch' as const };
+      // The provider can briefly return an older head after a confirmed update.
+      // That read is not evidence about this candidate, even if its checks pass.
+      if (observed.facts.headSha !== gate.candidateSha || await git.readCandidate(binding.workspace) !== gate.candidateSha ||
+          await git.workspaceHeld?.(binding.workspace)) return null;
+      const target = await git.readTarget(binding.workspace);
+      if (!target || Date.now() >= deadlineMs) return null;
+      if (target !== gate.targetSha) return { kind: 'drift' as const };
+      const parsed = draftCheckSchema.array().max(20).safeParse(observed.draftChecks);
+      const checks = parsed.success ? parsed.data : [];
+      return { kind: 'checked' as const, state: checkedDraftState(checks, names), checks, observed };
+    })().catch(() => null) : null;
+    const diagnostics = admitRepair && allowance && transport && outcome?.kind === 'checked' && outcome.state === 'failed' &&
+      outcome.observed.failures?.length && outcome.observed.collectJobDiagnostics
+      ? await enrichCiFailure({ ...outcome.observed, kind: 'observed', repository: transport.binding.workspace.repository,
+        requiredPending: false }, outcome.observed.failures, allowance, deadlineMs, this.#pullRequestLifecycleDependencies()) : undefined;
+    return this.#withRunMutation({ runId: run.id, tenant: run.tenant }, async (apply, admit) => {
+      if (!await this.#dispatchSourceMatches({ run, runStep: step })) return;
+      const current = await this.#openRunStep(run);
+      const latest = draftReview(current);
+      const livePr = await this.#pullRequestOpenDependencies?.pullRequests.findByRun(run.id);
+      if (!current || !latest || latest.generation !== gate.generation || generation <= (latest.ci?.generation ?? 0) ||
+          livePr?.id !== pr.id || livePr.publicationStage !== 'draft' || livePr.state !== 'open' ||
+          livePr.draft?.headSha !== gate.candidateSha) return;
+      const liveBinding = transport && await this.#ownsDraftOperation({ run, runStep: step }, transport);
+      if (liveBinding && outcome?.kind === 'drift') {
+        const moved = await this.#refreshDraftTarget(run, current, gate.candidateSha, apply);
+        await admit(moved);
+        return;
+      }
+      if (liveBinding && (outcome?.kind === 'terminal' || outcome?.kind === 'mismatch')) {
+        if (outcome.kind === 'terminal') await transport!.deps.pullRequests.updateState({
+          runId: run.id, tenant: run.tenant, state: outcome.state, expectedState: 'open', updatedAt: this.#repairClock()
+        });
+        const code = outcome.kind === 'terminal' ? 'draft_no_longer_open' : 'draft_binding_changed';
+        await apply({ runId: run.id, tenant: run.tenant, expectedStepId: current.id, origin: 'system', directive: 'fail',
+          reason: code, checkpointResult: { ...checkpointFields(current.checkpointResult), kind: 'draft_stop', code,
+            draftSource: gate.candidateSha, timestamp: this.#repairClock() } }, { run, runStep: current });
+        return;
+      }
+      const checked = liveBinding && outcome?.kind === 'checked' ? outcome : null;
+      const lane = this.#pullRequestOpenDependencies?.repairLane;
+      const eligible = checked?.observed.failures?.filter(check => gate.requiredCheckNames.includes(check.name) &&
+        (!transport?.binding.project.repairCheckNames || transport.binding.project.repairCheckNames.includes(check.name)));
+      const repair = checked?.state !== 'failed' ? undefined
+        : !lane || lane.ciLimit === 0 ? 'disabled'
+        : !eligible?.length && checked.checks.some(check => check.state === 'non_success' &&
+          transport?.binding.project.repairCheckNames && !transport.binding.project.repairCheckNames.includes(check.name)) ? 'excluded'
+        : !eligible?.length ? 'ineligible'
+        : latest.ci?.repair === 'budget_exhausted' || latest.ci?.repair === 'already_attempted' ? latest.ci.repair : 'not_requested';
+      const review: DraftReview = { ...gate, ci: { generation, checkedSha: gate.candidateSha,
+        observedAt: this.#repairClock(), state: checked?.state ?? 'unavailable', checks: checked?.checks ?? [],
+        ...(repair ? { repair } : {}) } };
+      const savedReview = await this.#runSteps?.updateCheckpoint({
+        runId: run.id, tenant: run.tenant, runStepId: current.id, expectedOpen: true, expectedCheckpoint: current.checkpointResult,
+        checkpointResult: { ...checkpointFields(current.checkpointResult), draftReview: review }
+      }).catch(error => { if (!(error instanceof RunTransitionConflictError)) throw error; return null; });
+      if (!savedReview) return;
+      await this.#invalidateRepairActivity(run);
+      if (admitRepair && lane && checked?.state === 'failed' && eligible?.length && transport && Date.now() < deadlineMs) {
+        const filter = transport.binding.project.repairCheckNames;
+        const bound = livePr.draft!;
+        const result = await lane.store.admit({ run, origin: current, observedPr: livePr, cap: lane.cap, ciLimit: lane.ciLimit,
+          returnStep: 'implementation.testing_guide', now: this.#repairClock(), deadlineMs, draftReadGeneration: generation,
+          ...(filter ? { checkNames: filter } : {}), evidence: {
+            pr: { id: livePr.id, headSha: bound.headSha, base: bound.base, repository: bound.repository, branch: livePr.branch, draft: true },
+            cause: { kind: 'ci_failure', checks: eligible, ...(diagnostics ? {
+              diagnostics: diagnostics.filter(item => eligible.some(check => check.id === item.checkId))
+            } : {}) }
+          }
+        });
+        if (result?.transition) {
+          await this.#publishLaneAdmission(run, result.transition, 'ci_failure');
+          await admit(result.transition, true);
+          return;
+        }
+        if (result && review.ci) {
+          const reason = result.code === 'repair_budget_exhausted' ? 'budget_exhausted'
+            : result.code === 'repair_disabled' ? 'disabled' : 'already_attempted';
+          await this.#runSteps?.updateCheckpoint({
+            runId: run.id, tenant: run.tenant, runStepId: current.id, expectedOpen: true,
+            checkpointResult: { ...checkpointFields(current.checkpointResult), draftReview: { ...review, ci: { ...review.ci, repair: reason } } }
+          });
+        }
+      }
+      return transport && liveBinding ? { review, project: transport.binding.project } : undefined;
+    });
+  }
+
+  async #reconcileDraft(run: Run, pr: PullRequest, deadline: number, admitRepair: boolean, allowance: { remainingMs: number }) {
+    if (run.currentStep === 'implementation.human_review') {
+      await this.#observeDraft(run, pr, deadline, undefined, admitRepair, allowance);
+      return { kind: (await this.#pullRequestOpenDependencies?.pullRequests.findByRun(run.id))?.state ?? 'open' } as const;
+    }
+    const step = await this.#openRunStep(run);
+    const transport = await this.#draftTransport(run, false).catch(() => null);
+    if (!step || !transport || !pr.draft) return { kind: 'internal_failure' } as const;
+    const { deps, binding, port, repository } = transport;
+    const facts = await port.read({ target: binding.target, credential: binding.credential, number: pr.number, deadlineMs: deadline }).catch(() => null);
+    if (!facts || facts.provider !== pr.provider || facts.number !== pr.number || facts.url !== pr.url) {
+      return { kind: 'read_failed', reason: 'provider_unavailable' } as const;
+    }
+    return this.#withRunMutation(pr, async (apply, admit) => {
+      const current = await deps.pullRequests.findByRun(run.id);
+      if (!await this.#dispatchSourceMatches({ run, runStep: step }) || current?.id !== pr.id ||
+          current.publicationStage !== 'draft' || current.state !== 'open' || current.draft?.headSha !== pr.draft!.headSha) return { kind: 'open' } as const;
+      const active = await deps.repairLane?.store.active(run.id);
+      if (facts.state !== 'open' && matchesDraftIdentity(facts, binding, pr)) {
+        if (active) {
+          const hold = active.state === 'claimed' || run.currentStep === 'repair';
+          await this.#moveLane(run, { attempt: active, state: 'superseded', terminalPr: facts.state,
+            nextStep: 'failed', failure: { reason: 'draft_no_longer_open' }, ...(hold ? { hold: true } : {}) }, 'fail');
+          this.#signalCommittedCancellation(pr);
+          if (hold) this.#scheduleLaneDrain(run);
+        } else {
+          await deps.pullRequests.updateState({ runId: run.id, tenant: run.tenant, state: facts.state, expectedState: 'open', updatedAt: this.#repairClock() });
+          await apply({ runId: run.id, tenant: run.tenant, expectedStepId: step.id, origin: 'system', directive: 'fail',
+            reason: 'draft_no_longer_open' }, { run, runStep: step });
+          this.#signalCommittedCancellation(pr);
+        }
+        return { kind: facts.state } as const;
+      }
+      const operation = run.currentStep === 'implementation.testing_guide' || run.currentStep === 'pr.open'
+        ? latestDraftOperation(await repository.listByRun(run.id), run.currentStep === 'pr.open' ? 'promote' : 'sync', run) : undefined;
+      const readyIntended = operation?.phase === 'ready_intent' && operation.head === facts.headSha;
+      const bindingInvalid = !matchesDraftIdentity(facts, binding, pr) ||
+        (facts.draft === false && !readyIntended) ||
+        (facts.headSha !== undefined && facts.headSha !== current.draft?.headSha && facts.headSha !== operation?.head);
+      if (bindingInvalid) {
+        const move = { runId: run.id, tenant: run.tenant, expectedStepId: step.id, origin: 'system' as const,
+          directive: 'fail' as const, reason: 'draft_binding_changed', checkpointResult: {
+            ...checkpointFields(step.checkpointResult), kind: 'draft_stop', code: 'draft_binding_changed',
+            timestamp: this.#repairClock()
+          } };
+        if (active) {
+          const hold = active.state === 'claimed' || run.currentStep === 'repair';
+          await this.#moveLane(run, { attempt: active, state: 'superseded', nextStep: 'failed',
+            failure: { reason: move.reason }, checkpoint: move.checkpointResult, ...(hold ? { hold: true } : {}) }, 'fail');
+          if (hold) this.#scheduleLaneDrain(run);
+        } else await apply(move, { run, runStep: step });
+        this.#signalCommittedCancellation(pr);
+      } else if ((operation?.phase === 'pushed' && operation.head === facts.headSha && facts.draft === true) ||
+          (readyIntended && facts.draft === false)) {
+        await admit({ run, runStep: step }, true);
+      }
+      return { kind: 'open' } as const;
+    });
   }
 
   async refreshRunPullRequest(input: DispatchRunInput): Promise<RefreshPullRequestOutcome> {
@@ -3511,12 +4026,31 @@ export class DefaultOrchestrator implements Orchestrator {
         return { ...moved, classification: { directive: 'advance', target: 'pr' } };
       });
     }
+    let draftProof: DraftApprovalProof | undefined;
+    if (input.request.kind === 'approve' && before?.tenant === input.tenant && before.currentStep === 'implementation.human_review') {
+      const pr = await this.#pullRequestOpenDependencies?.pullRequests.findByRun(before.id);
+      if (pr?.publicationStage === 'draft') {
+        const { implementationReviewStepId, candidateSha } = input.request;
+        if (!implementationReviewStepId || !candidateSha || input.principal.kind !== 'human') throw this.#draftConflict();
+        draftProof = await this.#observeDraft(before, pr, Date.now() + 15_000, { stepId: implementationReviewStepId, sha: candidateSha });
+        if (draftProof?.review.ci?.state !== 'passed') throw this.#draftConflict();
+        const workflow = await this.#requireWorkflow({ kind: 'existing_run', run: before });
+        if (workflow.variant === 'docs_v1') {
+          draftProof.docsBasis = await this.#pinDocsBasis(before, await this.#openRunStep(before), input.principal);
+          if (draftProof.docsBasis.approvalStepId !== implementationReviewStepId || draftProof.docsBasis.implementationSha !== candidateSha) throw this.#draftConflict();
+        }
+      } else if (input.request.candidateSha !== undefined) throw this.#draftConflict();
+    }
     const observedGate = this.#testResults === undefined ? undefined : await this.#observeImplementationGate(input);
     if (input.request.kind === 'approve' && await this.supersedeUnverifiedGate(input)) {
       throw new OrchestratorError('conflict', 'Verification required. Review the refreshed occurrence before approving.',
         { details: { code: 'verification_required' } });
     }
-    return this.#withRunMutation(input, async (apply) => {
+    return this.#withRunMutation(input, async (lockedApply) => {
+      const apply: ApplyLockedDirective = (directive, source, decision, docs) =>
+        lockedApply(draftProof && directive.directive === 'advance' ? { ...directive, [draftApprovalProof]: draftProof,
+          ...(input.request.kind === 'approve' && input.request.implementationReviewStepId ? { expectedStepId: input.request.implementationReviewStepId } : {})
+        } : directive, source, decision, docs);
       const run = await this.#runs.findById(input.runId);
       if (run === null) throw new OrchestratorError('missing_run', `Run '${input.runId}' does not exist.`);
       if (run.tenant !== input.tenant) throw new OrchestratorError('forbidden', `Run '${input.runId}' does not belong to tenant '${input.tenant}'.`);
@@ -3573,7 +4107,7 @@ export class DefaultOrchestrator implements Orchestrator {
         }
       }
       if (isHumanReviewGateStep(run.currentStep)) {
-        return this.#replyToHumanReviewGate({ ...input, run }, apply, observedGate ?? undefined);
+        return this.#replyToHumanReviewGate({ ...input, run }, apply, observedGate ?? undefined, draftProof);
       }
 
       if (run.currentStep === 'spec.awaiting_input') {
@@ -3662,7 +4196,7 @@ export class DefaultOrchestrator implements Orchestrator {
       const pr = await prDeps.pullRequests.findByRun(run.id);
       let comparisonSha: string;
       let prior: DocsBasis['pr'];
-      if (pr === null) {
+      if (pr === null || pr.publicationStage === 'draft') {
         if (!fullGitSha.safeParse(workspace.provisionedBase).success) throw new Error('Missing provisioned base.');
         comparisonSha = await docs.git.resolve(workspace, fullGitSha.parse(workspace.provisionedBase));
       } else {
@@ -4027,7 +4561,7 @@ export class DefaultOrchestrator implements Orchestrator {
   }
 
   async #replyToHumanReviewGate(
-    input: ReplyToRunInput & { readonly run: Run }, apply: ApplyLockedDirective, gate?: RunStep
+    input: ReplyToRunInput & { readonly run: Run }, apply: ApplyLockedDirective, gate?: RunStep, draftProof?: DraftApprovalProof
   ): Promise<ReplyToRunResult> {
     if (input.request.kind === 'guidance') {
       throw new OrchestratorError('invalid_transition', 'Guidance replies are only supported at an active input pause.',
@@ -4059,7 +4593,7 @@ export class DefaultOrchestrator implements Orchestrator {
 
     const approvalWorkflow = input.request.kind === 'approve' && input.run.currentStep === 'implementation.human_review'
       ? await this.#requireWorkflow({ kind: 'existing_run', run: input.run }) : undefined;
-    if (approvalWorkflow && this.#verification) {
+    if (approvalWorkflow && this.#verification && !draftProof) {
       const active = gate ?? await this.#openRunStep(input.run);
       const evidenceId = verificationReference(active);
       const evidence = evidenceId ? await this.#runSteps?.findById(evidenceId) : null;
@@ -4078,7 +4612,7 @@ export class DefaultOrchestrator implements Orchestrator {
       await this.#requireDocsReadiness(approvalWorkflow, input.run.tenant, input.run.id);
     }
     const docsProducer = approvalWorkflow?.transitions['implementation.human_review']?.advance === 'docs.update'
-      ? await this.#pinDocsBasis(input.run, docsApproval, input.principal) : undefined;
+      ? draftProof?.docsBasis ?? await this.#pinDocsBasis(input.run, docsApproval, input.principal) : undefined;
     const commit = (directive: 'revise' | 'advance', decision?: TestingGuidePassDecision) => {
       return apply({ runId: input.runId, tenant: input.tenant, directive, origin: 'human', principal: input.principal,
         ...(gate === undefined ? {} : { expectedStepId: gate.id }),

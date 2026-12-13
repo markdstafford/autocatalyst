@@ -12,7 +12,8 @@ import type { PullRequestFact } from './run-detail-facts.js';
 export function canCheckPullRequest(run: Run | undefined, fact: PullRequestFact): boolean {
   return (
     run !== undefined &&
-    run.currentStep === 'pr.human_review' &&
+    (run.currentStep === 'pr.human_review' || run.currentStep === 'implementation.human_review' &&
+      fact.status === 'success' && fact.value?.publicationStage === 'draft') &&
     run.terminal === false &&
     (run.status === undefined || run.status === 'in_progress') &&
     run.waitingOn === 'human' &&

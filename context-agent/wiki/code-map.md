@@ -308,6 +308,15 @@ Last updated: 2026-12-12 (Normal build implementer conversation rotation, #251).
   malformed structured reviewer through real Git/SQLite and the production result boundary).
 - See [repair configuration and recovery](repair-workflow.md). The control-plane `integration.spec.ts` Codex wire fixture (filter: `recovers from a refused preflight`) exercises repair through the composed server with ordinary auto-dispatch disabled. Other focused proofs: `publication-git.spec.ts` (including independent SQLite connections and restart custody), `config.spec.ts`, persistence `project-repository.spec.ts`, GitHub adapter `github-required-checks.spec.ts`.
 
+## Draft PR at build convergence (#244)
+
+- `api-contract/src/project.ts` declares the independently named draft-gate checks. The orchestrator pins the setting on both run ingress paths; absence remains off even if a project later enables it.
+- `core/src/early-draft.ts` owns the host-only occurrence journal and exact binding comparisons for draft creation, synchronization, and promotion. `orchestrator.ts` reserves `implementation.draft_open` only after normal convergence, syncs the verified candidate before opening the implementation gate, and fences observations and approvals by occurrence and read generation.
+- `persistence/drizzle/0023_early_draft_pull_request.sql` adds project/run policy and PR draft custody. `domain-repositories.ts` commits the draft row, candidate head, and ready marker with their respective occurrence transitions. `repair-lane-repository.ts` binds pre-approval CI to the same durable head-decision/lifetime accounting as published CI.
+- `github-code-host-adapter/src/github-required-checks.ts` evaluates all effective results for each configured name on the exact source commit, without querying branch-protection requiredness for the draft gate. `pr-open-handler.ts` promotes the same attested draft after its finalized content and ready state are observed.
+- `web/src/runs/draft-check-evidence.tsx` presents current and historical CI with the candidate SHA. The existing Summary/Activity, check action, and approval confirmation consume the typed evidence; no new polling route or timer.
+- Composed proof: `pnpm nx test control-plane -- publication-git.spec.ts -t "early draft publication"`. See [draft custody notes](early-draft-publication.md).
+
 ## Guarded PR publication and CI repair (#201)
 
 - The pinned review snapshot checks credential-like filename patterns at token boundaries. Ordinary filenames such as `task-decomposition.md` must still materialize.

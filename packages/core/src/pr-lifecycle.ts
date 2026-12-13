@@ -83,6 +83,7 @@ export interface PullRequestLifecycleDependencies {
     readonly wakePublication: (run: Run, observation: Extract<PullRequestReadOutcome, { kind: 'observed' }>) => Promise<void>;
     readonly diagnosticsMeasured?: (fields: { elapsedMs: number; timeoutCount: number; budgetSkipCount: number }) => void;
   };
+  readonly reconcileDraft?: (run: Run, pr: PullRequest, deadlineMs: number, admit: boolean, allowance: { remainingMs: number }) => Promise<PerOutcome>;
   readonly batchCursor?: Map<string, { createdAt: string; id: string }>;
 }
 
@@ -127,6 +128,7 @@ const codeHostReadFactsSchema = z.object({
   headSha: fullGitSha.optional(),
   headRepository: z.string().max(250).optional(),
   baseBranch: z.string().max(250).optional(),
+  draft: z.boolean().optional(),
   conflictingTargetSha: fullGitSha.optional()
 });
 
@@ -239,7 +241,7 @@ const candidateEnrichmentMs = 6_000;
 const passEnrichmentMs = 12_000;
 const admissionReserveMs = 1_000;
 
-async function enrichCiFailure(
+export async function enrichCiFailure(
   observation: Extract<PullRequestReadOutcome, { kind: 'observed' }>,
   failures: readonly RequiredCheckEvidence[],
   allowance: { remainingMs: number },
@@ -280,6 +282,7 @@ async function reconcileSinglePullRequest(
 ): Promise<PerOutcome> {
   const run = await deps.runs.findById(pr.runId);
   if (run === null || run.tenant !== pr.tenant || run.terminal) return { kind: 'internal_failure' };
+  if (pr.publicationStage === 'draft') return deps.reconcileDraft?.(run, pr, deadlineMs, admitCiRepair, allowance) ?? { kind: 'open' };
   const repair = deps.repair;
   const gate = (deps.repairLane || (repair && repair.legacyAdmission !== false)) && admitCiRepair && run.currentStep === 'pr.human_review'
     ? await deps.runs.findLatestOpenRunStep?.({ runId: run.id, step: 'pr.human_review' }) : undefined;
@@ -376,6 +379,7 @@ async function reconcileSinglePullRequest(
 // --- Targeted refresh ---
 
 export interface RefreshPullRequestDependencies extends PullRequestLifecycleDependencies {
+  readonly refreshDraft?: (run: Run, pr: PullRequest) => Promise<void>;
   readonly withRunMutation: WithRunMutation;
 }
 
@@ -388,7 +392,8 @@ type MissingPair = { readonly kind: 'not_found'; readonly resource: 'run' | 'pul
 type RefreshFailure = Exclude<PullRequestReadOutcome, { kind: 'observed' }> | MissingPair
   | { readonly kind: 'conflict'; readonly message: string };
 export type RefreshPullRequestOutcome = ({ readonly kind: 'refreshed' } & StoredPair) | RefreshFailure;
-type GatedObservation = { readonly kind: 'read'; readonly pair: StoredPair; readonly gateId: string };
+type GatedObservation = { readonly kind: 'read'; readonly pair: StoredPair; readonly gateId: string } |
+  { readonly kind: 'read_draft'; readonly pair: StoredPair };
 
 const notAtGate = { kind: 'conflict', message: 'Run is not waiting at the pull request gate.' } as const;
 const outcomeMismatch = { kind: 'conflict', message: 'The stored pull request outcome does not match the run state.' } as const;
@@ -452,10 +457,20 @@ export async function refreshPullRequest(
     const start = await deps.withRunMutation<GatedObservation | RefreshPullRequestOutcome>(input, async (applyDirective) => {
       const pair = await loadPair(input, deps);
       if ('kind' in pair) return pair;
+      if (pair.pullRequest.publicationStage === 'draft') {
+        return !pair.run.terminal && pair.run.currentStep === 'implementation.human_review' && pair.pullRequest.state === 'open'
+          ? { kind: 'read_draft', pair } : notAtGate;
+      }
       if (pair.pullRequest.state !== 'open') return completeTerminalPair(pair, applyDirective, deps);
       if (!isAtPullRequestGate(pair.run)) return notAtGate;
       return { kind: 'read', pair, gateId: await loadGateId(pair.run, deps) };
     });
+    if (start.kind === 'read_draft') {
+      if (!deps.refreshDraft) return { kind: 'internal_failure' };
+      await deps.refreshDraft(start.pair.run, start.pair.pullRequest);
+      const current = await loadPair(input, deps);
+      return 'kind' in current ? current : { kind: 'refreshed', ...current };
+    }
     if (start.kind !== 'read') return start;
 
     const observation = await readPullRequest(start.pair.run, start.pair.pullRequest, deps, true);

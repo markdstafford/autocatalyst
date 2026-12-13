@@ -1,7 +1,9 @@
-import type { PullRequestState } from '@autocatalyst/api-contract';
+import type { DraftCheck, PullRequestState } from '@autocatalyst/api-contract';
 import type { CiJobDiagnostic } from './ci-job-diagnostics.js';
 
 export type CodeHostErrorCode =
+  | 'draft_create_not_supported'
+  | 'draft_create_rejected'
   | 'unsupported_provider'
   | 'duplicate_provider'
   | 'ambiguous_branch_match'
@@ -45,6 +47,8 @@ export interface CodeHostPullRequestFacts {
   readonly url: string;
   readonly state: PullRequestState;
   readonly branch: string;
+  readonly draft?: boolean | undefined;
+  readonly content?: PullRequestContent;
   readonly headSha?: string | undefined;
   readonly headRepository?: string | undefined;
   readonly baseBranch?: string | undefined;
@@ -56,6 +60,7 @@ export interface CreateCodeHostPullRequestInput {
   readonly target: CodeHostTarget;
   readonly workspaceRepoRoot: string;
   readonly branchAlreadyPushed?: true;
+  readonly draft?: true;
   readonly branch: string;
   readonly baseBranch: string;
   readonly content: PullRequestContent;
@@ -63,6 +68,7 @@ export interface CreateCodeHostPullRequestInput {
 }
 
 export interface ReadCodeHostPullRequestInput {
+  readonly withContent?: true;
   readonly deadlineMs?: number;
   readonly target: CodeHostTarget;
   readonly number: number;
@@ -72,6 +78,7 @@ export interface ReadCodeHostPullRequestInput {
 export interface FindCodeHostPullRequestByBranchInput {
   readonly target: CodeHostTarget;
   readonly headBranch: string;
+  readonly unique?: true;
   readonly baseBranch?: string;
   readonly credential: CodeHostCredential;
 }
@@ -109,16 +116,18 @@ export type CodeHostCiObservation = {
   /** null means the current head could not be verified, not a passing observation. */
   readonly failures: readonly RequiredCheckEvidence[] | null;
   readonly requiredPending?: boolean;
+  readonly draftChecks?: readonly DraftCheck[];
   /** Optional read bound to this exact observation. Never persisted or invoked by a runner. */
   readonly collectJobDiagnostics?: (deadlineMs: number) => Promise<readonly CiJobDiagnostic[]>;
 };
 
 export interface CodeHostPort {
-  observeCi?(input: ReadCodeHostPullRequestInput & { readonly deadlineMs: number; readonly allChecks?: true; readonly checkNames?: readonly string[] }): Promise<CodeHostCiObservation>;
+  observeCi?(input: ReadCodeHostPullRequestInput & { readonly deadlineMs: number; readonly allChecks?: true; readonly checkNames?: readonly string[]; readonly draftCheckNames?: readonly string[] }): Promise<CodeHostCiObservation>;
   create(input: CreateCodeHostPullRequestInput): Promise<CodeHostPullRequestFacts>;
   read(input: ReadCodeHostPullRequestInput): Promise<CodeHostPullRequestFacts>;
   findByBranch(input: FindCodeHostPullRequestByBranchInput): Promise<CodeHostPullRequestFacts | null>;
   update(input: UpdateCodeHostPullRequestInput): Promise<void>;
+  ready?(input: ReadCodeHostPullRequestInput): Promise<void>;
   merge(input: MergeCodeHostPullRequestInput): Promise<CodeHostPullRequestFacts>;
 }
 

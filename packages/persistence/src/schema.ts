@@ -62,6 +62,7 @@ export const projects = sqliteTable('projects', {
   codeHostSettingJson: text('code_host_setting_json'),
   credentialRefsJson: text('credential_refs_json').notNull(),
   verificationJson: text('verification_json'),
+  earlyDraftPullRequestJson: text('early_draft_pull_request_json'),
   repairCheckNamesJson: text('repair_check_names_json'),
   allowUnsandboxedHostVerification: integer('allow_unsandboxed_host_verification').notNull().default(0),
   agentSandboxJson: text('agent_sandbox_json'),
@@ -112,6 +113,7 @@ export const messages = sqliteTable('messages', {
 ]);
 
 export const runs = sqliteTable('runs', {
+  earlyDraftPullRequestJson: text('early_draft_pull_request_json'),
   workflowVariant: text('workflow_variant', { enum: ['legacy', 'docs_v1'] }).notNull().default('legacy'),
   id: text('id').primaryKey(),
   topicId: text('topic_id').notNull().references(() => topics.id),
@@ -184,6 +186,8 @@ export const publications = sqliteTable('publications', {
 ]);
 
 export const pullRequests = sqliteTable('pull_requests', {
+  draftJson: text('draft_json'),
+  publicationStage: text('publication_stage', { enum: ['draft', 'ready'] }),
   id: text('id').primaryKey(),
   runId: text('run_id').notNull().references(() => runs.id),
   ownerJson: text('owner_json').notNull(),

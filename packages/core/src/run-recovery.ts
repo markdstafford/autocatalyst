@@ -60,6 +60,7 @@ export interface ResolveRecoveryPlanInput {
   readonly existingPublication?: boolean;
   readonly hasPublicationLineage?: boolean;
   readonly reconcilePublicationPush?: boolean;
+  readonly draftStopped?: boolean;
   readonly failureReason?: string;
   /** Explicit operator mode, or undefined to apply the recovery policy table. */
   readonly explicitMode?: RecoveryMode;
@@ -104,6 +105,12 @@ const START_OVER_PLAN = (reDispatchStep: string): RecoveryPlan => ({
  * - omitted, pre-commit failure: start over at the phase's first step.
  */
 export function resolveRecoveryPlan(input: ResolveRecoveryPlanInput): RecoveryPlan {
+  if (input.draftStopped && input.explicitMode !== 'start_over') {
+    if (input.failureReason === 'draft_target_refresh_exhausted' || input.stoppedStep.step === 'implementation.human_review') {
+      return RESUME_PLAN('implementation.integrate');
+    }
+    return RESUME_PLAN(input.stoppedStep.step);
+  }
   if (input.stoppedStep.step === 'docs.update' && docsProducerSchema.safeParse(input.stoppedStep.checkpointResult).success) {
     return input.explicitMode === 'start_over'
       ? { mode: 'start_over', reDispatchStep: 'implementation.human_review', baseKind: 'run_branch', existingWorkspaceBehavior: 'keep' }
