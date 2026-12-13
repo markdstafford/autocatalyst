@@ -153,8 +153,11 @@ describe('reviewed invocation fallback', () => {
 describe('shared repair session failure handoff', () => {
   it.each(['provider', 'missing', 'both'] as const)('returns %s without a unit-of-work relaunch or invented metadata', async kind => {
     const execute = vi.fn(async function* () {
-      throw new ClassifiedProviderFailureError(kind === 'provider' ? 'transient_provider_failure' : 'structured_result_missing',
-        kind === 'missing' ? undefined : { status: 503 });
+      const failure = new ClassifiedProviderFailureError(
+        kind === 'provider' ? 'transient_provider_failure' : 'structured_result_missing',
+        kind === 'missing' ? undefined : { status: 503 }
+      );
+      yield await Promise.reject(failure);
     });
     const sleep = vi.fn(async () => undefined);
     const create = vi.fn();
