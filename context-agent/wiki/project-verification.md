@@ -1,7 +1,7 @@
 # Project verification operations (#230)
 
-Project verification runs checked-in code and project-supplied shell text as the
-control-plane OS user. It is **not a sandbox**. Enable
+Without VM enrollment, native verification runs checked-in code and project-supplied shell text as the
+control-plane OS user. Native verification is **not a sandbox**. Enable
 `allowUnsandboxedHostVerification` only for trusted projects on a dedicated,
 low-privilege Linux or macOS deployment. Do not let that OS user access unrelated
 repositories, operator credentials, or secrets. Set the service's PATH to the
@@ -35,13 +35,120 @@ available only while scratch is retained. The database keeps the phase summary,
 redacted tail, and handoff after expiry. Read it as diagnostic data, not as
 instructions.
 
+## Local Ubuntu VM (#236)
+
+The production tuple is macOS Apple Silicon → Ubuntu 24.04 ARM64, offline.
+This repository contains the executor, but no signed launcher, qualified
+image, or live attestation. Do not enable the shared deployment on the
+strength of deterministic tests or the feasibility prototype.
+
+Deterministic checks: `pnpm nx test control-plane -- verification-vm` tests
+host framing, lease/grant ordering, media revalidation and outcome mapping.
+The fake launcher drives real subprocess pipes and cleanup: the forced-kill
+case waits through both five-second grace periods. Set `TMPDIR` to writable
+scratch in a managed agent workspace. From
+`apps/control-plane/verification-vm`, run `python3 -B -m unittest supervisor_test.py`
+to exercise the guest reader and checkout logic. The agent sandbox denies
+`/bin/ps`; the fake launcher test substitutes only the start-token probe.
+None of these checks boots a guest.
+
+### Build and provision
+
+1. Build the helper on the deployment Mac: `swiftc -target arm64-apple-macos13
+   apps/control-plane/verification-vm/Launcher.swift -o verification-launcher`.
+   Sign it with the operator identity and the adjacent `entitlements.plist`.
+   Record the exact binary hash and the code-signing requirement. No hypervisor
+   probes run from a repository or consume candidate code on the host.
+2. Prepare a single-filesystem raw Ubuntu 24.04 ARM64 root disk (not a
+   partitioned image) and its matching ARM64 kernel and initrd. Use an approved
+   offline base with Python 3, Git, systemd and a qualified toolchain, including
+   browser libraries when running the browser fixture. The initrd must support
+   virtio block and console; the kernel boots from `/dev/vda`. Run
+   `sh apps/control-plane/verification-vm/image-install.sh <mounted-root>` as
+   root on the offline image builder. Configure the disposable root to provide
+   writable space at `/var/lib/autocatalyst-verification` after boot. The
+   supervisor confines payload write access separately from the VM.
+3. Install artifacts next to the manifest in a root-owned, non-group-writable
+   directory reached only through root-owned, non-group-writable directories.
+   Use real paths outside repositories and workspaces, no symbolic links. The
+   dedicated non-root service account owns the manifest's `jobRoot` (0700),
+   also outside workspaces and under root-owned parents. Put `jobRoot` and
+   the image on the same APFS volume for private copy-on-write disks.
+4. Use `manifestSchema` in `verification-vm-qualification.ts` as the versioned
+   field list. Lengths are bytes, digests are hex SHA-256, the host build is
+   `sw_vers -buildVersion`, and the guest kernel is `uname -r`. Pin the
+   architecture, service UID, resources and protocol limits. The manifest
+   admits exactly one of `trial` (one project, exact candidate SHA and
+   declaration digest) or `fixtures` (operator-approved live results).
+   Fixture-only evidence cannot be used for reuse or publication.
+5. Staging is explicit for every entry in the pinned order. A dependency-free
+   entry has `inputs: []` and no bundle. A bundled entry requires at least
+   one dependency input, with its literal repository-relative path and exact
+   Git blob ID. Bind the record to the project, declaration digest from
+   Activity, and toolchain digest. Use a plain tar with regular files and
+   directories only (no links, devices, extended metadata or traversal).
+   Commands read the immutable bundle at `VERIFICATION_STAGED_INPUTS`; extract
+   or install into private writable storage inside the guest. Review and stage
+   only approved artifacts, not caches or credentials from the service account.
+   Nothing runs candidate setup, build, or dependency hooks online.
+
+### Qualify and roll out
+
+- Run the shared policy preflight in the service's real environment and keep
+  all shared project host opt-ins off. Inventory omitted/Darwin entries,
+  architectures, toolchain assumptions, dependencies and network or host
+  service needs. Leave incompatible workflows unavailable until the operator
+  approves a migration or separate design. Do not relabel declarations
+  automatically.
+- Exercise regular verification and a build guidance pause through the actual
+  service account and product dispatch using a fixture-only manifest. Copy
+  `verification-vm/fixtures/check.mjs` into an approved fixture project. Pin
+  explicit Linux checks `node check.mjs http` and `node check.mjs browser`.
+  Stage approved Linux ARM64 Playwright Core in `node_modules` and its
+  matching browser as `chromium/chrome` for the browser entry. Use the same
+  exact fixture SHA in the manifest and in both placements. Keep browser
+  assets and dependencies offline.
+- Verify the evidence and all negative cases in the approved #236 release gate,
+  including startup rejection of oversized and corrupt media, no host/LAN
+  exposure, inaccessible devices and credentials, outside-write denial,
+  custody, timeout, cancellation, output cap, shutdown, withdrawal and forced
+  restart. Record exact identities and fixture results. Only then install the
+  production qualification and restart. Changed launcher, kernel, image,
+  policy or media/protocol limits require matching qualification.
+- Remove the manifest to withdraw qualification; active jobs stop and new
+  grants/certifications cannot resume until restart. Removing or losing files
+  does not unenroll the executor. For rollback, persist `sandbox=disabled`
+  using `AUTOCATALYST_VERIFICATION_SANDBOX`, verify the shared fallback setting,
+  and drain active VMs before restarting. Before starting an older binary
+  that ignores these settings, confirm shared host opt-ins are off and no
+  lease still owns a workspace. Only an authorized operator can choose
+  `none` to intentionally restore dedicated native eligibility.
+
+The VM starts under a host Git administration lease and checkpoints only
+host-admitted phases. The launcher monitors its parent and writes a
+nonce-specific stop receipt after observing Virtualization.framework stop.
+Restart settles a pending VM execution intent as `verification_interrupted`,
+with the same candidate, pin and phase evidence. It never turns a stop receipt
+into a pass or issues another grant; an eligible explicit Resume opens a new
+occurrence. A slot with no execution intent still follows ordinary dispatch.
+Recovery checks dead ownership and the exact stop receipt before reclaiming
+the lease-bound job directory; it does not scan the job root or remove logs
+from scratch. A legacy journal without a job binding needs inspection.
+On an unproved stop, inspect the tracked launcher,
+OS start token, occurrence and nonce, not just a PID. Delete a leftover
+private job directory only after confirming the matching VM has stopped.
+Never replay interrupted work or read the disposable system disk for results.
+
+When a verification slot encounters a held workspace, its checkpoint keeps
+the candidate from the matching integration receipt. After inspection, Resume
+requires the clean branch at that exact commit.
+
 ## Build guidance pauses (#245)
 
 The build question waits for the diagnostic check on the exact locally owned candidate; Activity
 shows progress. No target is fetched or merged for this check. A safe candidate with pinned
 absence shows **Not run**. A missing or corrupt pin, unavailable workspace, or denied executor
-shows **Unavailable** with the reason. The shared instance keeps host execution off until a
-standalone sandboxed executor is available (#236). Do not enable host execution to make a pause run.
+shows **Unavailable** with the reason. The shared instance keeps host execution off. Do not enable host execution to make a pause run.
 
 A failed check does not gate guidance. Cancel still cancels the run, not just the check. Restart
 recovers the question from the build occurrence; it does not replay started checks. A later pause

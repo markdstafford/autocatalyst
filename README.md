@@ -91,6 +91,29 @@ If the selected provider cannot enforce a request, **Run detail → Summary** sh
 the provider and both values. The editor lists unverified adapters for the selected
 combination. Writable implementer runs routed to those adapters fail before tools run.
 See the [macOS verification checklist](context-agent/wiki/project-agent-sandbox.md).
+
+### Declared project verification
+
+The shared service must set `AUTOCATALYST_VERIFICATION_HOST_FALLBACK=disabled`.
+Run `node tools/check-shared-verification-policy.mjs` in its service environment
+before upgrade or rollback. Keep the shared projects' host-execution flags off
+for compatibility with older binaries. On dedicated deployments the default
+`project_opt_in` permits unsandboxed execution only for opted-in projects.
+
+`AUTOCATALYST_VERIFICATION_SANDBOX` defaults to `none`. On a qualified Apple
+Silicon Mac, set it to `local_ubuntu_vm` and set
+`AUTOCATALYST_VERIFICATION_QUALIFICATION_FILE` to the absolute path of the
+operator's manifest. All entries must declare `platform: linux` explicitly.
+Review Linux compatibility and stage offline inputs before editing a
+declaration. Only future runs pin the edit. Missing qualification or staging
+blocks checks; the service never switches an enrolled job to the host.
+
+To suspend sandbox verification, persist `AUTOCATALYST_VERIFICATION_SANDBOX=disabled`
+before restart. This also forbids native fallback. See the
+[qualification and rollback checklist](context-agent/wiki/project-verification.md#local-ubuntu-vm-236).
+Do not enroll the shared service until both regular verification and build
+guidance checks pass through the live deployment. macOS guest verification
+and online dependency provisioning are not supported by this executor.
 To repair a corrupt saved setting, send an authenticated
 `PATCH /v1/projects/:id` with an explicit replacement, for example:
 

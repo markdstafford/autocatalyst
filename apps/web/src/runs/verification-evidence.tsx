@@ -34,7 +34,7 @@ const prerequisites: Record<string, string> = {
   verification_declaration_pin_unavailable: 'The run’s pinned declaration is missing or invalid.',
   verification_interrupted: 'Verification was interrupted. No current result was recorded.',
   verification_platform_mismatch: 'Run verification on the declared platform.',
-  verification_executor_unavailable: 'An authorized human must enable unsandboxed host verification on a supported host before commands can launch.',
+  verification_executor_unavailable: 'No eligible verification executor is available for this deployment and declaration.',
   verification_candidate_changed: 'Restore the expected clean run branch before resuming.',
   verification_workspace_unavailable: 'Restore the clean, idle run workspace before resuming.',
   verification_target_unavailable: 'Restore access to the target branch before resuming.',
@@ -53,6 +53,34 @@ const prerequisites: Record<string, string> = {
   verification_checkout_transformed: 'Checkout bytes differ from the committed blobs. Check Git attributes such as eol, ident, and working-tree-encoding.'
 };
 
+const unavailableDetails = {
+  sandbox_disabled: 'Sandbox verification is suspended by deployment policy.',
+  sandbox_config_invalid: 'The sandbox enrollment and qualification settings are inconsistent.',
+  guest_unavailable: 'The enrolled Ubuntu executor has no matching launcher, image or qualification.',
+  guest_unhealthy: 'The Ubuntu executor did not complete startup or its isolation checks.',
+  guest_input_invalid: 'The Ubuntu executor rejected the sealed verification input.',
+  guest_protocol_invalid: 'The Ubuntu executor did not return valid verification evidence.',
+  staging_unavailable: 'The approved offline inputs are missing or do not match the pinned declaration and candidate.',
+  stale_policy: 'Verification authorization or executor qualification changed.',
+  host_execution_disabled: 'Deployment policy forbids unsandboxed host verification.',
+  no_backend: 'No eligible verification executor is available for this deployment and declaration.'
+};
+
+function blockedExplanation(evidence: VerificationActivity) {
+  const detail = evidence.noLaunch;
+  if (!detail && evidence.placement === 'build_pause' && evidence.reason === 'verification_executor_unavailable') {
+    return 'No eligible verification executor was available on this deployment.';
+  }
+  if (!detail) return evidence.reason && (prerequisites[evidence.reason] ??
+    'Correct the reported prerequisite before resuming: ' + evidence.reason);
+  if ('name' in detail) {
+    if (detail.code === 'native_platform_incompatible') return `Platform mismatch: ‘${detail.name}’ does not target the native verification platform.`;
+    const mismatch = detail.code === 'guest_platform_not_explicit' ? 'does not declare a platform' : 'requires macOS';
+    return `Platform mismatch: ‘${detail.name}’ ${mismatch}. Ubuntu verification requires platform: linux for every entry. Review Linux compatibility before changing the declaration for a future run.`;
+  }
+  return unavailableDetails[detail.code];
+}
+
 export function VerificationEvidence({ step, readLog }: { step: RunStep; readLog?: ReadVerificationLog | undefined }) {
   const [downloadError, setDownloadError] = useState('');
   const evidence = verificationEvidence(step);
@@ -65,7 +93,16 @@ export function VerificationEvidence({ step, readLog }: { step: RunStep; readLog
     <p className="font-medium">{evidence.reason === 'verification_no_workspace_backend' ? 'Not run — no repository workspace configured' :
       evidence.placement === 'build_pause' && evidence.outcome === 'blocked' ? 'Unavailable' : outcomes[evidence.outcome]}</p>
     {evidence.outcome !== 'reused' ? <time dateTime={evidence.timestamp}>{evidence.timestamp}</time> : null}
-    {evidence.executionMode === 'native_unsandboxed' ? <p>Native host execution (unsandboxed)</p> : null}
+    {evidence.executionMode === 'native_unsandboxed' ? <p>Native host execution (unsandboxed)</p> :
+      evidence.executor?.kind === 'native' ? <p>Selected: Native host execution (unsandboxed)</p> : null}
+    {evidence.executor?.kind === 'local_ubuntu_vm' ? <details>
+      <summary>{evidence.executionMode !== 'local_ubuntu_vm' ? 'Selected: ' : ''}Ubuntu VM · Linux arm64 · local macOS host</summary>
+      <p>Qualification <code>{evidence.executor.qualificationId}</code>{evidence.executor.qualificationOnly ? ' (fixture only)' : ''}</p>
+      <p>Image <code>{evidence.executor.imageDigest}</code></p>
+      <p>Policy revision <code>{evidence.executor.policyDigest}</code></p>
+      {evidence.executorCleanup === 'vm_stopped' ? <p>VM teardown verified by the host.</p> : null}
+      {evidence.bootDurationsMs?.length ? <p>Boot times: {evidence.bootDurationsMs.join(', ')} ms</p> : null}
+    </details> : null}
     {evidence.branch ? <p>Run branch <code>{evidence.branch}</code></p> : null}
     {evidence.sourceSha ? <p>Source <code>{evidence.sourceSha}</code></p> : null}
     {evidence.targetSha ? <p>Target {evidence.base} <code>{evidence.targetSha}</code></p> : null}
@@ -83,9 +120,9 @@ export function VerificationEvidence({ step, readLog }: { step: RunStep; readLog
     {evidence.pathsTruncated ? <p>More conflicting paths were retained in the handoff.</p> : null}
     {evidence.outcome === 'failed' && !scheduled && !placement && evidence.cleanup !== 'inspection_required' ? <p>Resume sends the candidate back to build with the failure evidence.</p> : null}
     {evidence.outcome === 'blocked' && evidence.reason ? <p>
+      {blockedExplanation(evidence)}
       {evidence.placement === 'build_pause' && evidence.reason === 'verification_executor_unavailable'
-        ? 'No eligible verification executor was available on this deployment. You can still answer the build question.'
-        : prerequisites[evidence.reason] ?? 'Correct the reported prerequisite before resuming: ' + evidence.reason}
+        ? ' You can still answer the build question.' : null}
       {evidence.cleanup === 'inspection_required' || evidence.reason === 'verification_workspace_held' ?
         <> <a className="text-primary underline" href={hostProcedure + '#release-a-held-workspace'}>Host inspection procedure</a></> : null}
     </p> : null}

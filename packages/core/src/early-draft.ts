@@ -109,6 +109,7 @@ export async function runDraftOperation(input: {
   port: CodeHostPort; head: string; target: string; pr?: PullRequest; prior?: Operation | undefined; content?: PullRequestContent;
   save: (operation: Operation) => Promise<void>;
   authorize: () => Promise<boolean>;
+  authorizeMutation?: () => Promise<boolean>;
 }): Promise<DraftOutcome> {
   const { kind, run, step, binding, git, port, head, target, pr } = input;
   const { workspace, credential } = binding;
@@ -137,6 +138,7 @@ export async function runDraftOperation(input: {
     await input.save(next);
     operation = next;
   };
+  const canWrite = async () => await input.authorize() && (await input.authorizeMutation?.() ?? true);
   const owns = async () => await input.authorize() && await git.readCandidate(workspace) === head && !await git.workspaceHeld?.(workspace);
 
   try {
@@ -191,8 +193,9 @@ export async function runDraftOperation(input: {
       if (await git.readSource(workspace) !== previous) return stop('draft_binding_changed');
       if (previous && (!git.isAncestor || !await git.isAncestor(workspace, previous, head))) return stop('draft_binding_changed');
       if (!await owns() || await git.readTarget(workspace) !== target) return stop('draft_target_unavailable');
+      if (!await canWrite()) return stop('verification_executor_unavailable');
       await save('push_intent');
-      const pushed = await git.pushCandidate(workspace, head, previous, input.authorize);
+      const pushed = await git.pushCandidate(workspace, head, previous, canWrite);
       if (pushed !== 'pushed') return stop('draft_push_unconfirmed');
       await save('pushed');
     }
@@ -212,6 +215,7 @@ export async function runDraftOperation(input: {
         return preCreateTarget ? drift() : stop('draft_target_unavailable');
       }
       if (!await input.authorize() || await git.readSource(workspace) !== head) return stop('draft_binding_changed');
+      if (!await canWrite()) return stop('verification_executor_unavailable');
       try {
         facts = await port.create({ ...ref, workspaceRepoRoot: workspace.workspaceRepoRoot, branch: workspace.branch,
           baseBranch: workspace.base, branchAlreadyPushed: true, draft: true, content: input.content });
@@ -240,6 +244,7 @@ export async function runDraftOperation(input: {
     if (kind === 'sync') return confirm(facts);
 
     if (!port.ready || !input.content || !await owns()) return stop('draft_binding_changed');
+    if (!await canWrite()) return stop('verification_executor_unavailable');
     await port.update({ ...ref, number: facts.number, content: input.content });
     const beforeReady = await read(facts.number, true);
     if (!matchesDraftIdentity(beforeReady, binding, pr) || beforeReady.state !== 'open' ||
@@ -248,6 +253,7 @@ export async function runDraftOperation(input: {
     await save('ready_intent');
     if (!await input.authorize() || await git.readTarget(workspace) !== target ||
         await git.readSource(workspace) !== head) return stop('draft_promotion_unconfirmed');
+    if (!await canWrite()) return stop('verification_executor_unavailable');
     await port.ready({ ...ref, number: facts.number, deadlineMs: Date.now() + 10_000 }).catch(() => undefined);
     const ready = await read(facts.number, true);
     if (!matchesDraftIdentity(ready, binding, pr)) return stop('draft_binding_changed');

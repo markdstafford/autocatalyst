@@ -27,7 +27,8 @@ describe('readControlPlaneAppConfig', () => {
       databasePath: '/tmp/control-plane.sqlite',
       bearerToken: 'test-bearer-token',
       masterSecret: 'test-master-secret',
-      runConcurrency: 2
+      runConcurrency: 2,
+      verificationDeployment: { hostFallback: 'project_opt_in', sandbox: 'none' }
     });
   });
 
@@ -47,7 +48,8 @@ describe('readControlPlaneAppConfig', () => {
       databasePath: '/tmp/flag.sqlite',
       bearerToken: 'flag-token',
       masterSecret: 'flag-secret',
-      runConcurrency: 2
+      runConcurrency: 2,
+      verificationDeployment: { hostFallback: 'project_opt_in', sandbox: 'none' }
     });
   });
 
@@ -463,7 +465,8 @@ describe('readControlPlaneAppConfig', () => {
         databasePath: '/tmp/db.sqlite',
         bearerToken: 'token',
         masterSecret: 'secret',
-        runConcurrency: 2
+        runConcurrency: 2,
+        verificationDeployment: { hostFallback: 'project_opt_in', sandbox: 'none' }
       });
     });
 
