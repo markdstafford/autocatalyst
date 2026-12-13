@@ -14,7 +14,8 @@ export interface CandidateAgentSandbox {
   readonly verifiedRuntime?: string;
 }
 
-export { agentSandboxMappingRevision } from '@autocatalyst/api-contract';
+/** Bump with native mapping changes so retained sessions cannot reuse obsolete rules. */
+export const agentSandboxMappingRevision = 1;
 
 const defaultPolicy = Object.freeze({ network: 'off', allowLocalBinding: false } as const);
 

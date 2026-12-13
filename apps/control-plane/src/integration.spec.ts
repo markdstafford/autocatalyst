@@ -3376,17 +3376,6 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
             .trim().split('\n').map(line => JSON.parse(line));
           expect(turns.map(turn => turn.role)).toEqual([...(spec ? ['implementer'] : []),
             'implementer', 'reviewer', 'implementer', 'reviewer', ...(guidance ? ['implementer', 'reviewer'] : [])]);
-          if (!spec) {
-            for (const turn of turns.filter(turn => turn.role === 'implementer')) {
-              expect(turn.prompt).toContain('Fastify.inject is not listener evidence');
-              expect(turn.prompt).toContain('per-fixture dependency store and lock paths');
-              expect(turn.prompt).toContain('Use isolated Linux evidence for Linux-only checks');
-              expect(turn.prompt).toContain('isolated Ubuntu evidence');
-              expect(turn.prompt).toContain('promptly name the blocked check and missing prerequisite in build progress');
-              expect(turn.prompt).toContain('state what remains unverified in the round summary');
-              expect(turn.prompt).toContain('report a failed attempt, not a skip');
-            }
-          }
           const evidence = logs.filter(row => row['event'] === 'reviewed_conversation_reuse');
           if (guidance) {
             const continued = turns[4]!;

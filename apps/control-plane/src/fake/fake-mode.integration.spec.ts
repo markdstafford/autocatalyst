@@ -245,16 +245,15 @@ describe('fake mode end-to-end (in-process)', () => {
           ? events(selection, () => ({ status: 'findings', findings: [{ title: 'Needs guidance', body: 'Operator decision needed.', severity: 'blocker' }] }))
           : events(selection, override));
       const launch = scriptedLaunch.launchScript;
-      let didPreflight = false;
+      let configuredFirstBuild = false;
       let builds = 0;
       const capture = vi.spyOn(scriptedLaunch, 'launchScript').mockImplementation(input => {
         const scripted = launch(input);
         return async function* (options) {
           if (options.prompt.includes('You are the implementer for `implementation.build`')) {
             builds++;
-            expect(options.prompt).toContain('Fastify.inject is not listener evidence');
-            if (!didPreflight) {
-              didPreflight = true;
+            if (!configuredFirstBuild) {
+              configuredFirstBuild = true;
               platform = 'darwin';
               if (scenario === 'revoked') await client.updateProject(project, { allowUnsandboxedHostVerification: false });
               if (scenario === 'failed setup' || scenario === 'absent') {

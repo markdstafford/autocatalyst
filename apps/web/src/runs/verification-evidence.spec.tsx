@@ -34,6 +34,9 @@ it('distinguishes unavailable pause verification from a failed phase and a valid
   expect(screen.getByText('Build pause verification')).toBeDefined();
   expect(screen.getByText('Unavailable')).toBeDefined();
   expect(screen.getByText('Verification was interrupted. No current result was recorded.')).toBeDefined();
+  view.rerender(show(activity('blocked', { reason: 'verification_executor_unavailable' })));
+  expect(screen.getByText('No eligible verification executor was available on this deployment. You can still answer the build question.')).toBeDefined();
+  expect(screen.queryByText(/enable unsandboxed host verification/u)).toBeNull();
   view.rerender(show(activity('failed', { phases: [
     { commandIndex: 0, name: 'Fixture', phase: 'setup', status: 'failed', platform: 'linux', exitCode: 17, tail: 'setup diagnostic' },
     { commandIndex: 0, name: 'Fixture', phase: 'check', status: 'not_run' }

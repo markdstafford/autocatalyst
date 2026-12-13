@@ -53,10 +53,6 @@ Last updated: 2026-12-12 (Normal build implementer conversation rotation, #251).
 - `tools/verify-agent-sandbox.mjs` calls native launchers directly in a disposable environment
   and records the exact command's tool output. It does not use service dispatch or add entries
   to the verification set. See [the macOS verification checklist](project-agent-sandbox.md).
-- `packages/core/src/implementation-build-context.ts` renders the builder test-prerequisite guidance.
-  The `implementation.build` cases under `production reviewed Codex reuse` in
-  `apps/control-plane/src/integration.spec.ts` assert it on the scripted provider's initial, fresh,
-  and retained prompts. The same suite's `spec.author` cases do not receive build guidance.
 
 ## Documentation compaction, review, and opt-in enrollment (#219–220)
 
@@ -285,7 +281,8 @@ Last updated: 2026-12-12 (Normal build implementer conversation rotation, #251).
   The legacy `pr-repair-worker.ts` submits the same journal through its existing claim/CAS.
   Startup skips workspace reconciliation for journaled intents and settles started checks as
   interrupted without replay. `control-plane-service.ts` projects Activity and reuses scoped logs;
-  `use-run-detail.ts` follows the exact source beside the question. This placement is never a gate.
+  `use-run-detail.ts` follows the exact source beside the question. This placement is never a gate
+  and does not change builder-shell sandbox settings (direct loopback is #263).
 
 - `packages/core/src/run-verification.ts` defines system placements, pins, activity, typed handoffs, and the execution port. `orchestrator.ts` runs the guarded slots and binds the implementation gate and PR attestation to their verification occurrence.
 - `apps/control-plane/src/publication-git.ts` shares pinned local integration with publication. `native-verification.ts` packs once per occurrence, prepares separately imported detached checkouts, and owns scoped raw logs. `verification-lease.ts` gates Git and native process-group launch on a host-side ownership record, reclaims proven-dead owners, and retains ambiguous holds for inspection. Shutdown drains active system operations before closing persistence.

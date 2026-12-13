@@ -83,7 +83,9 @@ export function VerificationEvidence({ step, readLog }: { step: RunStep; readLog
     {evidence.pathsTruncated ? <p>More conflicting paths were retained in the handoff.</p> : null}
     {evidence.outcome === 'failed' && !scheduled && !placement && evidence.cleanup !== 'inspection_required' ? <p>Resume sends the candidate back to build with the failure evidence.</p> : null}
     {evidence.outcome === 'blocked' && evidence.reason ? <p>
-      {prerequisites[evidence.reason] ?? 'Correct the reported prerequisite before resuming: ' + evidence.reason}
+      {evidence.placement === 'build_pause' && evidence.reason === 'verification_executor_unavailable'
+        ? 'No eligible verification executor was available on this deployment. You can still answer the build question.'
+        : prerequisites[evidence.reason] ?? 'Correct the reported prerequisite before resuming: ' + evidence.reason}
       {evidence.cleanup === 'inspection_required' || evidence.reason === 'verification_workspace_held' ?
         <> <a className="text-primary underline" href={hostProcedure + '#release-a-held-workspace'}>Host inspection procedure</a></> : null}
     </p> : null}

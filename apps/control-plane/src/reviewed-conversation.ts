@@ -24,14 +24,6 @@ const hash = (value: unknown): string => createHash('sha256').update(JSON.string
   return Object.fromEntries(Object.entries(entry).sort(([a], [b]) => a < b ? -1 : a === b ? 0 : 1));
 })).digest('hex');
 
-/** Both live and stored reuse include the effective tool policy, including its mapping revision. */
-export function reviewedExecutionCompatibility(
-  environment: Pick<MaterializedExecutionEnvironment, 'toolPolicy' | 'capabilities' | 'skills'>,
-  scope: Record<string, unknown>
-): string {
-  return hash({ ...scope, toolPolicy: environment.toolPolicy, capabilities: environment.capabilities, skills: environment.skills });
-}
-
 export interface RetentionBuild {
   readonly provider: 'codex' | 'claude';
   readonly adapterBuild: string;
@@ -311,8 +303,9 @@ export function createReviewedAttemptPort(input: {
         const prIdentity = pr && repairBound ? JSON.stringify([pr.repository, pr.id, pr.number, pr.branch]) : undefined;
         if (profile && generation && proof && liveDigest && repairBound && (!specAuthor || roleInput.deferSpecAuthorConversation) &&
             !fallback && input.live && input.admitsLive?.(profile, fresh)) {
-          const compatibility = reviewedExecutionCompatibility(environment, {
+          const compatibility = hash({
             generation, scopeDigest: liveDigest, profile, proof,
+            toolPolicy: environment.toolPolicy, capabilities: environment.capabilities, skills: environment.skills,
             protectedHistoryRoots: fresh.protectedHistoryRoots
           });
           const { workspacesRoot, hostRepository, repository } = input;
@@ -343,10 +336,11 @@ export function createReviewedAttemptPort(input: {
               (input.qualifiedBuild ?? allowsRetention)(candidate.build)) {
             launch = candidate;
             binding = { generation, scopeDigest,
-              compatibilityDigest: reviewedExecutionCompatibility(environment, {
+              compatibilityDigest: hash({
                 build: candidate.build, account: candidate.authenticatedBinding, credentialRevision: candidate.credentialRevision,
                 storageNamespace: candidate.storageNamespace, proof, adapterId: profile.adapterId, model: profile.model,
-                inference: profile.inferenceSettings, endpoint: profile.endpoint
+                inference: profile.inferenceSettings, endpoint: profile.endpoint, toolPolicy: environment.toolPolicy,
+                capabilities: environment.capabilities, skills: environment.skills
               }),
               prIdentity: prIdentity ?? null };
           }

@@ -27,19 +27,6 @@ The editor does not send this reset for an unchanged Off/no binding draft.
   `127.0.0.1` allow rule instead. The focused tests verify the wire config, role cap, and pre-launch rejection, not
   managed egress or interface confinement. No native mapping has been verified or enabled.
 
-## #245 qualification status
-
-No live run or disposable real-dispatch confirmation was authorized in this implementation
-session. All four adapter/authentication cells stay absent: Codex Enterprise, Codex Business,
-Claude SDK/API key, and Claude subscription. The earlier host loopback and egress baseline
-failures remain blockers, not proof. Linux has no qualifying launcher probe in this release.
-
-Only Off + binding On is eligible for a new row in #245. Coordinate one exact Darwin
-runtime per adapter/policy with the operator before probing; replacing a row retires its
-previous runtime. Record the launcher’s `mappingRevision` with its runtime and evidence.
-CI verifies exact configuration and compatibility, not native enforcement. A changed
-mapping requires a revision bump and removal or new evidence for affected rows.
-
 ## Live macOS verification checklist
 
 **Release is blocked until the operator records this evidence for both pinned adapters.**
@@ -141,7 +128,7 @@ and subscription profiles can launch different Claude runtimes; don't transfer p
 
 5. After recording the candidate evidence, stage a row in
    `packages/api-contract/src/project-agent-sandbox-verification.ts` under the exact adapter ID.
-   Supply `network`, `allowLocalBinding`, the launcher's exact `runtime` string, the active `mappingRevision`, and an
+   Supply `network`, `allowLocalBinding`, the launcher's exact `runtime` string, and an
    `evidence` reference to the recorded results. On a separate disposable deployment of
    that follow-up, repeat via saved project settings and real dispatch (including the same-run
    reviewer check). Do not land the row before that succeeds. Do not transfer proof across
