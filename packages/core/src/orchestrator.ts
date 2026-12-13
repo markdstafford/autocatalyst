@@ -96,7 +96,7 @@ import type { ResolveCodeHostCredential } from './code-host.js';
 import type { CodeHostRegistry } from './code-host-registry.js';
 import type { RunWorkspaceGitPort } from './run-workspace-git.js';
 import { handlePullRequestOpen, matchesPublication } from './pr-open-handler.js';
-import { pinDeclaration, priorOccurrence, repairHandoff, repairLastCheck, verificationCheckpoint, verificationRecovery, verificationRecoverySchema, verificationReference,
+import { admitVerification, declarationPinSchema, pinDeclaration, priorOccurrence, recordVerificationExecution, verificationExecutorMatches, repairHandoff, repairLastCheck, verificationCheckpoint, verificationRecovery, verificationRecoverySchema, verificationReference,
   verificationSatisfied, verificationSlot, unstartedPhases, type VerificationCheckpoint, type VerificationExecutionPort,
   type VerificationRepairHandoff, type RepairLastCheck } from './run-verification.js';
 import { fullGitSha, initialPullRequestBase, publicationAttestation, publicationEpoch, resolveIntegrationBinding, resolvePublicationBinding, resolvePublicationProject, type PublicationGitPort } from './pr-publication.js';
@@ -1512,17 +1512,20 @@ export class DefaultOrchestrator implements Orchestrator {
           return apply({ ...input, origin: 'system', directive: 'revise' });
         }
         const binding = await this.#verificationBinding(run).catch(() => null);
-        if (binding && integration?.pin?.declaration) {
-          if (integration.pin.declaration.some(entry => entry.platform && entry.platform !== this.#verification?.executor.platform)) {
-            return apply({ ...input, origin: 'system', directive: 'fail', reason: 'verification_platform_mismatch' });
-          }
-          if (!binding.project.allowUnsandboxedHostVerification ||
-              await this.#pullRequestOpenDependencies?.projects.hasCorruptVerification?.(run.tenant, binding.project.id)) {
-            return apply({ ...input, origin: 'system', directive: 'fail', reason: 'verification_executor_unavailable' });
-          }
-        }
         if (!binding || await this.#pullRequestOpenDependencies?.publicationGit?.readCandidate(binding.workspace) !== integration?.activity.candidateSha) {
           return apply({ ...input, origin: 'system', directive: 'fail', reason: 'verification_candidate_changed' });
+        }
+        if (integration?.pin?.declaration) {
+          if (await this.#pullRequestOpenDependencies?.projects.hasCorruptVerification?.(run.tenant, binding.project.id)) {
+            return apply({ ...input, origin: 'system', directive: 'fail', reason: 'verification_declaration_corrupt' });
+          }
+          const admitted = await admitVerification(this.#verification.executor, {
+            repoRoot: binding.workspace.workspaceRepoRoot, projectId: binding.project.id, candidateSha: integration.activity.candidateSha,
+            declaration: integration.pin.declaration, allowHostExecution: binding.project.allowUnsandboxedHostVerification === true
+          });
+          if (admitted.kind === 'blocked') {
+            return apply({ ...input, origin: 'system', directive: 'fail', reason: admitted.reason });
+          }
         }
       }
     }
@@ -2134,6 +2137,35 @@ export class DefaultOrchestrator implements Orchestrator {
     });
   }
 
+  async #verificationWriteAllowed(run: Run, receiptId: string | undefined, candidateSha: string) {
+    if (!this.#verification || !receiptId || !this.#runSteps) return false;
+    const receipt = await this.#runSteps.findById(receiptId);
+    const checkpoint = verificationCheckpoint(receipt);
+    if (receipt?.runId !== run.id || receipt.endedAt === null || !checkpoint || !verificationSatisfied(checkpoint.activity)) return false;
+    const pin = checkpoint.pin;
+    if (!pin || pin.digest !== checkpoint.activity.declarationDigest || pinDeclaration(pin.declaration).digest !== pin.digest) return false;
+    const binding = await this.#verificationBinding(run).catch(() => null);
+    if (!binding || checkpoint.activity.repository !== binding.workspace.repository ||
+        checkpoint.activity.branch !== binding.workspace.branch ||
+        await this.#verification.executor.workspaceHeld?.(binding.workspace.workspaceRepoRoot) ||
+        await this.#pullRequestOpenDependencies?.publicationGit?.workspaceHeld?.(binding.workspace)) return false;
+    if (!pin.declaration) return checkpoint.activity.outcome === 'skipped';
+    const originalId = checkpoint.activity.reusedFromStepId;
+    const originalStep = originalId ? await this.#runSteps.findById(originalId) : receipt;
+    const original = verificationCheckpoint(originalStep)?.activity;
+    if (originalStep?.runId !== run.id || originalStep.endedAt === null || original?.outcome !== 'passed' ||
+        original.repository !== checkpoint.activity.repository || original.branch !== checkpoint.activity.branch ||
+        original.base !== checkpoint.activity.base || original.targetSha !== checkpoint.activity.targetSha ||
+        original.declarationDigest !== pin.digest) return false;
+    const admitted = await admitVerification(this.#verification.executor, {
+      repoRoot: binding.workspace.workspaceRepoRoot, projectId: binding.project.id, candidateSha,
+      declaration: pin.declaration, allowHostExecution: binding.project.allowUnsandboxedHostVerification === true
+    });
+    return admitted.kind === 'eligible' &&
+      !(admitted.executor.kind === 'local_ubuntu_vm' && admitted.executor.qualificationOnly) &&
+      verificationExecutorMatches(admitted.executor, original.executor, original.executionMode);
+  }
+
   async #verificationBinding(run: Run) {
     if (!this.#pullRequestOpenDependencies || !this.#runWorkspaceMetadata) throw new Error('verification_binding_unavailable');
     return resolveIntegrationBinding(run, { ...this.#pullRequestOpenDependencies, runWorkspaceMetadata: this.#runWorkspaceMetadata });
@@ -2266,7 +2298,7 @@ export class DefaultOrchestrator implements Orchestrator {
       const candidate = await git.readCandidate(workspace);
       if (!candidate) return { reason: 'verification_workspace_unavailable' };
       if (candidate !== activity.candidateSha) return { reason: 'verification_candidate_changed' };
-      return { repoRoot: workspace.workspaceRepoRoot };
+      return { repoRoot: workspace.workspaceRepoRoot, projectId: project.id };
     };
     const outcome = await verifyBuildPause({
       activity, pin, interrupted: journal.phase === 'executing', signal, ...(executor ? { executor } : {}),
@@ -2277,18 +2309,19 @@ export class DefaultOrchestrator implements Orchestrator {
       authorize: async () => {
         if (!await owns()) return false;
         const binding = await currentBinding();
-        if (binding?.project.allowUnsandboxedHostVerification !== true) return false;
+        if (!binding) return false;
         try {
           return !await this.#pullRequestOpenDependencies?.projects.hasCorruptVerification?.(run.tenant, binding.project.id);
         } catch { return false; }
       },
+      allowHostExecution: async () => (await currentBinding())?.project.allowUnsandboxedHostVerification === true,
       report: progress => record({ ...journal, phase: 'executing', activity: progress })
     });
     if (!await owns()) throw new StaleDispatchError();
     const finished = { ...outcome, timestamp: this.#repairClock() };
     this.#logger?.info?.('Build pause verification completed.', {
       event: 'build_pause_verification_completed', runId: run.id, runStepId: step.id, placement: 'build_pause',
-      outcome: finished.outcome, reason: finished.reason,
+      outcome: finished.outcome, reason: finished.reason, executor: finished.executor?.kind, cleanup: finished.executorCleanup ?? finished.cleanup,
       durationMs: Math.max(0, Date.parse(finished.timestamp) - Date.parse(activity.timestamp))
     });
     return { ...journal, phase: 'settled' as const, activity: finished };
@@ -2380,7 +2413,7 @@ export class DefaultOrchestrator implements Orchestrator {
       const stopped = outcome === 'conflict' || outcome === 'failed' || outcome === 'blocked';
       this.#logger?.info?.('Verification slot completed.', {
         event: 'verification_slot_completed', runId: run.id, runStepId: step.id, placement: slot.placement,
-        outcome, handoff: handoff !== undefined, reason,
+        outcome, handoff: handoff !== undefined, reason, executor: activity.executor?.kind, cleanup: activity.executorCleanup ?? activity.cleanup,
         durationMs: Math.max(0, Date.parse(activity.timestamp) - Date.parse(step.startedAt))
       });
       return apply({ ...scope, expectedStepId: step.id, origin: 'system', directive: stopped ? 'fail' : 'advance',
@@ -2409,8 +2442,17 @@ export class DefaultOrchestrator implements Orchestrator {
     if (!project) return block('verification_binding_unavailable');
     const corrupt = () => deps.projects.hasCorruptVerification?.(run.tenant, project.id);
     if (await corrupt()) return block('verification_declaration_corrupt');
-    const pin = existing?.pin ?? history.map(row => verificationCheckpoint(row)?.pin).find(value => value !== undefined) ??
-      pinDeclaration(project.verification ?? null);
+    const earlier = history.filter(row => row.occurrence.index < step.occurrence.index)
+      .sort((a, b) => a.occurrence.index - b.occurrence.index);
+    const recorded = [...earlier, step].filter(row => verificationSlot(row.step))
+      .map(row => row.checkpointResult as { kind?: string; pin?: unknown } | null)
+      .find(value => value?.kind === 'verification_slot' && value.pin !== undefined);
+    const parsedPin = declarationPinSchema.safeParse(recorded?.pin);
+    if (recorded && (!parsedPin.success ||
+        pinDeclaration((recorded.pin as { declaration: typeof parsedPin.data.declaration }).declaration).digest !== parsedPin.data.digest)) {
+      return block('verification_declaration_corrupt');
+    }
+    const pin = parsedPin.success ? parsedPin.data : pinDeclaration(project.verification ?? null);
     state = { ...state, pin };
     const { declaration } = pin;
     activity.declarationDigest = pin.digest;
@@ -2450,20 +2492,21 @@ export class DefaultOrchestrator implements Orchestrator {
     if (lane?.evidence.pr && (workspace.branch !== lane.evidence.pr.branch ||
         workspace.repository.toLowerCase() !== lane.evidence.pr.repository.toLowerCase() ||
         (lastCheck || lane.evidence.pr.draft ? !await checkExactPr() : await git.readSource(workspace) !== lane.evidence.pr.headSha))) return block('repair_remote_changed');
-    if (((slot.integrate || lastCheck) && await executor?.workspaceHeld?.(workspace.workspaceRepoRoot)) ||
+    if (await executor?.workspaceHeld?.(workspace.workspaceRepoRoot) ||
         (!slot.integrate && await git.workspaceHeld?.(workspace))) return block('verification_workspace_held', true);
     activity.repository = workspace.repository;
     activity.branch = workspace.branch;
     activity.base = workspace.base;
     await recordRunning();
 
-    const authorize = async () => !await corrupt() &&
-      (await deps.projects.findById(run.tenant, project.id))?.allowUnsandboxedHostVerification === true;
-    const prerequisite = async () => {
-      if (!declaration) return undefined;
-      if (executor?.platform !== 'darwin' && executor?.platform !== 'linux') return 'verification_executor_unavailable';
-      if (declaration.some(entry => entry.platform && entry.platform !== executor.platform)) return 'verification_platform_mismatch';
-      return await authorize() ? undefined : 'verification_executor_unavailable';
+    const admissionInput = async (candidateSha?: string) => ({
+      repoRoot: workspace.workspaceRepoRoot, projectId: project.id, candidateSha, declaration: declaration!,
+      allowHostExecution: (await deps.projects.findById(run.tenant, project.id))?.allowUnsandboxedHostVerification === true
+    });
+    const admissionBlock = (selected: Extract<Awaited<ReturnType<typeof admitVerification>>, { kind: 'blocked' }>) => {
+      if (selected.noLaunch) activity.noLaunch = selected.noLaunch;
+      if (declaration) activity.phases ??= unstartedPhases(declaration);
+      return block(selected.reason);
     };
 
     const expectedForPr = async () => {
@@ -2539,9 +2582,12 @@ export class DefaultOrchestrator implements Orchestrator {
         try { expectedSource = (await expectedForPr()) ?? expectedSource; }
         catch { return block('verification_publication_custody_unavailable'); }
       }
-      if (slot.placement === 'before_build') {
-        const reason = await prerequisite();
-        if (reason) return block(reason);
+      if (slot.placement === 'before_build' && declaration) {
+        const head = await git.readCandidate(workspace);
+        if (!head) return block('verification_workspace_unavailable');
+        if (expectedSource && head !== expectedSource) return block('verification_candidate_changed');
+        const admitted = await admitVerification(executor, await admissionInput(head));
+        if (admitted.kind === 'blocked') return admissionBlock(admitted);
       }
       if (signal.aborted || !await this.#dispatchSourceMatches(source)) throw new StaleDispatchError();
       if (expectedSource !== undefined) activity.sourceSha = expectedSource;
@@ -2635,6 +2681,9 @@ export class DefaultOrchestrator implements Orchestrator {
       activity.executionMode = 'none';
       return finish('skipped', 'verification_not_declared');
     }
+    const start = await admissionInput(candidateSha);
+    const selected = await admitVerification(executor, start);
+    if (selected.kind === 'blocked') return admissionBlock(selected);
     if (!lane && slot.placement === 'pr_finalization') {
       const carried = publicationInput as { kind?: string; docsPublication?: unknown } | null;
       const docs = docsPublicationSchema.safeParse(carried?.kind === 'docs_publication_refresh' ? carried.docsPublication : publicationInput);
@@ -2647,9 +2696,10 @@ export class DefaultOrchestrator implements Orchestrator {
         (row.checkpointResult as { proposalId?: string } | null)?.proposalId === docs.data.proposalId) : undefined;
       const approved = docs.success ? history.find(row => row.id === docs.data.approvalStepId) : undefined;
       const approvedVerification = verificationReference(approved);
-      const pass = [...history].reverse().find(row => {
+      const pass = selected.executor.kind === 'local_ubuntu_vm' && selected.executor.qualificationOnly ? undefined : [...history].reverse().find(row => {
         const original = verificationCheckpoint(row)?.activity;
-        return original?.outcome === 'passed' && original.targetSha === targetSha &&
+        return original?.outcome === 'passed' &&
+          verificationExecutorMatches(selected.executor, original.executor, original.executionMode) && original.targetSha === targetSha &&
           original.repository === workspace.repository && original.base === workspace.base && original.branch === workspace.branch &&
           original.declarationDigest === activity.declarationDigest &&
           (original.testedSha === candidateSha || row.id === verifiedBeforeFreeze || (docs.success && row.id === approvedVerification &&
@@ -2663,24 +2713,47 @@ export class DefaultOrchestrator implements Orchestrator {
       }
     }
     activity.phases = unstartedPhases(declaration);
-    const reason = await prerequisite();
-    if (reason) return block(reason);
-    activity.executionMode = 'native_unsandboxed';
+    activity.executor = selected.executor;
     await recordRunning();
     if (!executor) return block('verification_executor_unavailable');
+    const custodyCurrent = async () => {
+      const current = await this.#verificationBinding(run).catch(() => null);
+      return current?.project.id === project.id && current.workspace.remote === workspace.remote &&
+        current.workspace.repository === workspace.repository && current.workspace.base === binding.workspace.base &&
+        current.workspace.branch === workspace.branch && current.workspace.workspaceRepoRoot === workspace.workspaceRepoRoot &&
+        !await git.workspaceHeld?.(workspace) && await git.readCandidate(workspace) === candidateSha;
+    };
+    const policyCurrent = async () => {
+      const live = await admitVerification(executor, await admissionInput(candidateSha));
+      return live.kind === 'eligible' && verificationExecutorMatches(live.executor, selected.executor);
+    };
     const result = await executor.execute({ repoRoot: workspace.workspaceRepoRoot, occurrenceId: step.id, candidateSha,
-      declaration, signal, authorize: async () => !signal.aborted && await this.#dispatchSourceMatches(source) && await authorize(),
+      declaration, signal, admission: { ...start, executor: selected.executor },
+      authorize: async () => !signal.aborted && await this.#dispatchSourceMatches(source) &&
+        !await corrupt() && await custodyCurrent() && await policyCurrent(),
       reportProgress: async phases => {
         activity.phases = [...phases];
+        recordVerificationExecution(activity, phases);
         await recordRunning();
       } });
     activity.phases = result.phases;
+    recordVerificationExecution(activity, result.phases);
+    if (result.bootDurationsMs) activity.bootDurationsMs = result.bootDurationsMs;
+    if (result.executorCleanup) activity.executorCleanup = result.executorCleanup;
     if (signal.aborted || result.outcome === 'canceled') throw new StaleDispatchError();
-    if (result.outcome === 'blocked') return block(result.reason, result.hold);
     if (result.hold) return block('verification_process_state_unknown', true);
+    if (result.outcome === 'blocked') {
+      if (result.noLaunch) activity.noLaunch = result.noLaunch;
+      return block(result.reason);
+    }
+    if (await corrupt()) return block('verification_declaration_corrupt');
+    if (!await policyCurrent()) return admissionBlock({
+      kind: 'blocked', reason: 'verification_executor_unavailable', noLaunch: { code: 'stale_policy' }
+    });
     if (lastCheck && (await git.readCandidate(workspace) !== candidateSha)) return block('verification_candidate_changed');
     if (lastCheck && !await checkExactPr()) return block('repair_remote_changed');
     if (lastCheck && await git.readTarget(workspace) !== targetSha) return block('verification_target_changed');
+    if (!await custodyCurrent()) return block('verification_candidate_changed');
     activity.testedSha = candidateSha;
     if (result.outcome === 'failed') {
       const failedPhase = result.phases.find(phase => phase.status === 'failed');
@@ -2690,12 +2763,6 @@ export class DefaultOrchestrator implements Orchestrator {
         repository: workspace.repository, base: workspace.base, branch: workspace.branch, sourceSha, targetSha, candidateSha, failedPhase,
         returnSlot: slot.placement === 'pr_finalization' ? 'pr.integrate' : 'implementation.integrate'
       });
-    }
-    const current = await this.#verificationBinding(run).catch(() => null);
-    if (!current || current.workspace.remote !== workspace.remote || current.workspace.repository !== workspace.repository ||
-        current.workspace.base !== binding.workspace.base || current.workspace.branch !== workspace.branch ||
-        current.workspace.workspaceRepoRoot !== workspace.workspaceRepoRoot || await git.readCandidate(workspace) !== candidateSha) {
-      return block('verification_candidate_changed');
     }
     return finish('passed');
   }
@@ -2868,6 +2935,7 @@ export class DefaultOrchestrator implements Orchestrator {
       const sync = await runDraftOperation({ kind: 'sync', run, step: runStep, binding, git, port,
         head: candidateSha, target, pr: pullRequest, prior: latestDraftOperation(history, 'sync', run),
         authorize: () => this.#ownsDraftOperation(source, transport),
+        authorizeMutation: () => this.#verificationWriteAllowed(run, verifiedStep.id, candidateSha),
         save: async operation => {
           const result = await commitTransition(async () => ({ run, runStep: await steps.updateCheckpoint({
             ...scope, runStepId: runStep.id, expectedOpen: true, expectedCheckpoint: journal,
@@ -2991,7 +3059,10 @@ export class DefaultOrchestrator implements Orchestrator {
           clock: this.#clock ?? (() => new Date().toISOString()),
           runWorkspaceGit: prDeps.runWorkspaceGit ?? noopRunWorkspaceGit,
           ...(prDeps.publicationGit !== undefined ? { publicationGit: prDeps.publicationGit } : {}),
-          ...(this.#verification ? { requireVerification: true } : {}),
+          ...(this.#verification ? { requireVerification: true,
+            authorizeVerificationWrite: async (id, sha) => await this.#dispatchSourceMatches(source) &&
+              await this.#verificationWriteAllowed(run, id, sha)
+          } : {}),
           ...(lane?.evidence.pr ? { repairBinding: lane.evidence.pr,
             ...(lane.evidence.pr.draft ? { draftAwaitConfirmation: () => commitTransition(async () => {
               if (!await prDeps.repairLane?.store.recoverDraftPublication?.(lane, this.#repairClock())) throw new StaleDispatchError();

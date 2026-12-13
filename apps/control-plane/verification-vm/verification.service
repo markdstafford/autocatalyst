@@ -1,0 +1,15 @@
+[Unit]
+Description=Autocatalyst isolated verification supervisor
+After=local-fs.target systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/autocatalyst-verification
+Restart=no
+StandardInput=null
+StandardOutput=null
+StandardError=null
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

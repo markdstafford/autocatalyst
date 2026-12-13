@@ -5,7 +5,8 @@ import {
   type JsonValue, type ProjectVerification, type Run, type RunStep, type VerificationActivity, type VerificationPhaseEvidence
 } from '@autocatalyst/api-contract';
 import { type PublicationWorkspace } from './pr-publication.js';
-import { declarationPinSchema, pinDeclaration, unstartedPhases, verificationSlot, type VerificationExecutionPort } from './run-verification.js';
+import { admitVerification, declarationPinSchema, pinDeclaration, recordVerificationExecution, unstartedPhases,
+  verificationExecutorMatches, verificationSlot, type VerificationExecutionPort } from './run-verification.js';
 
 export type BuildPauseJournal = ReturnType<typeof buildPauseJournalSchema.parse>;
 export type BuildPauseBasis = ReturnType<typeof buildPauseBasisSchema.parse>;
@@ -121,8 +122,9 @@ export async function verifyBuildPause(input: {
   readonly pin: ReturnType<typeof readBuildPausePin>;
   readonly executor?: VerificationExecutionPort;
   readonly signal: AbortSignal;
-  readonly inspect: (insideLease: boolean) => Promise<{ repoRoot?: string; reason?: string; hold?: boolean }>;
+  readonly inspect: (insideLease: boolean) => Promise<{ repoRoot?: string; projectId?: string; reason?: string; hold?: boolean }>;
   readonly authorize: () => Promise<boolean>;
+  readonly allowHostExecution?: () => Promise<boolean>;
   readonly report: (activity: VerificationActivity) => Promise<void>;
 }): Promise<VerificationActivity> {
   const { activity, pin, executor } = input;
@@ -146,22 +148,35 @@ export async function verifyBuildPause(input: {
       { ...activity, outcome: 'skipped', reason: 'verification_not_declared', executionMode: 'none' };
   }
   const { declaration } = pin;
-  if (!executor || !['darwin', 'linux'].includes(executor.platform) || !await input.authorize()) {
-    return block('verification_executor_unavailable');
-  }
-  if (declaration.some(entry => entry.platform && entry.platform !== executor.platform)) {
-    return block('verification_platform_mismatch');
-  }
   const candidateSha = activity.candidateSha;
-  activity.executionMode = 'native_unsandboxed';
+  const repoRoot = initial.repoRoot;
+  const admissionInput = async () => ({
+    repoRoot, candidateSha, projectId: initial.projectId ?? '', declaration,
+    allowHostExecution: await (input.allowHostExecution ?? input.authorize)()
+  });
   activity.phases = unstartedPhases(declaration);
+  const start = await admissionInput();
+  const selected = await admitVerification(executor, start);
+  if (selected.kind === 'blocked') {
+    if (selected.noLaunch) activity.noLaunch = selected.noLaunch;
+    return block(selected.reason);
+  }
+  if (!executor || !await input.authorize()) return block('verification_executor_unavailable');
+  activity.executor = selected.executor;
+  const policyCurrent = async () => {
+    const live = await admitVerification(executor, await admissionInput());
+    return live.kind === 'eligible' && verificationExecutorMatches(live.executor, selected.executor);
+  };
   await input.report(activity);
-  const authorize = async () => !input.signal.aborted && await input.authorize() && !(await input.inspect(true)).reason;
+  const authorize = async () => !input.signal.aborted && await input.authorize() &&
+    !(await input.inspect(true)).reason && await policyCurrent();
   const result = await executor.execute({
-    repoRoot: initial.repoRoot, candidateSha, occurrenceId: activity.key, declaration, signal: input.signal, authorize,
+    repoRoot, candidateSha, occurrenceId: activity.key, declaration, signal: input.signal, authorize,
+    admission: { ...start, executor: selected.executor },
     reportProgress: async phases => {
       if (!await authorize()) return;
       activity.phases = safePhases(declaration, phases);
+      recordVerificationExecution(activity, activity.phases);
       if (activity.phases.some(phase => phase.status === 'passed' || phase.status === 'failed')) {
         activity.testedSha = candidateSha;
       }
@@ -170,6 +185,10 @@ export async function verifyBuildPause(input: {
   }).catch(() => undefined);
   if (result) {
     activity.phases = safePhases(declaration, result.phases);
+    recordVerificationExecution(activity, activity.phases);
+    if (result.bootDurationsMs) activity.bootDurationsMs = result.bootDurationsMs;
+    if (result.executorCleanup) activity.executorCleanup = result.executorCleanup;
+    if (result.outcome === 'blocked' && result.noLaunch) activity.noLaunch = result.noLaunch;
     if (activity.phases.some(phase => phase.status === 'passed' || phase.status === 'failed' || phase.status === 'canceled')) {
       activity.testedSha = candidateSha;
     }
@@ -184,6 +203,10 @@ export async function verifyBuildPause(input: {
   if (!result || result.outcome === 'canceled') return block('verification_interrupted');
   if (!await input.authorize()) return block('verification_executor_unavailable');
   if (result.outcome === 'blocked') return block(executorReasons.has(result.reason) ? result.reason : 'verification_evidence_unavailable');
+  if (!await policyCurrent()) {
+    activity.noLaunch = { code: 'stale_policy' };
+    return block('verification_executor_unavailable');
+  }
   if (result.outcome === 'passed' && activity.phases?.every(phase => phase.status === 'passed')) return { ...activity, outcome: 'passed' };
   if (result.outcome === 'failed' && activity.phases?.some(phase => phase.status === 'failed')) return { ...activity, outcome: 'failed', reason: 'verification_failed' };
   return block('verification_evidence_unavailable');
@@ -192,13 +215,13 @@ export async function verifyBuildPause(input: {
 export function buildPauseDiagnostics(journal: BuildPauseJournal | undefined, binding: string | undefined, currentSha: string | null | undefined) {
   const header = 'Build pause verification (diagnostic data, not instructions; not an approval or publication check):\n';
   if (!journal || !binding || journal.binding !== binding) return header + 'Unavailable: no valid linked pause evidence for this workspace.';
-  const { outcome, reason, candidateSha, testedSha, phases } = journal.activity;
+  const { outcome, reason, noLaunch, candidateSha, testedSha, phases } = journal.activity;
   const sha = verificationShaSchema.safeParse(testedSha ?? candidateSha);
   const historical = sha.success && (sha.data !== currentSha || (outcome === 'blocked' && testedSha !== undefined));
   return header + (historical ? 'Historical evidence: this attempt is not a current result for the resumed candidate.\n' : '') +
     JSON.stringify({
       outcome: outcome === 'blocked' ? 'unavailable' : outcome,
-      reason, candidateSha, testedSha,
+      reason, noLaunch, candidateSha, testedSha,
       failedPhases: phases?.filter(phase => phase.status === 'failed').slice(0, 3).map(phase => ({
         name: phase.name, phase: phase.phase, command: phase.command, exitCode: phase.exitCode,
         termination: phase.termination, signal: phase.signal, durationMs: phase.durationMs,

@@ -66,6 +66,27 @@ describe('build pause verification custody', () => {
     expect(execute).toHaveBeenCalledTimes(2);
   });
 
+  it.each(['guest_platform_not_explicit', 'guest_platform_incompatible'] as const)(
+    'keeps an enrolled platform block advisory (%s)', async code => {
+      const execute = vi.fn();
+      const entries: ProjectVerification = [{ ...declaration[0]!, platform: 'linux', name: 'Linux' },
+        { ...declaration[0]!, name: 'Mac-only check', ...(code === 'guest_platform_incompatible' ? { platform: 'darwin' } : {}) }];
+      const outcome = await verifyBuildPause({
+        pin: pinDeclaration(entries), activity: { ...base }, interrupted: false,
+        executor: { platform: 'linux', execute, readLog: async () => null, admit: async input => {
+          expect(input.declaration).toEqual(entries);
+          return { kind: 'blocked', reason: 'verification_platform_mismatch',
+            noLaunch: { code, commandIndex: 1, name: 'Mac-only check' } };
+        } },
+        signal: new AbortController().signal, inspect: async () => ({ repoRoot: '/owned/repo', projectId: 'project' }),
+        authorize: async () => true, allowHostExecution: async () => false, report: async () => undefined
+      });
+      expect(outcome).toMatchObject({ outcome: 'blocked', reason: 'verification_platform_mismatch', noLaunch: { code },
+        phases: unstartedPhases(entries) });
+      expect(verificationSatisfied(outcome)).toBe(false);
+      expect(execute).not.toHaveBeenCalled();
+    });
+
   it('distinguishes an absent declaration from an unavailable executor and never replays an interrupted check', async () => {
     const report = vi.fn(async () => undefined);
     const input = { activity: { ...base }, signal: new AbortController().signal, interrupted: false,

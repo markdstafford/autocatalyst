@@ -4,7 +4,7 @@ import { DrizzleDocsStore } from '@autocatalyst/persistence';
 import { createDocsUpdateResultContract, resolveSkills } from '@autocatalyst/execution';
 import { createPrActivityReader } from '@autocatalyst/core';
 import { DrizzleAgentConversationRepository, DrizzleRepairLaneRepository, DrizzleRepairRepository } from '@autocatalyst/persistence';
-import { createNativeVerification } from './native-verification.js';
+import { createDeploymentVerification } from './verification-deployment.js';
 import { createPublicationGit, materializePublicationReviewSnapshot } from './publication-git.js';
 import {
   admitsReviewedLiveConversation, canCommitFreshBuildConversation, createFreshConversationResolver, createReviewedAttemptPort, type PrepareFreshConversation
@@ -283,6 +283,7 @@ export interface ControlPlaneServerOptions {
   readonly convergenceEngine?: ConvergenceEngine;
   /** Scripted verifier seam for lifecycle tests. Live project authorization still applies. */
   readonly verificationExecutor?: VerificationExecutionPort;
+  readonly verificationDeployment?: ControlPlaneAppConfig['verificationDeployment'];
   /**
    * GitHub username or service identity to stamp as specced_by on spec.author results.
    * Derived from the authenticated PAT login when available. Falls back to 'autocatalyst'.
@@ -2364,7 +2365,11 @@ export async function createControlPlaneServer(
       ...(stored.provisionedBaseSha ? { provisionedBase: stored.provisionedBaseSha } : {}) };
   };
 
-  const verificationExecutor = options.verificationExecutor ?? createNativeVerification(process.env['PATH'] ?? '/usr/bin:/bin');
+  const verificationExecutor = options.verificationExecutor ?? createDeploymentVerification(
+    options.verificationDeployment ?? { hostFallback: 'project_opt_in', sandbox: 'none' },
+    process.env['PATH'] ?? '/usr/bin:/bin',
+    options.workspaceRoots ? [options.workspaceRoots.reposRoot, options.workspaceRoots.workspacesRoot] : []
+  );
   const prepareVerificationWorkspace = async (run: Run) => {
     if (!options.workspaceRoots) throw new Error('Workspace roots are unavailable.');
     const stored = await domainRepos.runWorkspaceMetadata.findByRunId(run.id);

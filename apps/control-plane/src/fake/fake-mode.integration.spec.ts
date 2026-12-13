@@ -8,10 +8,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { asInternalSqliteDatabase, createDrizzleDomainRepositories, createSqliteDatabase, DrizzleArtifactRepository, DrizzlePullRequestRepository, DrizzleRunRepository } from '@autocatalyst/persistence';
 
+import { createDeploymentVerification } from '../verification-deployment.js';
 import { readControlPlaneAppConfig } from '../config.js';
 import { createControlPlaneServer, type ControlPlaneServerOptions } from '../server.js';
 import { createControlPlaneClient } from '@autocatalyst/sdk';
-import { DefaultOrchestrator, InMemoryRunEventBus, publicationEpoch, RunDispatchQueue, unstartedPhases, type VerificationExecutionPort, type ControlPlaneService } from '@autocatalyst/core';
+import { admitNativeVerification, DefaultOrchestrator, InMemoryRunEventBus, publicationEpoch, RunDispatchQueue, unstartedPhases, type VerificationExecutionPort, type ControlPlaneService } from '@autocatalyst/core';
 import * as execution from '@autocatalyst/execution';
 import { readLaunchCounter } from './launch-context.js';
 import * as scriptedResults from './scripted-results.js';
@@ -187,10 +188,42 @@ it('delays the matched injected failure without recording a session prematurely'
 
 describe('fake mode end-to-end (in-process)', () => {
 
-  it.each(['pass', 'failed setup', 'timeout', 'absent', 'revoked', 'platform', 'dirty', 'held', 'unrelated', 'moved', 'corrupt', 'cancel', 'restart'] as const)(
+  it.each([undefined, 'darwin'] as const)('blocks an incompatible Ubuntu suite before build (%s)', async platform => {
+    const deployment = createDeploymentVerification({ hostFallback: 'disabled', sandbox: 'local_ubuntu_vm' }, '/usr/bin:/bin', []);
+    const execute = vi.fn(deployment.execute);
+    const { app, stateDir } = await startFakeServer({ verificationExecutor: { ...deployment, execute } });
+    const client = sdkFor(app);
+    const project = await createSecretAndProject(app);
+    await client.updateProject(project, { allowUnsandboxedHostVerification: true, verification: [
+      { name: 'Linux entry', command: 'true', platform: 'linux' },
+      { name: 'Mac-only check', command: '/usr/bin/hdiutil info', ...(platform ? { platform } : {}) },
+      { name: 'Second incompatible entry', command: 'false' }
+    ] });
+    const runId = await startRunFromIssue(app, project, 1);
+    await waitForStep(app, runId, 'spec.human_review');
+    await approve(app, runId);
+    await waitForStep(app, runId, 'failed');
+    const { steps } = await client.listRunSteps(runId);
+    expect(steps.find(step => step.step === 'implementation.integrate_before_build')?.systemActivity?.[0])
+      .toMatchObject({ outcome: 'blocked', reason: 'verification_platform_mismatch', noLaunch: {
+        code: platform ? 'guest_platform_incompatible' : 'guest_platform_not_explicit', commandIndex: 1, name: 'Mac-only check'
+      }, phases: [{ status: 'not_run' }, { status: 'not_run' }, { status: 'not_run' }] });
+    expect(steps.some(step => step.step === 'implementation.build')).toBe(false);
+    expect(execute).not.toHaveBeenCalled();
+    const db = createSqliteDatabase({ path: resolveFakeStatePaths(stateDir).databasePath });
+    try {
+      const stored = await createDrizzleDomainRepositories(db).runSteps.listByRun(runId);
+      expect(stored.find(step => step.step === 'implementation.integrate_before_build')?.checkpointResult).not.toHaveProperty('repairHandoff');
+    } finally { db.close(); }
+  }, 45_000);
+
+  it.each(['pass', 'failed setup', 'timeout', 'absent', 'revoked', 'platform', 'guest omission', 'guest darwin', 'dirty', 'held', 'unrelated', 'moved', 'corrupt', 'cancel', 'restart'] as const)(
     'settles build pause verification independently of guidance: %s', async scenario => {
-      const original = [{ name: 'Pinned project check', command: 'pinned check', setup: { command: 'pinned setup' },
-        ...(scenario === 'platform' ? { platform: 'linux' as const } : {}) }];
+      const original = [
+        ...(scenario === 'guest omission' ? [{ name: 'Compatible Linux entry', command: 'must not launch', platform: 'linux' as const }] : []),
+        { name: 'Pinned project check', command: 'pinned check', setup: { command: 'pinned setup' },
+          ...(scenario === 'platform' ? { platform: 'linux' as const } : scenario === 'guest darwin' ? { platform: 'darwin' as const } : {}) }
+      ];
       const logKey = 'be91874a-833b-458d-9bf0-e501f544cd20';
       let expired = false;
       let held = false;
@@ -224,8 +257,13 @@ describe('fake mode end-to-end (in-process)', () => {
           ...(scenario === 'timeout' ? { exitCode: null, signal: 'SIGTERM', termination: 'timeout' } : { exitCode: 17 }) };
         return { outcome: 'failed', phases };
       });
+      const guestScenario = scenario === 'guest darwin' || scenario === 'guest omission';
+      const guest = createDeploymentVerification({ hostFallback: 'disabled', sandbox: 'local_ubuntu_vm' }, '/usr/bin:/bin', []);
+      let enrollGuestAtPause = false;
       const verificationExecutor: VerificationExecutionPort = {
         platform: 'darwin', execute, workspaceHeld: async () => held,
+        ...(guestScenario ? { admit: (input: Parameters<NonNullable<VerificationExecutionPort['admit']>>[0]) => enrollGuestAtPause
+          ? guest.admit!(input) : Promise.resolve(admitNativeVerification(scenario === 'guest omission' ? 'linux' : 'darwin', input)) } : {}),
         readLog: async (_root, key) => key === logKey && !expired ? Buffer.from('scoped retained diagnostic') : null
       };
       const extra = { verificationExecutor, resolvePrincipal: () => ({ kind: 'human', id: 'pause-operator', tenantId: tenant }) } as const;
@@ -254,6 +292,7 @@ describe('fake mode end-to-end (in-process)', () => {
             builds++;
             if (!configuredFirstBuild) {
               configuredFirstBuild = true;
+              enrollGuestAtPause = true;
               platform = 'darwin';
               if (scenario === 'revoked') await client.updateProject(project, { allowUnsandboxedHostVerification: false });
               if (scenario === 'failed setup' || scenario === 'absent') {
@@ -312,12 +351,17 @@ describe('fake mode end-to-end (in-process)', () => {
         const reason = {
           pass: undefined, 'failed setup': 'verification_failed', timeout: 'verification_failed', absent: 'verification_not_declared',
           revoked: 'verification_executor_unavailable', platform: 'verification_platform_mismatch',
+          'guest omission': 'verification_platform_mismatch', 'guest darwin': 'verification_platform_mismatch',
           dirty: 'verification_workspace_unavailable', held: 'verification_workspace_held', unrelated: 'verification_candidate_changed', moved: 'verification_candidate_changed',
           corrupt: 'verification_declaration_pin_unavailable', cancel: '', restart: 'verification_interrupted'
         }[scenario];
         const failed = scenario === 'failed setup' || scenario === 'timeout';
         expect(evidence).toMatchObject({ key: source.id, outcome: failed ? 'failed' : scenario === 'absent' ? 'skipped' : scenario === 'pass' ? 'passed' : 'blocked',
           ...(reason ? { reason } : {}) });
+        if (guestScenario) expect(evidence).toMatchObject({ noLaunch: {
+          code: scenario === 'guest omission' ? 'guest_platform_not_explicit' : 'guest_platform_incompatible',
+          commandIndex: scenario === 'guest omission' ? 1 : 0, name: 'Pinned project check'
+        } });
         expect(rows.some(step => step.step === 'implementation.verify')).toBe(false);
         expect(execute).toHaveBeenCalledTimes(failed || ['moved', 'restart', 'pass'].includes(scenario) ? 1 : 0);
         if (scenario === 'dirty') expect(await readFile(join(workspace.root, 'uncommitted.txt'), 'utf8')).toMatch(/^leave this intact/);

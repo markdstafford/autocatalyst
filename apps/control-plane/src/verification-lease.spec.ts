@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -34,6 +35,29 @@ it('reclaims a stale lease only when both the recorded owner and group are gone'
     expect(JSON.parse(await readFile(record, 'utf8'))).toMatchObject({ ownerPid: process.pid });
     expect(verificationLeaseHeld(path)).toBe(true);
     lease!.release();
+    expect(verificationLeaseHeld(path)).toBe(false);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it('retains an interrupted VM until the exact launcher stop receipt and dead ownership are established', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'verification-vm-lease-'));
+  const path = join(root, 'lease');
+  const nonce = randomUUID();
+  const dead = 2_000_000_000;
+  const record = join(path, 'owner.json');
+  const stopped = join(path, 'vm-stopped-' + nonce);
+  try {
+    await mkdir(path);
+    const journal = { ownerPid: dead, group: dead, acquiredAt: new Date().toISOString(),
+      vm: { nonce, occurrence: 'reserved', launcherDigest: 'a'.repeat(64), startToken: 'trusted process start' } };
+    await writeFile(record, JSON.stringify(journal));
+    expect(verificationLeaseHeld(path)).toBe(true);
+    await writeFile(stopped, dead + ':' + randomUUID() + '\n');
+    expect(verificationLeaseHeld(path)).toBe(true);
+    await writeFile(stopped, dead + ':' + nonce + '\n');
+    await writeFile(record, JSON.stringify({ ...journal, ownerPid: process.pid }));
+    expect(verificationLeaseHeld(path)).toBe(true);
+    await writeFile(record, JSON.stringify(journal));
     expect(verificationLeaseHeld(path)).toBe(false);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

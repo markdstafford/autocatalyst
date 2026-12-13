@@ -22,6 +22,29 @@ export const phaseEvidenceSchema = z.object({
   partial: z.boolean().optional(),
   logKey: z.string().uuid().optional()
 }).strict();
+const sha256 = z.string().regex(/^[a-f0-9]{64}$/u);
+export const verificationExecutorSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('native'), platform: verificationPlatformSchema, architecture: z.string().max(32) }).strict(),
+  z.object({
+    kind: z.literal('local_ubuntu_vm'), platform: z.literal('linux'), architecture: z.literal('arm64'),
+    hostPlatform: z.literal('darwin'), qualificationId: z.string().min(1).max(80),
+    qualificationDigest: sha256, imageDigest: sha256, policyDigest: sha256, qualificationOnly: z.literal(true).optional(),
+    stagedInputDigests: z.array(sha256).max(20)
+  }).strict()
+]);
+export const verificationNoLaunchSchema = z.union([
+  z.object({
+    code: z.enum(['guest_platform_not_explicit', 'guest_platform_incompatible', 'native_platform_incompatible']),
+    commandIndex: z.number().int().min(0).max(19), name: z.string().min(1).max(80)
+  }).strict(),
+  z.object({
+    code: z.enum(['sandbox_disabled', 'sandbox_config_invalid', 'guest_unavailable', 'stale_policy',
+      'guest_unhealthy', 'staging_unavailable', 'host_execution_disabled', 'no_backend', 'guest_input_invalid', 'guest_protocol_invalid'])
+  }).strict()
+]);
+export type VerificationExecutorIdentity = z.infer<typeof verificationExecutorSchema>;
+export type VerificationNoLaunch = z.infer<typeof verificationNoLaunchSchema>;
+
 export const verificationActivitySchema = z.object({
   kind: z.enum(['target_integration', 'project_verification']),
   key: z.string().min(1),
@@ -38,7 +61,11 @@ export const verificationActivitySchema = z.object({
   candidateSha: verificationShaSchema.optional(),
   testedSha: verificationShaSchema.optional(),
   declarationDigest: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
-  executionMode: z.enum(['native_unsandboxed', 'none', 'reused']).optional(),
+  executionMode: z.enum(['native_unsandboxed', 'local_ubuntu_vm', 'none', 'reused']).optional(),
+  executor: verificationExecutorSchema.optional(),
+  noLaunch: verificationNoLaunchSchema.optional(),
+  executorCleanup: z.enum(['vm_stopped', 'inspection_required']).optional(),
+  bootDurationsMs: z.array(z.number().int().nonnegative()).max(20).optional(),
   paths: z.array(conflictPathSchema).optional(),
   pathsTruncated: z.boolean().optional(),
   cleanup: z.enum(['restored', 'inspection_required']).optional(),

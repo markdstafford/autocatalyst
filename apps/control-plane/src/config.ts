@@ -23,6 +23,25 @@ export interface PullRequestReconciliationTickerConfig {
   readonly tenant: string;
 }
 
+export interface VerificationDeploymentConfig {
+  readonly hostFallback: 'project_opt_in' | 'disabled';
+  readonly sandbox: 'none' | 'local_ubuntu_vm' | 'disabled';
+  readonly qualificationFile?: string;
+}
+
+export function readVerificationDeployment(env: NodeJS.ProcessEnv): VerificationDeploymentConfig {
+  const hostFallback = env['AUTOCATALYST_VERIFICATION_HOST_FALLBACK'] ?? 'project_opt_in';
+  if (hostFallback !== 'project_opt_in' && hostFallback !== 'disabled') {
+    throw new Error('Invalid AUTOCATALYST_VERIFICATION_HOST_FALLBACK.');
+  }
+  const sandbox = env['AUTOCATALYST_VERIFICATION_SANDBOX'] ?? 'none';
+  if (sandbox !== 'none' && sandbox !== 'local_ubuntu_vm' && sandbox !== 'disabled') {
+    throw new Error('Invalid AUTOCATALYST_VERIFICATION_SANDBOX.');
+  }
+  const qualificationFile = env['AUTOCATALYST_VERIFICATION_QUALIFICATION_FILE'];
+  return { hostFallback, sandbox, ...(qualificationFile !== undefined ? { qualificationFile } : {}) };
+}
+
 export interface ControlPlaneAppConfig {
   readonly port: number;
   readonly databasePath: string;
@@ -45,6 +64,7 @@ export interface ControlPlaneAppConfig {
   /** Present and enabled only when the control plane runs in deterministic fake mode. */
   readonly fakeMode?: FakeModeConfig;
   readonly enrollDocs?: boolean;
+  readonly verificationDeployment?: VerificationDeploymentConfig;
 }
 
 const DEFAULT_RUN_CONCURRENCY = 2;
@@ -303,6 +323,7 @@ export function readControlPlaneAppConfig(
   return {
     ...(parseBooleanEnv(env['AUTOCATALYST_ENROLL_DOCS'], 'AUTOCATALYST_ENROLL_DOCS') ? { enrollDocs: true } : {}),
     port: parsePort(portValue),
+    verificationDeployment: readVerificationDeployment(env),
     databasePath: parseDatabasePath(databasePathValue),
     bearerToken: parseBearerToken(bearerTokenValue),
     masterSecret: parseMasterSecret(masterSecretValue),

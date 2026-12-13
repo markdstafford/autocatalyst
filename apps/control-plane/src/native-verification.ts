@@ -1,56 +1,13 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { closeSync, constants, fsyncSync, openSync, writeSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readFile, readlink, realpath, rm } from 'node:fs/promises';
-import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { promisify } from 'node:util';
 import { verificationPlatformSchema, type VerificationPhaseEvidence } from '@autocatalyst/api-contract';
-import { fullGitSha, sanitizeVerificationOutput, unstartedPhases, type VerificationExecutionPort } from '@autocatalyst/core';
+import { fullGitSha, unstartedPhases, type VerificationExecutionPort } from '@autocatalyst/core';
 import { processGroupExists as group, VerificationLease, verificationLeaseHeld, verificationLeaseName } from './verification-lease.js';
 
-const exec = promisify(execFile);
-const logLimit = 32 * 1024 * 1024;
-const tailLimit = 8192;
-const noFollow = constants.O_NOFOLLOW;
-const gitEnvironment = {
-  PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
-  GIT_TERMINAL_PROMPT: '0', GIT_ATTR_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0'
-};
-const gitArgs = ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.attributesFile=/dev/null'];
-
-async function git(cwd: string, ...args: string[]): Promise<Buffer> {
-  return (await exec('/usr/bin/git', [...gitArgs, ...args], {
-    cwd, env: gitEnvironment, encoding: 'buffer', timeout: 60_000, maxBuffer: 32 * 1024 * 1024
-  })).stdout;
-}
-
-function completion(child: ChildProcess) {
-  return new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
-    child.once('error', reject);
-    child.once('close', (code, signal) => resolve({ code, signal }));
-  });
-}
-
-async function pack(cwd: string, args: string[], input: number | string, output: number | 'ignore', signal: AbortSignal) {
-  signal.throwIfAborted();
-  const child = spawn('/usr/bin/git', [...gitArgs, ...args], {
-    cwd, env: gitEnvironment, stdio: [typeof input === 'number' ? input : 'pipe', output, 'ignore']
-  });
-  const stop = () => child.kill('SIGKILL');
-  const timer = setTimeout(stop, 120_000);
-  signal.addEventListener('abort', stop, { once: true });
-  try {
-    if (typeof input === 'string') {
-      child.stdin?.on('error', () => undefined);
-      child.stdin?.end(input + '\n');
-    }
-    if ((await completion(child)).code !== 0) throw new Error('verification_checkout_failed');
-  } finally {
-    clearTimeout(timer);
-    signal.removeEventListener('abort', stop);
-  }
-}
+import { completion, git, gitDirectory, logLimit, noFollow, pack, safeTail, scratchFor, tailLimit } from './verification-host-files.js';
 
 interface TrackedEntry { readonly path: string; readonly mode: string; readonly object: string }
 
@@ -110,26 +67,7 @@ async function prepare(entryRoot: string, candidate: string, packPath: string, s
   return { checkout, unchanged };
 }
 
-async function gitDirectory(repoRoot: string) {
-  return realpath((await git(repoRoot, 'rev-parse', '--absolute-git-dir')).toString().trim());
-}
-
-async function scratchFor(repoRoot: string) {
-  if (basename(repoRoot) !== 'repo') throw new Error('verification_scratch_invalid');
-  const root = await realpath(dirname(repoRoot));
-  const scratch = join(root, 'scratch');
-  if (!(await lstat(scratch)).isDirectory() || await realpath(scratch) !== scratch) throw new Error('verification_scratch_invalid');
-  return scratch;
-}
-
 export { sanitizeVerificationOutput } from '@autocatalyst/core';
-
-function safeTail(tail: Buffer): string {
-  const bytes = Buffer.from(sanitizeVerificationOutput(tail.toString('utf8')));
-  let start = Math.max(0, bytes.length - tailLimit);
-  while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start++;
-  return bytes.subarray(start).toString('utf8');
-}
 
 async function runPhase(input: {
   command: string; timeoutSeconds: number; cwd: string; env: NodeJS.ProcessEnv; signal: AbortSignal; file: number; lease: VerificationLease

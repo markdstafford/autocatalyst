@@ -3,7 +3,7 @@ import { z } from 'zod';
 import {
   conflictPathSchema, convergenceCheckpointSchema, phaseEvidenceSchema, projectVerificationSchema, verificationActivitySchema,
   verificationPlacementSchema, verificationShaSchema,
-  type ProjectVerification, type RunStep, type VerificationActivity, type VerificationPhaseEvidence
+  type ProjectVerification, type RunStep, type VerificationActivity, type VerificationPhaseEvidence, type VerificationExecutorIdentity, type VerificationNoLaunch
 } from '@autocatalyst/api-contract';
 
 export const verificationSlots = {
@@ -18,23 +18,75 @@ export function verificationSlot(step: string) {
   return Object.hasOwn(verificationSlots, step) ? verificationSlots[step as keyof typeof verificationSlots] : undefined;
 }
 
+export interface VerificationAdmissionInput {
+  readonly repoRoot: string;
+  readonly projectId: string;
+  readonly candidateSha?: string | undefined;
+  readonly declaration: ProjectVerification;
+  readonly allowHostExecution: boolean;
+}
+export type VerificationAdmission =
+  | { readonly kind: 'eligible'; readonly executor: VerificationExecutorIdentity }
+  | { readonly kind: 'blocked'; readonly reason: string; readonly noLaunch?: VerificationNoLaunch };
+export interface VerificationExecutionInput {
+  readonly repoRoot: string;
+  readonly candidateSha: string;
+  readonly occurrenceId: string;
+  readonly declaration: ProjectVerification;
+  readonly signal: AbortSignal;
+  readonly authorize: () => Promise<boolean>;
+  readonly admission?: (VerificationAdmissionInput & { readonly executor: VerificationExecutorIdentity }) | undefined;
+  readonly reportProgress?: (phases: readonly VerificationPhaseEvidence[]) => Promise<void>;
+}
 export interface VerificationExecutionPort {
   readonly platform: string;
-  execute(input: {
-    readonly repoRoot: string;
-    readonly candidateSha: string;
-    readonly occurrenceId: string;
-    readonly declaration: ProjectVerification;
-    readonly signal: AbortSignal;
-    readonly authorize: () => Promise<boolean>;
-    readonly reportProgress?: (phases: readonly VerificationPhaseEvidence[]) => Promise<void>;
-  }): Promise<VerificationExecutionResult>;
+  /** Production deployment policy. Embedded native ports use the compatibility admission below. */
+  admit?(input: VerificationAdmissionInput): Promise<VerificationAdmission>;
+  execute(input: VerificationExecutionInput): Promise<VerificationExecutionResult>;
   readLog(repoRoot: string, logKey: string): Promise<Buffer | null>;
   workspaceHeld?(repoRoot: string): Promise<boolean>;
 }
-export type VerificationExecutionResult =
-  | { readonly outcome: 'passed' | 'failed' | 'canceled'; readonly phases: VerificationPhaseEvidence[]; readonly hold?: boolean }
-  | { readonly outcome: 'blocked'; readonly reason: string; readonly phases: VerificationPhaseEvidence[]; readonly hold?: boolean };
+export type VerificationExecutionResult = {
+  readonly phases: VerificationPhaseEvidence[];
+  readonly hold?: boolean;
+  readonly bootDurationsMs?: number[];
+  readonly executorCleanup?: VerificationActivity['executorCleanup'];
+} & (
+  | { readonly outcome: 'passed' | 'failed' | 'canceled' }
+  | { readonly outcome: 'blocked'; readonly reason: string; readonly noLaunch?: VerificationNoLaunch }
+);
+
+export async function admitVerification(port: VerificationExecutionPort | undefined, input: VerificationAdmissionInput): Promise<VerificationAdmission> {
+  if (port?.admit) return port.admit(input);
+  if (port?.platform !== 'darwin' && port?.platform !== 'linux') {
+    return { kind: 'blocked', reason: 'verification_executor_unavailable', noLaunch: { code: 'no_backend' } };
+  }
+  return admitNativeVerification(port.platform, input);
+}
+
+export function admitNativeVerification(platform: 'darwin' | 'linux', input: VerificationAdmissionInput): VerificationAdmission {
+  const index = input.declaration.findIndex(entry => entry.platform !== undefined && entry.platform !== platform);
+  if (index !== -1) return { kind: 'blocked', reason: 'verification_platform_mismatch',
+    noLaunch: { code: 'native_platform_incompatible', commandIndex: index, name: input.declaration[index]!.name } };
+  if (!input.allowHostExecution) return { kind: 'blocked', reason: 'verification_executor_unavailable', noLaunch: { code: 'no_backend' } };
+  return { kind: 'eligible', executor: { kind: 'native', platform, architecture: process.arch } };
+}
+
+export function verificationExecutorMatches(admitted: VerificationExecutorIdentity, original: VerificationExecutorIdentity | undefined, mode?: VerificationActivity['executionMode']) {
+  if (!original) return admitted.kind === 'native' && mode === 'native_unsandboxed';
+  if (admitted.kind === 'native') return original.kind === 'native' &&
+    admitted.platform === original.platform && admitted.architecture === original.architecture;
+  return original.kind === 'local_ubuntu_vm' && original.qualificationDigest === admitted.qualificationDigest &&
+    original.qualificationId === admitted.qualificationId && original.qualificationOnly === admitted.qualificationOnly &&
+    original.imageDigest === admitted.imageDigest && original.policyDigest === admitted.policyDigest &&
+    original.stagedInputDigests.join(',') === admitted.stagedInputDigests.join(',');
+}
+
+export function recordVerificationExecution(activity: VerificationActivity, phases: readonly VerificationPhaseEvidence[]) {
+  if (phases.some(phase => phase.status !== 'not_run') && activity.executor) {
+    activity.executionMode = activity.executor.kind === 'native' ? 'native_unsandboxed' : 'local_ubuntu_vm';
+  }
+}
 
 export function unstartedPhases(declaration: ProjectVerification): VerificationPhaseEvidence[] {
   return declaration.flatMap((entry, commandIndex) => {
