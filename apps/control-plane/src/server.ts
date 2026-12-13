@@ -28,6 +28,7 @@ import type { ConfigurationRecord, Conversation, ExecutionContext, IssueCommentC
 import {
   buildProviderAdapterKey,
   buildImplementationBuildContext,
+  type VerificationExecutionPort,
   loadLatestFinalTestingPass,
   testingNotesForPass,
   buildPullRequestFinalizePrompt,
@@ -280,6 +281,8 @@ export interface ControlPlaneServerOptions {
    * `realRunnerDispatch` is not enabled.
    */
   readonly convergenceEngine?: ConvergenceEngine;
+  /** Scripted verifier seam for lifecycle tests. Live project authorization still applies. */
+  readonly verificationExecutor?: VerificationExecutionPort;
   /**
    * GitHub username or service identity to stamp as specced_by on spec.author results.
    * Derived from the authenticated PAT login when available. Falls back to 'autocatalyst'.
@@ -2361,7 +2364,7 @@ export async function createControlPlaneServer(
       ...(stored.provisionedBaseSha ? { provisionedBase: stored.provisionedBaseSha } : {}) };
   };
 
-  const verificationExecutor = createNativeVerification(process.env['PATH'] ?? '/usr/bin:/bin');
+  const verificationExecutor = options.verificationExecutor ?? createNativeVerification(process.env['PATH'] ?? '/usr/bin:/bin');
   const prepareVerificationWorkspace = async (run: Run) => {
     if (!options.workspaceRoots) throw new Error('Workspace roots are unavailable.');
     const stored = await domainRepos.runWorkspaceMetadata.findByRunId(run.id);
@@ -2643,7 +2646,7 @@ export async function createControlPlaneServer(
         return null;
       }
       // Without a recorded workspace there is nothing to recover or fence.
-      if (await docsStore.pending({ runId: run.id, tenant: run.tenant })) return null;
+      if (await docsStore.pending({ runId: run.id, tenant: run.tenant }) || await orchestrator.hasPendingBuildPause(run)) return null;
       const repairs = await repairRepository.listByRun(run.id, run.tenant);
       if (repairs.some(row => row.workspaceHold || row.currentStepId !== null)) return null;
       if (await repairLaneRepository.active(run.id) || await repairLaneRepository.held(run.id)) return null;
@@ -2729,6 +2732,10 @@ export async function createControlPlaneServer(
       });
     }
   }
+
+  await orchestrator.restoreBuildPauses().catch(() => {
+    app.log.warn({ event: 'build_pause_recovery_deferred' }, 'Could not restore build pause verification.');
+  });
 
   // Retired claims remain fenced in SQLite while their provider reads are in
   // flight. Do not make ordinary server startup wait on a repair's remote PR.

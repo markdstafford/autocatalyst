@@ -54,6 +54,7 @@ export interface ImplementationBuildReviewContext {
   };
   readonly humanGuidance?: string;
   readonly recoveryDiagnostics?: string;
+  readonly buildPauseDiagnostics?: string;
 }
 
 export interface ImplementationBuildPromptInput {
@@ -89,6 +90,7 @@ export interface ImplementationBuildTaskInputs {
   readonly previousRoundCount?: number;
   readonly humanGuidance?: string;
   readonly recoveryDiagnostics?: string;
+  readonly buildPauseDiagnostics?: string;
   readonly outputContract?: {
     readonly schemaId: typeof REVIEWER_RESULT_SCHEMA_ID | typeof IMPLEMENTER_DISPOSITIONS_SCHEMA_ID;
     readonly resultFile: string;
@@ -187,6 +189,7 @@ export function buildImplementationBuildPrompt(input: ImplementationBuildPromptI
         '- Use their original feedback IDs in your dispositions. For each fix, give a concrete summary (code path, behavior, or test evidence). If a finding no longer applies, explain why. Omitted or declined findings still need independent reviewer verification to be resolved.'
       ] : []),
       ...(input.reviewContext?.recoveryDiagnostics ? [input.reviewContext.recoveryDiagnostics] : []),
+      ...(input.reviewContext?.buildPauseDiagnostics ? [input.reviewContext.buildPauseDiagnostics] : []),
       input.reviewContext?.humanGuidance !== undefined ? `- Human guidance: ${input.reviewContext.humanGuidance}` : '- Human guidance: none supplied.',
       '',
       'Do not write a reviewer verdict. Do not emit a spec-shaped result.',
@@ -209,6 +212,8 @@ export function buildImplementationBuildPrompt(input: ImplementationBuildPromptI
     '- Check whether the implementer satisfied the approved spec, required dispositions, altitude contract, and test expectations.',
     '- Do not write patches, do not commit, and do not change files.',
     ...(input.reviewContext?.recoveryDiagnostics ? [input.reviewContext.recoveryDiagnostics] : []),
+    ...(input.reviewContext?.buildPauseDiagnostics ? [input.reviewContext.buildPauseDiagnostics] : []),
+    ...(input.reviewContext?.buildPauseDiagnostics && input.reviewContext.humanGuidance ? [`- Human guidance: ${input.reviewContext.humanGuidance}`] : []),
     ...(input.reviewContext?.revisionReview ? [
       `- Verify the following earlier findings against committed revision ${input.reviewContext.revisionReview.candidateSha}, not a prior diff or working-tree changes:`,
       ...input.reviewContext.revisionReview.findings.map(finding => `  - ${JSON.stringify(finding)}`),
@@ -256,6 +261,7 @@ export function buildImplementationBuildTaskInputs(input: ImplementationBuildPro
     ...(input.reviewContext?.previousRounds !== undefined && input.reviewContext.previousRounds.length > 0 ? { previousRoundCount: input.reviewContext.previousRounds.length } : {}),
     ...(input.reviewContext?.humanGuidance !== undefined ? { humanGuidance: input.reviewContext.humanGuidance } : {}),
     ...(input.reviewContext?.recoveryDiagnostics ? { recoveryDiagnostics: input.reviewContext.recoveryDiagnostics } : {}),
+    ...(input.reviewContext?.buildPauseDiagnostics ? { buildPauseDiagnostics: input.reviewContext.buildPauseDiagnostics } : {}),
     ...(input.role === 'reviewer'
       ? {
           outputContract: {

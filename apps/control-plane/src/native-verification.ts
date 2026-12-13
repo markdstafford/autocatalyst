@@ -4,9 +4,9 @@ import { closeSync, constants, fsyncSync, openSync, writeSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readFile, readlink, realpath, rm } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { promisify, stripVTControlCharacters } from 'node:util';
+import { promisify } from 'node:util';
 import { verificationPlatformSchema, type VerificationPhaseEvidence } from '@autocatalyst/api-contract';
-import { fullGitSha, unstartedPhases, type VerificationExecutionPort } from '@autocatalyst/core';
+import { fullGitSha, sanitizeVerificationOutput, unstartedPhases, type VerificationExecutionPort } from '@autocatalyst/core';
 import { processGroupExists as group, VerificationLease, verificationLeaseHeld, verificationLeaseName } from './verification-lease.js';
 
 const exec = promisify(execFile);
@@ -122,13 +122,7 @@ async function scratchFor(repoRoot: string) {
   return scratch;
 }
 
-export function sanitizeVerificationOutput(output: string): string {
-  return stripVTControlCharacters(output)
-    .replace(/[^\P{C}\r\n\t]/gu, '')
-    .replace(/(?:authorization|password|secret|api[_-]?key|token)\s*[:=][^\r\n]*/giu, '[redacted]')
-    .replace(/:\/\/[^/@\s]+@/gu, '://[redacted]@')
-    .replace(/\b(?:gh[pousr]_|github_pat_|sk-|AKIA)[A-Za-z0-9_-]+|\b[A-Za-z0-9_-]{36,}\b/gu, '[redacted]');
-}
+export { sanitizeVerificationOutput } from '@autocatalyst/core';
 
 function safeTail(tail: Buffer): string {
   const bytes = Buffer.from(sanitizeVerificationOutput(tail.toString('utf8')));

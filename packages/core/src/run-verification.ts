@@ -57,7 +57,7 @@ export const verificationRecoverySchema = z.object({
   adoptedResolutionSha: verificationShaSchema.optional()
 }).strict();
 const handoffBase = {
-  runId: z.string().min(1), occurrenceId: z.string().min(1), placement: verificationPlacementSchema,
+  runId: z.string().min(1), occurrenceId: z.string().min(1), placement: verificationPlacementSchema.exclude(['build_pause']),
   repository: z.string().min(1), base: z.string().min(1), branch: z.string().min(1),
   sourceSha: verificationShaSchema, targetSha: verificationShaSchema,
   returnSlot: z.enum(['implementation.integrate_before_build', 'implementation.integrate', 'pr.integrate'])
@@ -164,7 +164,7 @@ export function priorOccurrence(steps: readonly RunStep[], step: RunStep): RunSt
 }
 
 export function verificationSatisfied(activity: VerificationActivity | undefined): boolean {
-  return activity?.kind === 'project_verification' && ['passed', 'skipped', 'reused'].includes(activity.outcome);
+  return activity?.kind === 'project_verification' && activity.placement !== 'build_pause' && ['passed', 'skipped', 'reused'].includes(activity.outcome);
 }
 
 export function verificationReference(step: RunStep | undefined | null): string | undefined {

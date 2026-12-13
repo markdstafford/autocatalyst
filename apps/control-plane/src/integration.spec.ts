@@ -4857,6 +4857,13 @@ describe('run replies integration', () => {
           expect(report.outcome).toBe(outcome);
           expect(report.rounds).toHaveLength(outcome === 'oscillation' ? 2 : 3);
           expect(report.openFeedbackIds.length).toBeGreaterThan(0);
+          expect(build?.systemActivity).toContainEqual(expect.objectContaining({
+            kind: 'project_verification',
+            placement: 'build_pause',
+            key: build?.id,
+            outcome: 'blocked',
+            reason: 'verification_binding_unavailable'
+          }));
           const rows = await feedback.listByRun(runId);
           expect(rows).toHaveLength(attempt === 1 ? 2 : 6);
           expect(rows.every(row => row.status === 'open' && row.thread.length === 1)).toBe(true);
@@ -4866,6 +4873,7 @@ describe('run replies integration', () => {
           const pause = {
             kind: 'convergence_escalation',
             producingStep: 'implementation.build',
+            buildPauseVerificationStepId: build?.id,
             question: `Convergence escalated: ${outcome}. Open feedback: ${report.openFeedbackIds.join(', ')}. What guidance should the implementer follow?`
           };
           expect(pauseStep?.checkpointResult).toEqual({ pause });
@@ -4874,7 +4882,7 @@ describe('run replies integration', () => {
             method: 'POST',
             url: `/v1/runs/${runId}/replies`,
             headers,
-            payload: { kind: 'guidance', body: guidance }
+            payload: { kind: 'guidance', pauseStepId: pauseStep?.id, body: guidance }
           });
           expect(reply.statusCode).toBe(200);
           const body = runReplyResponseSchema.parse(reply.json());

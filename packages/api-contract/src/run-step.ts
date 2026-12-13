@@ -46,6 +46,7 @@ export const runStepSchema = z.object({
   durationMs: z.number().int().min(0).nullable(),
   occurrence: occurrenceSchema,
   checkpointResult: checkpointResultSchema,
+  buildPauseVerificationStepId: z.string().min(1).optional(),
   verificationStepId: z.string().min(1).optional(),
   draftReview: draftReviewSchema.optional(),
   draftActivity: draftActivitySchema.optional(),

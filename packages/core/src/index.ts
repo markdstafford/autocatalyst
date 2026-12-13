@@ -162,6 +162,7 @@ export * from './control-plane-service.js';
 
 export * from './run-recovery.js';
 export * from './run-verification.js';
+export { sanitizeVerificationOutput } from './build-pause-verification.js';
 
 export {
   createExecutionContextResolver,

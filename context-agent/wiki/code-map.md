@@ -275,6 +275,19 @@ Last updated: 2026-12-12 (Normal build implementer conversation rotation, #251).
 
 ## Integration and project verification (#230)
 
+- Build guidance pauses (#245): `core/src/build-pause-verification.ts` owns the diagnostic journal,
+  pin validation, result redaction and linked handoff. `orchestrator.ts` binds the starting candidate
+  before dispatch, uses host commit receipts, and settles the journal with the pause transition.
+  The legacy `pr-repair-worker.ts` submits the same journal through its existing claim/CAS.
+  Startup skips workspace reconciliation for journaled intents and settles started checks as
+  interrupted without replay. `control-plane-service.ts` projects Activity and reuses scoped logs;
+  `use-run-detail.ts` follows the exact source beside the question. This placement is never a gate
+  and does not change builder-shell sandbox settings (direct loopback is #263).
+  Guidance replies to these linked pauses must carry the open pause's ID, not the build
+  producer's ID. The two-guidance-reply fixture in `apps/control-plane/src/integration.spec.ts`
+  has no workspace binding: it expects blocked Activity on each producer and checks that the
+  producer link survives the reply.
+
 - `packages/core/src/run-verification.ts` defines system placements, pins, activity, typed handoffs, and the execution port. `orchestrator.ts` runs the guarded slots and binds the implementation gate and PR attestation to their verification occurrence.
 - `apps/control-plane/src/publication-git.ts` shares pinned local integration with publication. `native-verification.ts` packs once per occurrence, prepares separately imported detached checkouts, and owns scoped raw logs. `verification-lease.ts` gates Git and native process-group launch on a host-side ownership record, reclaims proven-dead owners, and retains ambiguous holds for inspection. Shutdown drains active system operations before closing persistence.
 - `packages/api-contract/src/project-verification.ts` and `verification-activity.ts` define the project declarations and typed Activity and log surfaces. Migration `0020_project_verification.sql` adds the nullable declaration and default-off host opt-in.

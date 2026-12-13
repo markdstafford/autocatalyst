@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { verificationPlatformSchema } from './project-verification.js';
 
-export const verificationPlacements = ['before_build', 'after_build', 'pr_finalization'] as const;
+export const verificationPlacements = ['before_build', 'after_build', 'pr_finalization', 'build_pause'] as const;
 export const verificationPlacementSchema = z.enum(verificationPlacements);
 export const verificationShaSchema = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u);
 export const verificationPhaseSchema = z.enum(['setup', 'check']);

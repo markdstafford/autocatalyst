@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 import { feedbackAnchorSchema } from './domain-value-objects.js';
-import { verificationShaSchema } from './verification-activity.js';
+import { verificationActivitySchema, verificationShaSchema } from './verification-activity.js';
 
 export const reviewerFindingSeveritySchema = z.enum(['blocker', 'warning', 'info']);
 
@@ -154,6 +154,21 @@ export const convergenceRoundRecordSchema = z.preprocess(
   convergenceRoundRecordBaseSchema
 );
 
+export const buildPauseBasisSchema = z.object({
+  sha: verificationShaSchema,
+  binding: z.string().regex(/^[0-9a-f]{64}$/u)
+}).strict();
+
+export const buildPauseJournalSchema = z.object({
+  phase: z.enum(['pending', 'executing', 'settled']),
+  tenant: z.string().min(1),
+  runId: z.string().min(1),
+  question: z.string(),
+  binding: buildPauseBasisSchema.shape.binding.optional(),
+  repairOwner: z.string().min(1).optional(),
+  activity: verificationActivitySchema
+}).strict();
+
 export const convergenceCheckpointSchema = z.object({
   kind: z.literal('convergence_review'),
   step: z.string().min(1),
@@ -183,6 +198,11 @@ export const convergenceCheckpointSchema = z.object({
   preparedReworkSha: verificationShaSchema.optional(),
   // Host-only guidance intent carried through a pre-round verification rework write.
   firstBuildConversation: z.literal('fresh').optional(),
+  resumedFromAwaitingInputStepId: z.string().min(1).optional(),
+  buildPauseBasis: buildPauseBasisSchema.optional(),
+  // A host commit can complete before a reviewer requests input mid-round.
+  buildPauseCommitSha: verificationShaSchema.optional(),
+  buildPauseVerification: buildPauseJournalSchema.optional(),
   cumulativeSummary: z.unknown().optional()
 }).strict();
 

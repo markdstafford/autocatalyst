@@ -1,3 +1,4 @@
+import { buildPauseReference, readBuildPause } from './build-pause-verification.js';
 import { publicBuildCheckpoint } from './implementation-summary.js';
 import { checkpointFields, draftActivity, draftReview, latestDraftOperation, publicDraftCheckpoint } from './early-draft.js';
 import { docsDigest, docsGateSchema, docsProducerSchema, type DocsStore } from './docs-review.js';
@@ -821,11 +822,21 @@ export class DefaultControlPlaneService implements ControlPlaneService {
               ? { ...phase, status: 'canceled' as const, termination: 'canceled' as const } : phase)
           } : {}) } : activity] };
       }
+      const journal = readBuildPause(step, run);
+      const pauseRef = buildPauseReference(step);
+      const canceled = journal && journal.phase !== 'settled' && step.endedAt !== null &&
+        steps.some(next => next.occurrence.index === step.occurrence.index + 1 && next.step === 'canceled');
+      const pauseEvidence = journal && (step.endedAt === null || journal.phase === 'settled' || canceled)
+        ? canceled ? { ...journal.activity, outcome: 'canceled' as const, phases: journal.activity.phases?.map(phase =>
+          phase.status === 'running' ? { ...phase, status: 'canceled' as const, termination: 'canceled' as const } : phase) }
+          : journal.activity : undefined;
       const draft = draftReview(step);
       const activity = draftActivity(step);
       const ref = verificationReference(step);
       const confirmedHead = fullGitSha.safeParse((step.checkpointResult as { confirmedHeadSha?: unknown } | null)?.confirmedHeadSha);
-      return { ...step, ...(draft ? { draftReview: draft } : {}), ...(activity ? { draftActivity: activity } : {}), ...(confirmedHead.success ? { confirmedHeadSha: confirmedHead.data } : {}), checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(step.checkpointResult))), ...(ref ? { verificationStepId: ref } : {}) };
+      return { ...step, ...(pauseRef ? { buildPauseVerificationStepId: pauseRef } : {}),
+        ...(pauseEvidence ? { systemActivity: [...step.systemActivity ?? [], pauseEvidence] } : {}),
+        ...(draft ? { draftReview: draft } : {}), ...(activity ? { draftActivity: activity } : {}), ...(confirmedHead.success ? { confirmedHeadSha: confirmedHead.data } : {}), checkpointResult: publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(step.checkpointResult))), ...(ref ? { verificationStepId: ref } : {}) };
     }) };
   }
 

@@ -68,6 +68,25 @@ describe('useRunDetail stream-first initial reads', () => {
     expect(scripted.replyCalls).toEqual([{ kind: 'guidance', pauseStepId: pause.id, body: 'Use main' }]);
   });
 
+  it('loads only the linked build pause verification beside guidance after reload', async () => {
+    const run = { ...makeRun(), currentStep: 'implementation.awaiting_input' };
+    const scripted = createScriptedDetailClient({ run });
+    const source = attempt('implementation.build', 1, 1, 2);
+    const pause = attempt('implementation.awaiting_input', 2, 2, null);
+    const linked = { ...source, systemActivity: [{
+      kind: 'project_verification' as const, key: source.id, placement: 'build_pause' as const, timestamp: source.endedAt!,
+      outcome: 'blocked' as const, reason: 'verification_executor_unavailable'
+    }] };
+    scripted.setSteps([linked, {
+      ...pause, buildPauseVerificationStepId: source.id,
+      checkpointResult: { pause: { kind: 'convergence_escalation', producingStep: 'implementation.build', question: 'What should change?' } }
+    }]);
+    const { result } = renderHook(() => useRunDetail(props({ client: scripted.client, run })));
+    await waitFor(() => expect(result.current.guidancePause).toEqual({
+      kind: 'build', stepId: pause.id, question: 'What should change?', verification: linked
+    }));
+  });
+
   it('opens one stream before the initial reads and loads every fact', async () => {
     const scripted = createScriptedDetailClient({ run: makeRun({ id: 'r1', workKind: 'feature' }) });
     scripted.setPullRequest(null);

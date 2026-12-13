@@ -1,3 +1,8 @@
+import {
+  buildPauseBasis, buildPauseBinding, buildPauseCheckpoint, buildPauseContinuation, buildPauseDiagnostics,
+  linkedBuildPause, readBuildPause, readBuildPausePin, verifyBuildPause,
+  type BuildPauseJournal
+} from './build-pause-verification.js';
 import { draftCheckSchema, type DraftReview, type Project, type PullRequest } from '@autocatalyst/api-contract';
 import { checkedDraftState, checkpointFields, draftRefreshCount, draftReview, latestDraftOperation,
   matchesDraftIdentity, publicDraftCheckpoint, runDraftOperation, sameDraftPolicy } from './early-draft.js';
@@ -69,7 +74,8 @@ import {
   buildConvergenceEscalationPause,
   collectBuildReviewerHistory,
   implementationRevisionMarker,
-  getConvergenceEscalationPause
+  getConvergenceEscalationPause,
+  type ConvergenceEscalationPauseCheckpoint
 } from './convergence-checkpoint.js';
 
 import type {
@@ -258,6 +264,7 @@ interface DispatchReservation extends DispatchSource {
   readonly reject: (error: unknown) => void;
   continuation?: DispatchSource;
   controller?: AbortController;
+  buildPauseActive?: true;
 }
 
 type CommitDispatchTransition = (
@@ -1353,6 +1360,10 @@ export class DefaultOrchestrator implements Orchestrator {
               runId: run.id, step: run.currentStep, runStepId: reservation.runStep?.id,
               ...this.#safeCause(error.cause)
             });
+          } else if (await this.hasPendingBuildPause(run).catch(() => false)) {
+            this.#logger?.warn('Build pause transition interrupted.', {
+              runId: run.id, runStepId: reservation.runStep?.id, ...this.#safeCause(error)
+            });
           } else if (reservation.automatic) await this.#handleAutoDispatchFailure(run, error, apply);
         }
       } finally {
@@ -1373,7 +1384,7 @@ export class DefaultOrchestrator implements Orchestrator {
     this.#shuttingDown = true;
     const active = [...this.#dispatchReservations.values()].filter(job => job.controller);
     for (const job of active) job.controller?.abort();
-    await Promise.allSettled(active.filter(job => verificationSlot(job.run.currentStep) || repairOccurrence(job.runStep) ||
+    await Promise.allSettled(active.filter(job => verificationSlot(job.run.currentStep) || job.buildPauseActive || repairOccurrence(job.runStep) ||
       job.run.earlyDraftPullRequest && ['implementation.draft_open','implementation.testing_guide','pr.open'].includes(job.run.currentStep)
     ).map(job => job.result));
   }
@@ -1395,6 +1406,22 @@ export class DefaultOrchestrator implements Orchestrator {
     return reservation.result;
   }
 
+  async hasPendingBuildPause(run: Run): Promise<boolean> {
+    return run.currentStep === 'implementation.build' && !!readBuildPause(await this.#openRunStep(run), run);
+  }
+
+  /** Re-enter only durable pause intents, not ordinary interrupted model turns. */
+  async restoreBuildPauses(): Promise<void> {
+    for (const run of await this.#runs.listNonTerminal?.() ?? []) {
+      if (run.currentStep !== 'implementation.build') continue;
+      const step = await this.#openRunStep(run);
+      if (!readBuildPause(step, run)) continue;
+      void this.dispatch({ runId: run.id, tenant: run.tenant }).catch(error => {
+        this.#logger?.warn('Build pause recovery deferred.', { runId: run.id, ...this.#safeCause(error) });
+      });
+    }
+  }
+
   async #dispatchReserved(
     input: DispatchRunInput,
     source: DispatchSource,
@@ -1405,7 +1432,29 @@ export class DefaultOrchestrator implements Orchestrator {
   ): Promise<OrchestratedRunResult> {
     const { run } = source;
     const repairs = await this.#pullRequestOpenDependencies?.repair?.repository.listByRun(run.id, run.tenant) ?? [];
+    const pendingPause = readBuildPause(source.runStep, run);
+    if (pendingPause && source.runStep) {
+      if (pendingPause.phase === 'settled') throw new StaleDispatchError();
+      const repair = findCurrentRepair(repairs);
+      if (pendingPause.repairOwner) {
+        if (!repair || repair.state !== 'running' || repair.ownerEpoch !== pendingPause.repairOwner ||
+            repair.currentStepId !== source.runStep.id) throw new StaleDispatchError();
+        const move = await this.#finishLegacyBuildPause(run, source.runStep, repair, pendingPause, signal, commit);
+        return this.#withRunMutation(input, async () => {
+          if (signal.aborted || !await this.#dispatchSourceMatches(source)) throw new StaleDispatchError();
+          const moved = await this.#moveRepair(move);
+          if (!moved?.transition) throw new StaleDispatchError();
+          return moved.transition;
+        });
+      }
+      if (repair) throw new StaleDispatchError();
+      return this.#openBuildPause(source, source.runStep.checkpointResult, pendingPause, commitTransition, commit, signal);
+    }
     if (repairs.some(row => row.workspaceHold) || await this.#pullRequestOpenDependencies?.repairLane?.store.held(run.id)) {
+      throw new OrchestratorError('invalid_transition', 'The run workspace is held for host inspection.');
+    }
+    if (run.currentStep === 'implementation.build' &&
+        buildPauseContinuation(source.runStep?.checkpointResult).resumedFromAwaitingInputStepId && await this.workspaceHeld(input)) {
       throw new OrchestratorError('invalid_transition', 'The run workspace is held for host inspection.');
     }
     const repair = findCurrentRepair(repairs);
@@ -1414,7 +1463,7 @@ export class DefaultOrchestrator implements Orchestrator {
       if (repair.state !== 'queued' || step === null || step.id !== repair.currentStepId || step.endedAt !== null) {
         throw new OrchestratorError('invalid_transition', 'The repair occurrence is no longer queued.');
       }
-      const result = await executeRepair({ run, runStep: step }, repair, this.#repairWorker(signal));
+      const result = await executeRepair({ run, runStep: step }, repair, this.#repairWorker(signal, commit));
       if (signal.aborted) throw new StaleDispatchError();
       return result;
     }
@@ -1477,6 +1526,9 @@ export class DefaultOrchestrator implements Orchestrator {
         }
       }
     }
+
+    const buildSource = source.runStep?.step === 'implementation.build' ? source.runStep : undefined;
+    const boundBuild = buildSource ? await this.#bindBuildPauseBasis(run, buildSource, commit) : undefined;
 
     // implementation.plan deterministic passthrough: records an explicit checkpoint and advances
     // to pre-build integration without dispatching an AI prompt. Planning is intentionally a no-op
@@ -1559,7 +1611,7 @@ export class DefaultOrchestrator implements Orchestrator {
       // A terminal repair can leave an implementation.build directly before failed.
       // Its findings belong to the repair lifecycle, not ordinary build recovery.
       const repairOutcomes = new Set(repairs.map(row => row.outcomeStepId));
-      const runStep = source.runStep ?? {
+      const runStep = boundBuild ?? source.runStep ?? {
         id: `${input.runId}_step`,
         runId: input.runId,
         phase: stepDefinition.phase,
@@ -1663,6 +1715,7 @@ export class DefaultOrchestrator implements Orchestrator {
           return { forceFresh, handoffRounds, occurrences: current ? [...earlier, current] : earlier };
         };
       }
+      const resumedFromPause = buildPauseContinuation(runStep.checkpointResult).resumedFromAwaitingInputStepId;
       const result = await convergenceEngine.run({
         runId: input.runId,
         run,
@@ -1681,6 +1734,7 @@ export class DefaultOrchestrator implements Orchestrator {
         ...(resolvedWorkspace !== undefined ? { workspace: resolvedWorkspace } : {}),
         ...(humanGuidance ? { humanGuidance } : {}),
         ...(recoveryDiagnostics ? { recoveryDiagnostics } : {}),
+        ...(resumedFromPause ? { readBuildPauseDiagnostics: () => this.#linkedPauseDiagnostics(run, runStep, runSteps) } : {}),
         ...(verificationRework ? { verificationRework } : {})
       });
 
@@ -1691,24 +1745,26 @@ export class DefaultOrchestrator implements Orchestrator {
       }
       if (result.workResult.directive === 'needs_input') {
         const pause = buildConvergenceEscalationPause(result.checkpointResult);
-        return apply({
-          runId: input.runId,
-          directive: 'needs_input',
-          tenant: input.tenant,
-          checkpointResult: result.checkpointResult as unknown as JsonValue,
-          ...(pause !== null ? { destinationCheckpointResult: pause } : {}),
-          origin: 'runner'
-        });
+        const question = pause?.pause.question ?? result.workResult.question ?? 'What guidance should the implementer follow?';
+        if (boundBuild && workflow.transitions['implementation.build']?.needs_input === 'implementation.awaiting_input') {
+          const checkpoint = { ...result.checkpointResult, ...buildPauseContinuation(boundBuild.checkpointResult) } as unknown as JsonValue;
+          const latest = await this.#runSteps?.findById(boundBuild.id) ?? boundBuild;
+          const journal = this.#newBuildPause(run, latest, checkpoint, question);
+          return this.#openBuildPause(source, checkpoint, journal, commitTransition, commit, signal, true);
+        }
+        return apply({ ...input, directive: 'needs_input', checkpointResult: result.checkpointResult as unknown as JsonValue,
+          ...(pause ? { destinationCheckpointResult: pause } : {}), origin: 'runner' });
       }
       const convergenceClock = this.#clock ?? (() => new Date().toISOString());
-      let enrichedCheckpoint: unknown = result.checkpointResult;
+      const buildCheckpoint = { ...result.checkpointResult, ...buildPauseContinuation(boundBuild?.checkpointResult) };
+      let enrichedCheckpoint: unknown = buildCheckpoint;
       if (result.checkpointResult.rounds.length > 0) {
         try {
           const cumulativeSummary = buildCumulativeImplementationSummary({
             rounds: buildImplementationSummaryRoundInputs(result.checkpointResult.rounds),
             completedAt: convergenceClock()
           });
-          enrichedCheckpoint = { ...result.checkpointResult, cumulativeSummary };
+          enrichedCheckpoint = { ...buildCheckpoint, cumulativeSummary };
         } catch {
           // Non-fatal: pr-open-handler will surface a clear error if summary is missing
         }
@@ -1881,6 +1937,12 @@ export class DefaultOrchestrator implements Orchestrator {
     if (signal.aborted) throw new StaleDispatchError();
     const result = await unitOfWork.run(workInput);
     if (result.directive === 'cancelled' || signal.aborted || !await this.#dispatchSourceMatches(source)) throw new StaleDispatchError();
+    if (boundBuild && result.directive === 'needs_input' &&
+        (await this.#requireWorkflow({ kind: 'existing_run', run })).transitions['implementation.build']?.needs_input === 'implementation.awaiting_input') {
+      const question = result.question ?? 'What guidance should the implementer follow?';
+      return this.#openBuildPause(source, boundBuild.checkpointResult, this.#newBuildPause(run, boundBuild,
+        boundBuild.checkpointResult, question), commitTransition, commit, signal, true);
+    }
     const finalized = result.directive === 'advance' && run.currentStep === 'pr.finalize'
       ? await validatePullRequestFinalizeResult({ runId: input.runId, rawResult: result.result })
       : undefined;
@@ -2075,6 +2137,190 @@ export class DefaultOrchestrator implements Orchestrator {
   async #verificationBinding(run: Run) {
     if (!this.#pullRequestOpenDependencies || !this.#runWorkspaceMetadata) throw new Error('verification_binding_unavailable');
     return resolveIntegrationBinding(run, { ...this.#pullRequestOpenDependencies, runWorkspaceMetadata: this.#runWorkspaceMetadata });
+  }
+
+  async #bindBuildPauseBasis(run: Run, step: RunStep, commit: CommitDispatchResult, legacy?: RepairDecision): Promise<RunStep> {
+    if (!this.#runSteps || buildPauseBasis(step.checkpointResult)) return step;
+    const binding = await this.#verificationBinding(run).catch(() => null);
+    if (!binding) return step;
+    const digest = buildPauseBinding(binding.project.id, binding.workspace);
+    const history = await this.#runSteps.listByRun(run.id);
+    const previous = priorOccurrence(history, step);
+    const verified = verificationCheckpoint(previous)?.activity;
+    const linked = linkedBuildPause(run, step, history);
+    const recovery = verificationRecovery(history, step);
+    const beforeBuild = previous?.step === 'implementation.integrate_before_build' && verified?.outcome === 'integrated';
+    const afterRepair = previous?.step === 'implementation.verify' && verificationCheckpoint(previous)?.repair?.position === 'verify' &&
+      verificationReference(step) === previous.id && verificationSatisfied(verified);
+    let expected: unknown;
+    if (legacy) {
+      // executeRepair has already checked the legacy claim, exact candidate and PR binding.
+      expected = legacy.candidateSha ?? legacy.headSha;
+    } else if (linked?.binding === digest) {
+      expected = linked.activity.candidateSha;
+    } else if ((beforeBuild || afterRepair) && previous?.endedAt === step.startedAt &&
+        verified?.repository === binding.workspace.repository && verified.branch === binding.workspace.branch) {
+      expected = verified.candidateSha;
+    } else if (previous?.step === 'failed') {
+      const source = priorOccurrence(history, previous);
+      const basis = buildPauseBasis(source?.checkpointResult);
+      if (source?.step === step.step && source.endedAt === previous.startedAt &&
+          previous.endedAt === step.startedAt && basis?.binding === digest) {
+        expected = this.#buildPauseCandidate(source.checkpointResult, basis.sha);
+      }
+    } else if (recovery) {
+      expected = recovery.recovery.expectedSource;
+    }
+    const parsed = fullGitSha.safeParse(expected);
+    if (!parsed.success) return step;
+    const stored = await commit(() => this.#runSteps!.updateCheckpoint({
+      runId: run.id, tenant: run.tenant, runStepId: step.id,
+      checkpointResult: { ...checkpointFields(step.checkpointResult),
+        buildPauseBasis: { sha: parsed.data, binding: digest } } as JsonValue
+    }));
+    if (!stored) throw new StaleDispatchError();
+    return stored;
+  }
+
+  #buildPauseCandidate(checkpoint: unknown, fallback?: string, persisted?: unknown): string | undefined {
+    const current = convergenceCheckpointSchema.safeParse(checkpoint);
+    const previous = convergenceCheckpointSchema.safeParse(persisted);
+    if (current.success && current.data.preparedReworkSha) return undefined;
+    const receipt = (value: ConvergenceCheckpoint) => value.buildPauseCommitSha ?? [...value.rounds].reverse()
+      .map(round => round.implementerCommitSha).find(sha => fullGitSha.safeParse(sha).success);
+    // A persisted prepared receipt is not a completed commit. Do not fall through to any older SHA.
+    if (previous.success && previous.data.preparedReworkSha) return undefined;
+    const sha = current.success ? receipt(current.data) : undefined;
+    return sha ?? (previous.success ? receipt(previous.data) : undefined) ?? fallback;
+  }
+
+  #newBuildPause(run: Run, step: RunStep, checkpoint: JsonValue | null, question: string, legacy?: RepairDecision): BuildPauseJournal {
+    const basis = buildPauseBasis(step.checkpointResult);
+    const candidateSha = this.#buildPauseCandidate(checkpoint, basis?.sha, step.checkpointResult);
+    return {
+      phase: 'pending', runId: run.id, tenant: run.tenant, question,
+      ...(basis ? { binding: basis.binding } : {}),
+      ...(legacy?.ownerEpoch ? { repairOwner: legacy.ownerEpoch } : {}),
+      activity: { placement: 'build_pause', kind: 'project_verification', key: step.id,
+        timestamp: this.#repairClock(), outcome: 'running', ...(candidateSha ? { candidateSha } : {}) }
+    };
+  }
+
+  async #linkedPauseDiagnostics(run: Run, step: RunStep, history: readonly RunStep[]) {
+    if (!buildPauseContinuation(step.checkpointResult).resumedFromAwaitingInputStepId) return undefined;
+    const linked = linkedBuildPause(run, step, history);
+    const binding = linked && await this.#verificationBinding(run).catch(() => null);
+    return buildPauseDiagnostics(linked, binding ? buildPauseBinding(binding.project.id, binding.workspace) : undefined,
+      binding ? await this.#pullRequestOpenDependencies?.publicationGit?.readCandidate(binding.workspace).catch(() => null) : undefined);
+  }
+
+  async #settleBuildPause(source: DispatchSource, checkpoint: JsonValue | null, journal: BuildPauseJournal,
+    commit: CommitDispatchResult, signal: AbortSignal, writeIntent: boolean, repairOwns?: () => Promise<boolean>) {
+    const { run, runStep: step } = source;
+    if (!step || !this.#runSteps) throw new StaleDispatchError();
+    const scope = { runId: run.id, tenant: run.tenant };
+    const reservation = this.#dispatchReservations.get(this.#mutationKey(scope));
+    if (reservation?.runStep?.id !== step.id || reservation.controller?.signal !== signal || signal.aborted) {
+      throw new StaleDispatchError();
+    }
+    reservation.buildPauseActive = true;
+    const git = this.#pullRequestOpenDependencies?.publicationGit;
+    const executor = this.#verification?.executor;
+    const history = await this.#runSteps.listByRun(run.id);
+    const pin = readBuildPausePin(history, step);
+    const activity = { ...journal.activity };
+    const owns = async () => !signal.aborted && await this.#dispatchSourceMatches(source) &&
+      (!repairOwns || await repairOwns());
+    const record = async (value: BuildPauseJournal) => {
+      const written = await commit(async () => {
+        if (!await owns()) throw new StaleDispatchError();
+        return this.#runSteps!.updateCheckpoint({ ...scope, runStepId: step.id,
+          checkpointResult: buildPauseCheckpoint(checkpoint, value) });
+      });
+      if (!written || signal.aborted) throw new StaleDispatchError();
+      try {
+        await this.#events.append({ scope, event: {
+          id: `evt_${randomUUID()}`, runId: run.id, step: step.step, importance: 'normal',
+          createdAt: this.#repairClock(), type: 'runner_step_checkpoint',
+          checkpoint: { durable: true, name: 'build_pause_verification', data: { stepId: step.id } }
+        } });
+      } catch { /* Activity reloads from the owned checkpoint. */ }
+    };
+    if (writeIntent) await record(journal);
+    const currentBinding = () => this.#verificationBinding(run).catch(() => null);
+    const readState = async (insideLease: boolean) => {
+      const binding = await currentBinding();
+      if (!binding || !git) return { reason: 'verification_binding_unavailable' };
+      const { project, workspace } = binding;
+      if (await git.workspaceHeld?.(workspace) ||
+          (!insideLease && await executor?.workspaceHeld?.(workspace.workspaceRepoRoot)) ||
+          await this.#docs?.store.pending(scope) ||
+          await this.#pullRequestOpenDependencies?.repairLane?.store.held(run.id) ||
+          (await this.#pullRequestOpenDependencies?.repair?.repository.listByRun(run.id, run.tenant))?.some(row => row.workspaceHold)) {
+        return { reason: 'verification_workspace_held', hold: true };
+      }
+      if (!activity.candidateSha || !journal.binding) return { reason: 'verification_candidate_unbound' };
+      if (buildPauseBinding(project.id, workspace) !== journal.binding) return { reason: 'verification_candidate_changed' };
+      activity.repository = workspace.repository;
+      activity.branch = workspace.branch;
+      const candidate = await git.readCandidate(workspace);
+      if (!candidate) return { reason: 'verification_workspace_unavailable' };
+      if (candidate !== activity.candidateSha) return { reason: 'verification_candidate_changed' };
+      return { repoRoot: workspace.workspaceRepoRoot };
+    };
+    const outcome = await verifyBuildPause({
+      activity, pin, interrupted: journal.phase === 'executing', signal, ...(executor ? { executor } : {}),
+      inspect: async insideLease => {
+        if (!await owns()) throw new StaleDispatchError();
+        return readState(insideLease).catch(() => ({ reason: 'verification_workspace_unavailable' }));
+      },
+      authorize: async () => {
+        if (!await owns()) return false;
+        const binding = await currentBinding();
+        if (binding?.project.allowUnsandboxedHostVerification !== true) return false;
+        try {
+          return !await this.#pullRequestOpenDependencies?.projects.hasCorruptVerification?.(run.tenant, binding.project.id);
+        } catch { return false; }
+      },
+      report: progress => record({ ...journal, phase: 'executing', activity: progress })
+    });
+    if (!await owns()) throw new StaleDispatchError();
+    const finished = { ...outcome, timestamp: this.#repairClock() };
+    this.#logger?.info?.('Build pause verification completed.', {
+      event: 'build_pause_verification_completed', runId: run.id, runStepId: step.id, placement: 'build_pause',
+      outcome: finished.outcome, reason: finished.reason,
+      durationMs: Math.max(0, Date.parse(finished.timestamp) - Date.parse(activity.timestamp))
+    });
+    return { ...journal, phase: 'settled' as const, activity: finished };
+  }
+
+  #buildPauseDestination(journal: BuildPauseJournal): ConvergenceEscalationPauseCheckpoint {
+    return { pause: { kind: 'convergence_escalation', producingStep: 'implementation.build', question: journal.question,
+      buildPauseVerificationStepId: journal.activity.key } };
+  }
+
+  async #openBuildPause(source: DispatchSource, checkpoint: JsonValue | null, journal: BuildPauseJournal,
+    transition: CommitDispatchTransition, commit: CommitDispatchResult, signal: AbortSignal, writeIntent = false) {
+    const settled = await this.#settleBuildPause(source, checkpoint, journal, commit, signal, writeIntent);
+    return transition(apply => {
+      if (signal.aborted) throw new StaleDispatchError();
+      return apply({ runId: source.run.id, tenant: source.run.tenant, directive: 'needs_input', origin: 'runner',
+        checkpointResult: buildPauseCheckpoint(checkpoint, settled), destinationCheckpointResult: this.#buildPauseDestination(settled) });
+    });
+  }
+
+  async #finishLegacyBuildPause(run: Run, step: RunStep, repair: RepairDecision, journal: BuildPauseJournal,
+    signal: AbortSignal, commit: CommitDispatchResult, checkpoint = step.checkpointResult, writeIntent = false): Promise<RepairMove> {
+    const ownsRepair = async () => {
+      const rows = await this.#pullRequestOpenDependencies?.repair?.repository.listByRun(run.id, run.tenant);
+      const current = rows && findCurrentRepair(rows);
+      return current?.state === 'running' && current.ownerEpoch === repair.ownerEpoch && current.currentStepId === step.id &&
+        current.headSha === repair.headSha && current.ordinal === repair.ordinal;
+    };
+    const settled = await this.#settleBuildPause({ run, runStep: step }, checkpoint, journal, commit, signal, writeIntent, ownsRepair);
+    return { from: repair, now: this.#repairClock(), state: 'awaiting_human', nextStep: 'implementation.awaiting_input',
+      checkpoint: buildPauseCheckpoint(checkpoint, settled), initialCheckpoint: this.#buildPauseDestination(settled),
+      ...(settled.activity.candidateSha ? { candidateSha: settled.activity.candidateSha } : {}) };
   }
 
   async #dispatchVerification(
@@ -3245,7 +3491,7 @@ export class DefaultOrchestrator implements Orchestrator {
     return moved;
   }
 
-  #repairWorker(signal?: AbortSignal): RepairWorkerDependencies {
+  #repairWorker(signal?: AbortSignal, commit?: CommitDispatchResult): RepairWorkerDependencies {
     const deps = this.#pullRequestOpenDependencies;
     if (deps?.repair === undefined || deps.publicationGit === undefined || deps.runWorkspaceGit === undefined ||
         this.#runWorkspaceMetadata === undefined) throw new OrchestratorError('invalid_transition', 'Repair dispatch is not available.');
@@ -3259,9 +3505,22 @@ export class DefaultOrchestrator implements Orchestrator {
       },
       workspace: async run => (await resolvePublicationBinding(run, { ...deps, runWorkspaceMetadata })).workspace,
       observe: (run, pr, ci) => readPullRequest(run, pr, this.#pullRequestLifecycleDependencies(), true, Date.now() + 30_000, ci),
-      transition: input => this.#withRunMutation(input.from, () => this.#moveRepair(input)),
+      transition: input => this.#withRunMutation(input.from, () => {
+        if (signal?.aborted && input.nextStep === 'implementation.awaiting_input') throw new StaleDispatchError();
+        return this.#moveRepair(input);
+      }),
+      ...(commit && signal ? { prepareBuildPause: async (run, step, move) => {
+        const latest = await this.#runSteps?.findById(step.id);
+        if (!latest || !move.checkpoint || latest.endedAt !== null) throw new StaleDispatchError();
+        const checkpoint = { ...checkpointFields(move.checkpoint), ...buildPauseContinuation(latest.checkpointResult) } as JsonValue;
+        const question = (move.initialCheckpoint as ConvergenceEscalationPauseCheckpoint | undefined)?.pause.question ??
+          'What guidance should the repair implementer follow?';
+        const journal = this.#newBuildPause(run, latest, checkpoint, question, move.from);
+        return this.#finishLegacyBuildPause(run, latest, move.from, journal, signal, commit, checkpoint, true);
+      } } : {}),
       onWorkspaceDrained: run => this.#invalidateRepairActivity(run),
-      build: async (run, runStep, repair, stillOwns, prBinding) => {
+      build: async (run, startStep, repair, stillOwns, prBinding) => {
+        const runStep = commit ? await this.#bindBuildPauseBasis(run, startStep, commit, repair) : startStep;
         if (this.#convergenceEngine === undefined || this.#resolveWorkspaceContext === undefined) throw new Error('repair_build_not_configured');
         const workflow = await this.#requireWorkflow({ kind: 'existing_run', run });
         const marker = runStep.checkpointResult as { humanGuidance?: unknown; resumedFromAwaitingInputStepId?: string } | null;
@@ -3272,10 +3531,13 @@ export class DefaultOrchestrator implements Orchestrator {
           step.id !== runStep.id && step.step === 'implementation.build' && convergenceCheckpointSchema.safeParse(step.checkpointResult).success
         ) : history.find(step => step.occurrence.index === pause.occurrence.index - 1 && step.step === 'implementation.build');
         const checkpoint = convergenceCheckpointSchema.safeParse(previous?.checkpointResult);
+        const resumedFromPause = buildPauseContinuation(runStep.checkpointResult).resumedFromAwaitingInputStepId;
         return this.#convergenceEngine.run({
           run, runId: run.id, tenant: run.tenant, runStep, workflow, stepDefinition: getRunStepDefinition('implementation.build')!,
           workspace: await this.#resolveWorkspaceContext({ runId: run.id }),
           ...(typeof guidance === 'string' ? { humanGuidance: guidance } : {}),
+          ...(resumedFromPause ? { readBuildPauseDiagnostics: () => this.#linkedPauseDiagnostics(run, runStep, history) } : {}),
+          ...(commit ? { commitResult: commit } : {}),
           ciRepair: { failedHead: repair.headSha, failures: repair.failures, prBinding }, stillOwns,
           ...(signal ? { signal } : {}),
           ...(checkpoint.success ? { priorCheckpoint: checkpoint.data } : {})
@@ -3355,6 +3617,7 @@ export class DefaultOrchestrator implements Orchestrator {
     for (const repair of await repository.listRecoverable()) {
       const run = await this.#runs.findById(repair.runId);
       if (run === null || run.terminal || run.tenant !== repair.tenant) continue;
+      if (repair.state === 'running' && readBuildPause(await this.#openRunStep(run), run)) continue;
       if (repair.state === 'queued') this.#wakeRepair(run, repair.currentStepId ?? undefined);
       else if (repair.ownerEpoch !== this.#repairEpoch) {
         try {
@@ -4758,7 +5021,7 @@ export class DefaultOrchestrator implements Orchestrator {
         if (pause.runStep.id !== repair.currentStepId) throw new OrchestratorError('invalid_transition', 'The repair pause changed.');
         const moved = await this.#moveRepair({
           from: repair, state: 'queued', now: this.#repairClock(), nextStep: 'implementation.build',
-          checkpoint: { pause: { ...pause.checkpoint.pause, humanGuidance: body } },
+          checkpoint: { ...pause.checkpoint, pause: { ...pause.checkpoint.pause, humanGuidance: body } },
           initialCheckpoint: { resumedFromAwaitingInputStepId: pause.runStep.id, humanGuidance: body }
         });
         if (moved?.transition === undefined) throw new OrchestratorError('invalid_transition', 'The repair pause changed.');
@@ -4772,7 +5035,8 @@ export class DefaultOrchestrator implements Orchestrator {
         { run: input.run, expectedStepId: 'implementation.awaiting_input' },
         { runSteps: this.#runSteps }
       );
-      if (input.request.pauseStepId !== undefined && input.request.pauseStepId !== pause.runStep.id) {
+      if ((input.request.pauseStepId !== undefined || pause.checkpoint.pause.buildPauseVerificationStepId) &&
+          input.request.pauseStepId !== pause.runStep.id) {
         throw new OrchestratorError('conflict', 'The guidance reply is stale.', { details: { code: 'stale_pause' } });
       }
       if (pause.runStep.endedAt !== null) {
