@@ -290,6 +290,25 @@ Last updated: 2026-12-12 (Normal build implementer conversation rotation, #251).
 
 - `packages/core/src/run-verification.ts` defines system placements, pins, activity, typed handoffs, and the execution port. `orchestrator.ts` runs the guarded slots and binds the implementation gate and PR attestation to their verification occurrence.
 - `apps/control-plane/src/publication-git.ts` shares pinned local integration with publication. `native-verification.ts` packs once per occurrence, prepares separately imported detached checkouts, and owns scoped raw logs. `verification-lease.ts` gates Git and native process-group launch on a host-side ownership record, reclaims proven-dead owners, and retains ambiguous holds for inspection. Shutdown drains active system operations before closing persistence.
+- Offline declared verification (#236): `apps/control-plane/src/verification-deployment.ts`
+  selects admission from bootstrap settings and delegates only to the selected mode.
+  `verification-vm-qualification.ts` owns operator manifest, asset identity,
+  withdrawal and offline staging; `verification-vm.ts` owns exact-object packing,
+  phase grants, scoped logs and the VM lease. `verification-vm-wire.ts` owns raw
+  media and serial limits; `verification-host-files.ts` shares Git and log helpers
+  with the native executor. `apps/control-plane/verification-vm/` contains the
+  Virtualization.framework launcher, Ubuntu supervisor, image recipe and live
+  fixtures. The lease's nonce receipt distinguishes a stopped VM from an unknown
+  orphan. `verification-vm.spec.ts` covers host outcome mapping, prelaunch media
+  revalidation and teardown holds using the real lease and a fake launcher;
+  `verification-vm-wire.spec.ts` covers framing and media sealing. Core checks
+  receipt admissibility at reuse and at new publication writes; it does not
+  recertify a previously observed remote side effect. An open VM execution
+  checkpoint is settled as interrupted by `orchestrator.ts`, including during
+  shared repair recovery; `server.ts` skips workspace reprovisioning for it.
+  `verification-lease.ts` reclaims only the exact bound job after proving stop.
+  Startup coverage is in `fake/fake-mode.integration.spec.ts`; the claimed
+  repair restart race is covered in `publication-git.spec.ts`.
 - `packages/api-contract/src/project-verification.ts` and `verification-activity.ts` define the project declarations and typed Activity and log surfaces. Migration `0020_project_verification.sql` adds the nullable declaration and default-off host opt-in.
 - `packages/core/src/run-recovery.ts` and `control-plane-service.ts` route a handoff to pre-build integration; the Git adapter validates the exact source or resolution parents. Once rework enters build, Resume preserves interrupted edits on the owned idle branch or the build's exact host-recorded commit. The layered engine records the prepared Git object before `run-workspace-git-port.ts` compare-and-swaps the branch, then records completion before reviewer dispatch. Both roles still receive the original diagnostic context. A stopped PR verification upgrade carries its pending Docs gate reference separately from publication refresh evidence.
 - `apps/web/src/runs/verification-evidence.tsx` displays durable evidence and downloads logs through the authenticated SDK. See [host verification and conflict recovery](project-verification.md) for operating constraints.

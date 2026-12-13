@@ -999,7 +999,7 @@ describe('shared repair workflow', () => {
   it.each(['local verification', 'before build conflict', 'non-required CI', 'later PR conflict',
     'human change request', 'retry with one CI slot', 'attempt exhaustion', 'disabled then human', 'material return',
     'delayed confirmation', 'legacy lifetime carryover', 'conflict cleared without a push',
-    'multi-round repair', 'round cap retries', 'queued restart', 'claimed restart', 'independent admissions',
+    'multi-round repair', 'round cap retries', 'queued restart', 'claimed restart', 'VM repair restart', 'independent admissions',
     'PR closed during conflict repair', 'rejected dirty round retries', 'rejected ambiguous head holds',
     'permanent provider stop', 'rejected conflict edit retries', 'undrained repair writer holds',
     'last candidate local pass', 'last candidate local fail', 'last candidate no baseline change', 'last candidate CI pass',
@@ -1025,14 +1025,17 @@ describe('shared repair workflow', () => {
       const targetDrift = scenario === 'last candidate target drift';
       const ciReapproval = scenario === 'last candidate CI reapproval';
       const inheritedCandidate = scenario === 'last candidate inherited commit';
+      const vmRestart = scenario === 'VM repair restart';
+      let interruptVmRepair = vmRestart;
       const localFailure = localPass || targetDrift || ['local verification', 'last candidate local fail',
-        'last candidate no baseline change', 'last candidate dirty reviewer'].includes(scenario);
+        'last candidate no baseline change', 'last candidate dirty reviewer'].includes(scenario) || vmRestart;
       let resumedReview = false;
       const project = await repos.projects.create({ owner, tenant: owner.tenantId, displayName: 'Repair fixture',
         repoUrl: `file://${f.remote}`, hostRepository: { provider: 'github', owner: 'test', name: 'repo' },
         workspaceRootOverride: null, issueTrackerSetting: null,
         codeHostSetting: { provider: 'github', credentialRef: { id: 'credential', purpose: 'code_host' } }, credentialRefs: [],
-        ...(cleared || skip ? {} : { verification: [{ name: 'Tests', command: 'test -f fix.txt', timeoutSeconds: 10 }] }),
+        ...(cleared || skip ? {} : { verification: [{ name: 'Tests', command: 'test -f fix.txt', timeoutSeconds: 10,
+          ...(vmRestart ? { platform: 'linux' as const } : {}) }] }),
         allowUnsandboxedHostVerification: true });
       const conversation = await repos.conversations.create({ projectId: project.id, owner, tenant: owner.tenantId, identity: 'repair', activeTopicId: null });
       const topic = await repos.topics.create({ conversationId: conversation.id, owner, tenant: owner.tenantId, title: 'Repair fixture', kind: 'main' });
@@ -1261,15 +1264,29 @@ describe('shared repair workflow', () => {
       });
       const createOrchestrator = (ciLimit: number, cap = brokenReview && !inheritedCandidate ? 1 : 2, store = lanes) => new DefaultOrchestrator({
         runs: repos.runs, runSteps: repos.runSteps, runWorkspaceMetadata: repos.runWorkspaceMetadata,
+        conversationIngress: new DrizzleConversationIngressRepository(database),
         events: new InMemoryRunEventBus(), dispatchQueue: new RunDispatchQueue({ maxConcurrent: 1 }), clock,
         resolveWorkspaceContext: async () => ({ workspaceRepoRoot: f.work, workspaceHandle: branch }),
         verification: { prepare: async () => undefined, executor: {
           platform: 'darwin', readLog: async () => null,
+          ...(vmRestart ? {
+            workspaceHeld: async () => false,
+            admit: async () => ({ kind: 'eligible' as const, executor: { kind: 'local_ubuntu_vm' as const,
+              hostPlatform: 'darwin' as const, platform: 'linux' as const, architecture: 'arm64' as const,
+              qualificationId: 'repair-test', qualificationDigest: 'a'.repeat(64), imageDigest: 'b'.repeat(64),
+              policyDigest: 'c'.repeat(64), stagedInputDigests: [] } })
+          } : {}),
           execute: async input => {
             expect(await input.authorize()).toBe(true);
             expect(input.candidateSha).toBe(await f.gitPort.readCandidate(f.input));
             verified++;
             tested.push(input.candidateSha);
+            if (interruptVmRepair && edits > 0) {
+              const phases = [{ commandIndex: 0, name: 'Tests', phase: 'check' as const, status: 'running' as const }];
+              await input.reportProgress?.(phases);
+              if (!input.signal.aborted) await new Promise<void>(resolve => input.signal.addEventListener('abort', () => resolve(), { once: true }));
+              return { outcome: 'canceled', phases };
+            }
             const fail = (scenario === 'attempt exhaustion' && !operatorVerified) || (scenario === 'retry with one CI slot' && verified === 1) ||
               (localFailure && edits === 0) || scenario === 'last candidate local fail';
             return { outcome: fail ? 'failed' : 'passed', phases: [{ commandIndex: 0, name: 'Tests', phase: 'check',
@@ -1371,6 +1388,37 @@ describe('shared repair workflow', () => {
         } else await orchestrator.detectMerges(scope.tenant,true);
       } else {
         await orchestrator.dispatch(scope);
+      }
+      if (vmRestart) {
+        await vi.waitFor(() => expect(verified).toBe(2), { timeout: 7500 });
+        const active = (await lanes.active(scope.runId))!;
+        expect(active).toMatchObject({ state: 'claimed', ordinal: 1 });
+        const stepId = active.stepId;
+        await vi.waitFor(async () => expect((await repos.runSteps.findById(stepId))?.checkpointResult)
+          .toMatchObject({ activity: { phases: [{ status: 'running' }] } }), { timeout: 7500 });
+        await orchestrator.stopDispatching();
+        sql.prepare('UPDATE repair_attempts SET owner_epoch=? WHERE current_step_id=?').run('2000000000:retired', stepId);
+        interruptVmRepair = false;
+        orchestrator = createOrchestrator(0);
+        await orchestrator.restoreRepairs();
+        const stopped = await repos.runSteps.findById(stepId);
+        expect(stopped).toMatchObject({ step: 'implementation.verify', endedAt: expect.any(String), checkpointResult: {
+          repair: { position: 'verify', attempt: 1 }, activity: { outcome: 'blocked', reason: 'verification_interrupted',
+            candidateSha: tested[1], phases: [{ status: 'canceled' }] }
+        } });
+        expect(stopped?.checkpointResult).not.toHaveProperty('repairHandoff');
+        expect(await repos.runs.findById(scope.runId)).toMatchObject({ currentStep: 'failed', failureReason: 'verification_interrupted' });
+        expect(await lanes.held(scope.runId)).toBe(false);
+        expect(verified).toBe(2);
+        await orchestrator.resumeRepair({ ...scope, principal: owner });
+        await vi.waitFor(async () => expect(await repos.runs.findById(scope.runId))
+          .toMatchObject({ currentStep: 'implementation.human_review' }), { timeout: 7500 });
+        const fresh = (await repos.runSteps.listByRun(scope.runId)).filter(row => row.step === 'implementation.verify').at(-1);
+        expect(fresh?.id).not.toBe(stepId);
+        expect(fresh?.checkpointResult).toMatchObject({ repair: { attempt: 1 }, activity: { outcome: 'passed', candidateSha: tested[1] } });
+        expect(verified).toBe(3);
+        expect(edits).toBe(1);
+        return;
       }
       if (remoteClose) {
         await vi.waitFor(() => expect(edits).toBe(1), { timeout: 7500 });

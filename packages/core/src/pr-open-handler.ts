@@ -94,6 +94,7 @@ export interface PullRequestOpenHandlerDependencies {
   readonly runWorkspaceGit: Pick<RunWorkspaceGitPort, 'getChangedFiles'>;
   readonly publicationGit?: PublicationGitPort;
   readonly requireVerification?: boolean;
+  readonly authorizeVerificationWrite?: (verificationStepId: string | undefined, publishSha: string) => Promise<boolean>;
   readonly repairPreparePush?: (intent: Parameters<import('./repair-lane.js').RepairLaneStore['preparePublication']>[1]) => Promise<boolean>;
   readonly repairRecordReceipt?: (receipt: PublicationPushReceipt, checkpoint: JsonValue) => Promise<void>;
   readonly repairTerminal?: (state: 'merged' | 'closed') => Promise<OrchestratedRunResult>;
@@ -561,6 +562,7 @@ export async function handlePullRequestOpen(
     let journal = guard.current.checkpointResult;
     const outcome = await runDraftOperation({ kind: 'promote', run, step: guard.current, binding: transport, git: guard.git,
       port: codeHostPort, head: candidate.publishSha, target: candidate.targetSha, pr, prior, content, authorize,
+      authorizeMutation: () => guard.verificationWriteAllowed(candidate),
       save: async operation => {
         const result = await commitResult(async () => ({ run, runStep: await deps.runSteps.updateCheckpoint({
           runId, tenant, runStepId: guard.stepId, expectedOpen: true, expectedCheckpoint: journal, checkpointResult: write(operation)
@@ -613,6 +615,7 @@ export async function handlePullRequestOpen(
       if ((await deps.runs.findLatestOpenRunStep?.({ runId, step: 'pr.open' }))?.id !== guard.stepId) return false;
       if (deps.requireVerification && (await guard.git.readTarget(guard.workspace) !== candidate.targetSha ||
           await guard.git.readCandidate(guard.workspace) !== candidate.publishSha)) return false;
+      if (!await guard.verificationWriteAllowed(candidate)) return false;
       if (!returning) return true;
       const facts = await codeHostPort.read({ target: binding.target, number: returning.number, credential });
       return expectedRemoteHead !== undefined && facts?.number === returning.number && facts.url === returning.url &&
@@ -705,6 +708,12 @@ export async function handlePullRequestOpen(
     }
     // Open PR found on provider but not yet persisted locally: reuse it.
     return commitOpened(() => persistPullRequest(deps, runId, run, providerExisting), false);
+  }
+
+  if (guard && candidate && (!await guard.verificationWriteAllowed(candidate) ||
+      await guard.git.readTarget(guard.workspace) !== candidate.targetSha ||
+      await guard.git.readCandidate(guard.workspace) !== candidate.publishSha)) {
+    return guard.stop('verification_executor_unavailable', 'verification_policy_changed', candidate, candidate.targetSha);
   }
 
   // 9. Create the PR via the code-host port.
@@ -948,17 +957,22 @@ function makePublicationGuard(
       ...(docsBinding.success ? { docsGateStepId: docsBinding.data.gateStepId } : {})
     }
   });
+  function verificationGuardMatches(candidate: NonNullable<ReturnType<typeof publicationAttestation>>) {
+    if (!deps.requireVerification) return true;
+    const receipt = steps.find(step => step.id === candidate.verificationStepId &&
+      step.runId === run.id && step.step === 'pr.verify' && step.endedAt !== null &&
+      step.occurrence.index < (finalize?.occurrence.index ?? -1));
+    const activity = verificationCheckpoint(receipt)?.activity;
+    return verificationSatisfied(activity) && activity?.placement === 'pr_finalization' &&
+      activity.repository === candidate.repository && activity.base === candidate.base && activity.branch === candidate.branch &&
+      activity.targetSha === candidate.targetSha && activity.candidateSha === candidate.reviewedSha;
+  }
   return {
     stepId: current.id, current, finalize, workspace, git, stop,
-    verificationMatches(candidate: NonNullable<ReturnType<typeof publicationAttestation>>) {
-      if (!deps.requireVerification) return true;
-      const receipt = steps.find(step => step.id === candidate.verificationStepId &&
-        step.runId === run.id && step.step === 'pr.verify' && step.endedAt !== null &&
-        step.occurrence.index < (finalize?.occurrence.index ?? -1));
-      const activity = verificationCheckpoint(receipt)?.activity;
-      return verificationSatisfied(activity) && activity?.placement === 'pr_finalization' &&
-        activity.repository === candidate.repository && activity.base === candidate.base && activity.branch === candidate.branch &&
-        activity.targetSha === candidate.targetSha && activity.candidateSha === candidate.reviewedSha;
+    verificationMatches: verificationGuardMatches,
+    async verificationWriteAllowed(candidate: NonNullable<ReturnType<typeof publicationAttestation>>) {
+      return !deps.authorizeVerificationWrite ||
+        (verificationGuardMatches(candidate) && await deps.authorizeVerificationWrite(candidate.verificationStepId, candidate.publishSha));
     },
     async recordPush(receipt: PublicationPushReceipt, priorPublication?: PriorPublication) {
       // A cancellation may have closed this occurrence during the push.

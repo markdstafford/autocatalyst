@@ -62,8 +62,9 @@ nativeTest('renders the retained diagnostic before the native verification tail'
   try {
     const input = await fixture(root, 'run');
     const filler = 'repeated output\n';
+    // Keep the fixture ordered within one pipe so the diagnostic precedes the filler.
     const command = "printf 'AssertionError: startup failed\\nTOKEN=secret-value\\n' >&2; i=0; " +
-      "while [ $i -lt 1300 ]; do printf 'repeated output\\n'; i=$((i+1)); done; exit 4";
+      "while [ $i -lt 1300 ]; do printf 'repeated output\\n'; i=$((i+1)); done >&2; exit 4";
     const result = await executor.execute({ ...input, signal: new AbortController().signal, authorize: async () => true,
       declaration: projectVerificationSchema.parse([{ name: 'Repair test', command }]) });
     const phase = result.phases[0]!;

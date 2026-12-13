@@ -47,3 +47,47 @@ it('distinguishes unavailable pause verification from a failed phase and a valid
   view.rerender(show(activity('skipped')));
   expect(screen.getByText('Not run — no project verification declared')).toBeDefined();
 });
+
+it.each([
+  ['after_build', 'Blocked', 'guest_platform_not_explicit', 'does not declare a platform'],
+  ['after_build', 'Blocked', 'guest_platform_incompatible', 'requires macOS'],
+  ['build_pause', 'Unavailable', 'guest_platform_not_explicit', 'does not declare a platform'],
+  ['build_pause', 'Unavailable', 'guest_platform_incompatible', 'requires macOS']
+] as const)('names the first mismatch for %s: %s (%s)', (placement, headline, code, mismatch) => {
+  const step = attempt(placement === 'build_pause' ? 'implementation.build' : 'implementation.verify', 0, 0, 1);
+  render(<VerificationEvidence step={{ ...step, systemActivity: [{
+    kind: 'project_verification', key: step.id, placement, timestamp: at(1), outcome: 'blocked',
+    reason: 'verification_platform_mismatch', noLaunch: { code, commandIndex: 1, name: 'API tests' },
+    phases: [
+      { commandIndex: 0, name: 'Compatible first entry', phase: 'check', status: 'not_run' },
+      { commandIndex: 1, name: 'API tests', phase: 'check', status: 'not_run' },
+      { commandIndex: 2, name: 'Later offender', phase: 'check', status: 'not_run' }
+    ]
+  }] }} />);
+  expect(screen.getByText(headline, { exact: true })).toBeDefined();
+  expect(screen.getByText(new RegExp('Platform mismatch: ‘API tests’ ' + mismatch, 'u'))).toBeDefined();
+  expect(screen.queryByText('Not run — no project verification declared')).toBeNull();
+  expect(screen.queryByText(/enable.*fallback/u)).toBeNull();
+});
+
+it('keeps executor selection, guest execution, and historical reuse distinct', () => {
+  const step = attempt('implementation.verify', 0, 0, 1);
+  const selected: VerificationActivity = {
+    kind: 'project_verification', key: step.id, placement: 'after_build', timestamp: at(1), outcome: 'running',
+    executor: {
+      kind: 'local_ubuntu_vm', platform: 'linux', architecture: 'arm64', hostPlatform: 'darwin',
+      qualificationId: 'qualified-ubuntu', imageDigest: 'a'.repeat(64), policyDigest: 'b'.repeat(64),
+      qualificationDigest: 'c'.repeat(64), stagedInputDigests: []
+    }
+  };
+  const show = (evidence: VerificationActivity) => <VerificationEvidence step={{ ...step, systemActivity: [evidence] }} />;
+  const view = render(show(selected));
+  expect(screen.getByText('Selected: Ubuntu VM · Linux arm64 · local macOS host')).toBeDefined();
+  view.rerender(show({ ...selected, executionMode: 'local_ubuntu_vm', outcome: 'passed', executorCleanup: 'vm_stopped' }));
+  expect(screen.getByText('Ubuntu VM · Linux arm64 · local macOS host')).toBeDefined();
+  expect(screen.getByText('VM teardown verified by the host.')).toBeDefined();
+  const { executor: _executor, ...history } = selected;
+  view.rerender(show({ ...history, executionMode: 'reused', outcome: 'reused', reusedFromStepId: 'previous' }));
+  expect(screen.getByRole('link', { name: 'Original verification in Activity' }).getAttribute('href')).toBe('#verification-previous');
+  expect(screen.queryByText(/Ubuntu VM/u)).toBeNull();
+});
