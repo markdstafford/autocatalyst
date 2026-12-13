@@ -53,6 +53,10 @@ Last updated: 2026-12-12 (Normal build implementer conversation rotation, #251).
 - `tools/verify-agent-sandbox.mjs` calls native launchers directly in a disposable environment
   and records the exact command's tool output. It does not use service dispatch or add entries
   to the verification set. See [the macOS verification checklist](project-agent-sandbox.md).
+- `packages/core/src/implementation-build-context.ts` renders the builder test-prerequisite guidance.
+  The `implementation.build` cases under `production reviewed Codex reuse` in
+  `apps/control-plane/src/integration.spec.ts` assert it on the scripted provider's initial, fresh,
+  and retained prompts. The same suite's `spec.author` cases do not receive build guidance.
 
 ## Documentation compaction, review, and opt-in enrollment (#219–220)
 
