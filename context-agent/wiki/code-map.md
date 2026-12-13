@@ -283,6 +283,10 @@ Last updated: 2026-12-12 (Normal build implementer conversation rotation, #251).
   interrupted without replay. `control-plane-service.ts` projects Activity and reuses scoped logs;
   `use-run-detail.ts` follows the exact source beside the question. This placement is never a gate
   and does not change builder-shell sandbox settings (direct loopback is #263).
+  Guidance replies to these linked pauses must carry the open pause's ID, not the build
+  producer's ID. The two-guidance-reply fixture in `apps/control-plane/src/integration.spec.ts`
+  has no workspace binding: it expects blocked Activity on each producer and checks that the
+  producer link survives the reply.
 
 - `packages/core/src/run-verification.ts` defines system placements, pins, activity, typed handoffs, and the execution port. `orchestrator.ts` runs the guarded slots and binds the implementation gate and PR attestation to their verification occurrence.
 - `apps/control-plane/src/publication-git.ts` shares pinned local integration with publication. `native-verification.ts` packs once per occurrence, prepares separately imported detached checkouts, and owns scoped raw logs. `verification-lease.ts` gates Git and native process-group launch on a host-side ownership record, reclaims proven-dead owners, and retains ambiguous holds for inspection. Shutdown drains active system operations before closing persistence.

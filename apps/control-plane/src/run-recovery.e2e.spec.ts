@@ -244,7 +244,12 @@ describe('run recovery (production server wiring)', () => {
       const escalated = await repos.feedback.listByRun(runId);
       expect(escalated.map(item => item.status)).toEqual(['open', 'open']);
 
-      expect((await request('replies', { kind: 'guidance', body: 'Add the input guard.' })).statusCode).toBe(200);
+      const pause = (await repos.runSteps.listByRun(runId))
+        .find(step => step.step === 'implementation.awaiting_input' && step.endedAt === null);
+      expect(pause).toBeDefined();
+      expect((await request('replies', {
+        kind: 'guidance', pauseStepId: pause!.id, body: 'Add the input guard.'
+      })).statusCode).toBe(200);
       await vi.waitFor(async () => expect(await repos.runs.findById(runId)).toMatchObject({
         currentStep: 'failed', failureReason: 'reviewer_feedback_settlement_failed'
       }), { timeout: 7000 });
