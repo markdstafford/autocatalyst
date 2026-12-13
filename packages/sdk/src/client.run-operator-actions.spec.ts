@@ -34,3 +34,16 @@ it('serializes archive mode alongside list filters', async () => {
   const url = new URL(String(fetch.mock.calls[0]?.[0]));
   expect(Object.fromEntries(url.searchParams)).toEqual({ archived: 'only', status: 'failed,canceled', limit: '2' });
 });
+
+it('sends the explicit retained-head reference and exposes the typed 409 refusal', async () => {
+  const request = { mode: 'resume' as const, candidateRecovery: { failedStepId: 'failed_1', candidateSha: 'a'.repeat(40) } };
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json({
+    error: { code: 'conflict', message: 'The target changed.', details: { code: 'target_changed' } }
+  }, { status: 409 }));
+  const client = createControlPlaneClient({ baseUrl: 'https://api.test', bearerToken: 'token', fetch });
+  await expect(client.recoverRun(run.id, request)).rejects.toMatchObject({
+    status: 409, candidateRefusal: { code: 'target_changed' }
+  });
+  expect(String(fetch.mock.calls[0]?.[0])).toBe(`https://api.test/v1/runs/${run.id}/recover`);
+  expect(fetch.mock.calls[0]?.[1]?.body).toBe(JSON.stringify(request));
+});

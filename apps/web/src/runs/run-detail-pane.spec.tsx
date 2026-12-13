@@ -2,6 +2,7 @@
  * RunDetailPane tests: the complementary region, the header, the four-tab model with
  * kept selection, the Summary facts, the empty states, and the no-run / run-gone states.
  */
+import { ControlPlaneClientError } from '@autocatalyst/sdk';
 import type { Session } from '@autocatalyst/api-contract';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -170,4 +171,36 @@ describe('RunDetailPane', () => {
       unmount();
     }
   });
+});
+
+it('requires explicit reviewed-head confirmation and keeps finding reasons after a refusal', async () => {
+  const user = userEvent.setup();
+  const run = { ...makeRun({ id: 'run-1' }), currentStep: 'implementation.awaiting_input' };
+  const { scripted } = renderPane(run);
+  const pause = attempt('implementation.awaiting_input', 2, 2, null);
+  scripted.setSteps([{
+    ...pause,
+    checkpointResult: { pause: { kind: 'convergence_escalation', question: 'How should the build proceed?' } },
+    candidateAction: { kind: 'accept_candidate', branch: 'feature/example', candidateSha: 'a'.repeat(40), buildReviewedSha: 'a'.repeat(40),
+      buildReviewStepId: 'build', buildReviewRound: 1, proofKind: 'direct', eligibleFindingIds: ['blocker', 'warning'],
+      requiredFindingIds: ['blocker'], nonWaivableBlockingFindingIds: [] }
+  }]);
+  scripted.setReplyError(new ControlPlaneClientError(409, { error: {
+    code: 'conflict', message: 'The retained branch changed.', details: { code: 'candidate_changed' }
+  } }));
+  const submit = await screen.findByRole('button', { name: 'Accept reviewed candidate and verify' });
+  const blocker = screen.getByRole('checkbox', { name: /accept without a fix: blocker/i });
+  expect((blocker as HTMLInputElement).checked).toBe(false);
+  expect(screen.getByRole('button', { name: 'Send guidance' })).toBeDefined();
+  expect((submit as HTMLButtonElement).disabled).toBe(true);
+  await user.click(blocker);
+  const reason = screen.getByRole('textbox', { name: 'Reason for blocker' });
+  await user.type(reason, 'Reason for accepting');
+  await user.click(screen.getByRole('checkbox', { name: 'Confirm this exact retained head' }));
+  await user.click(submit);
+  expect(scripted.replyCalls).toEqual([{ kind: 'accept_candidate', pauseStepId: pause.id, candidateSha: 'a'.repeat(40),
+    acceptedFindings: [{ feedbackId: 'blocker', reason: 'Reason for accepting' }] }]);
+  expect((await screen.findByRole('alert')).textContent).toContain('The retained branch changed.');
+  expect((reason as HTMLTextAreaElement).value).toBe('Reason for accepting');
+  expect((submit as HTMLButtonElement).disabled).toBe(true);
 });

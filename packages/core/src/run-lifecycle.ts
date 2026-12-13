@@ -66,6 +66,8 @@ export interface ApplyRunDirectiveInput {
   readonly destinationCheckpointResult?: JsonValue;
   readonly reason?: string;
   readonly refreshPublication?: true;
+  readonly candidateAcceptance?: import('./domain-repositories.js').ExactCandidateAcceptance;
+  readonly exactPrAttachment?: import('./domain-repositories.js').ExactPrAttachment;
   readonly openDraft?: true;
   readonly draftPullRequest?: DraftPullRequestTransition;
   readonly expectedDraftReview?: DraftReview;
@@ -154,7 +156,10 @@ export async function applyRunDirective(input: ApplyRunDirectiveInput): Promise<
   const workflow = await requireRunWorkflow({ kind: 'existing_run', run: existing },
     input.workflowResolver ?? createPinnedRunWorkflowResolver(input.runs, false));
   const transition: TransitionResult =
-    input.openDraft && existing.currentStep === 'implementation.build' && input.directive === 'advance'
+    input.candidateAcceptance && existing.currentStep === 'implementation.awaiting_input' && input.directive === 'advance' &&
+      workflow.steps.includes('implementation.integrate')
+      ? { ok: true, workflowId: workflow.id, from: 'implementation.awaiting_input', directive: 'advance', to: 'implementation.integrate' }
+      : input.openDraft && existing.currentStep === 'implementation.build' && input.directive === 'advance'
       ? { ok: true, workflowId: workflow.id, from: existing.currentStep, directive: 'advance', to: 'implementation.draft_open' }
       : input.refreshDraftReview && input.directive === 'revise' && (existing.currentStep === 'implementation.human_review' || existing.currentStep === 'pr.finalize')
       ? { ok: true, workflowId: workflow.id, from: existing.currentStep, directive: 'revise', to: 'implementation.integrate' }
@@ -186,6 +191,8 @@ export async function applyRunDirective(input: ApplyRunDirectiveInput): Promise<
         : sourceRunStep !== null ? { sourceRunStepId: sourceRunStep.id } : {}),
       ...(input.docsTransition === undefined ? {} : { docsTransition: input.docsTransition }),
       ...(input.testingGuideDecision !== undefined ? { testingGuideDecision: input.testingGuideDecision } : {}),
+      ...(input.candidateAcceptance ? { candidateAcceptance: input.candidateAcceptance } : {}),
+      ...(input.exactPrAttachment ? { exactPrAttachment: input.exactPrAttachment } : {}),
       ...(input.expectedDraftReview ? { expectedDraftReview: input.expectedDraftReview } : {}),
       ...(input.draftPullRequest ? { draftPullRequest: input.draftPullRequest } : {}),
       ...(input.publicationProvenance !== undefined ? { publicationProvenance: input.publicationProvenance } : {}),

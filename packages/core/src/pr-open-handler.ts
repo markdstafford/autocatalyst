@@ -1,4 +1,6 @@
-import { verificationCheckpoint, verificationSatisfied } from './run-verification.js';
+import { ExactCandidateDecisionConflictError } from './domain-repositories.js';
+import { candidateFields, completeExactPrObservation, exactCandidate } from './exact-candidate.js';
+import { priorOccurrence, verificationCheckpoint, verificationSatisfied } from './run-verification.js';
 import { docsPublicationSchema } from './docs-review.js';
 import { randomUUID } from 'node:crypto';
 import { checkpointFields, draftReview, latestDraftOperation, runDraftOperation } from './early-draft.js';
@@ -22,6 +24,7 @@ import type { RunEventPublisher } from './run-events.js';
 import { buildPullRequestContent, LEGACY_TEXT_PLACEHOLDER_PATTERN } from './pr-content.js';
 import {
   mergeChangedFiles,
+  readStoredBuildSummary,
   requireCumulativeImplementationSummary,
   summarizeChangedPaths,
   type CumulativeImplementationSummary
@@ -84,6 +87,7 @@ export interface PullRequestOpenHandlerDependencies {
   readonly runSteps: RunStepRepository;
   readonly runWorkspaceMetadata: RunWorkspaceMetadataRepository;
   readonly codeHosts: CodeHostRegistry;
+  readonly checkExactPins?: (head: string, pushed?: true) => Promise<import('@autocatalyst/api-contract').CandidateRefusalCode | undefined>;
   readonly resolveCredential: ResolveCodeHostCredential;
   readonly events: RunEventPublisher;
   readonly withResultCommit?: (
@@ -376,7 +380,7 @@ export async function handlePullRequestOpen(
         checkpointFields(step.checkpointResult)['draftOperation'] !== undefined))) {
     return deps.applyDirective({ runId, tenant, directive: 'fail', origin: 'system', reason: 'draft_binding_changed' });
   }
-  const finalizeStep = [...runSteps]
+  let finalizeStep = [...runSteps]
     .sort((a, b) => b.occurrence.index - a.occurrence.index)
     .find((s) => s.step === 'pr.finalize');
   const ordinaryWorkspace = deps.publicationGit !== undefined
@@ -391,6 +395,79 @@ export async function handlePullRequestOpen(
     : undefined;
   const liveOpen = runSteps.find(step => step.step === 'pr.open' && step.endedAt === null);
   const openCheckpoint = liveOpen?.checkpointResult as { kind?: string; docsPublication?: unknown } | null;
+  const exact = exactCandidate(liveOpen, run);
+  if (exact && liveOpen) finalizeStep = priorOccurrence(runSteps, liveOpen);
+  let openJournal: JsonValue | null = liveOpen?.checkpointResult ?? null;
+  const journal = async (fields: Record<string, JsonValue>) => {
+    if (!liveOpen) return;
+    const result = await commitResult(async () => ({ run, runStep: await deps.runSteps.updateCheckpoint({
+      runId, tenant, runStepId: liveOpen.id, expectedOpen: true, expectedCheckpoint: openJournal,
+      checkpointResult: { ...candidateFields(openJournal), ...fields }
+    }) }));
+    openJournal = result.runStep.checkpointResult;
+  };
+  const exactStop = (code: string) => deps.applyDirective({
+    runId, tenant, ...(liveOpen ? { expectedStepId: liveOpen.id } : {}), directive: 'fail', origin: 'system', reason: code,
+    checkpointResult: { ...candidateFields(openJournal), kind: 'exact_candidate_stop', code }
+  });
+  const lookup = () => codeHostPort.findByBranch({
+    target: binding.target, headBranch: branch, baseBranch: binding.baseBranch, credential, unique: true
+  });
+  if (exact) {
+    const attestation = workspace && publicationAttestation(finalizeStep, workspace);
+    const verified = runSteps.find(row => row.id === attestation?.verificationStepId);
+    const receipt = verificationCheckpoint(verified)?.activity;
+    if (existingPullRequest || candidateFields(openJournal)['publicationEffectPending'] ||
+        candidateFields(openJournal)['receipt']) return exactStop('publication_unproved');
+    if (!guard || !attestation || !deps.checkExactPins || finalizeStep?.step !== 'pr.finalize' ||
+        !verified || !finalizeStep || priorOccurrence(runSteps, finalizeStep)?.id !== verified.id ||
+        !guard.verificationMatches(attestation) || receipt?.outcome === 'reused' ||
+        attestation.reviewedSha !== exact.currentSha || attestation.targetSha !== exact.targetSha ||
+        attestation.originalFreezeStepId !== exact.originalFreezeStepId) return exactStop('candidate_unproved');
+    if (exact.prPin && attestation.publishSha !== exact.candidateSha) return exactStop('pr_binding_changed');
+    const refusal = await deps.checkExactPins(attestation.publishSha);
+    if (refusal) return exactStop(refusal);
+    await journal({ publicationReadOnly: true });
+    if (exact.prPin) {
+      const pin = exact.prPin;
+      let observed: CodeHostPullRequestFacts | null;
+      try { observed = await codeHostPort.read({ target: binding.target, credential, number: pin.number }); }
+      catch { return exactStop('publication_unproved'); }
+      if (observed && !completeExactPrObservation(observed)) return exactStop('publication_unproved');
+      if (!observed || observed.number !== pin.number || observed.url.toLowerCase() !== pin.url.toLowerCase() ||
+          observed.draft !== false || !matchesPublication(observed, guard.workspace, exact.candidateSha, 'github')) {
+        return exactStop('pr_binding_changed');
+      }
+      const writePolicy = await guard.verificationWriteAllowed(attestation);
+      const recheck = await deps.checkExactPins(attestation.publishSha);
+      if (recheck) return exactStop(recheck);
+      if (!writePolicy) return exactStop('verification_executor_unavailable');
+      try {
+        const attached = await commitResult(apply => apply({
+          runId, tenant, expectedStepId: guard.stepId, origin: 'system', directive: 'advance',
+          exactPrAttachment: { headSha: attestation.publishSha, expectedSourceCheckpoint: openJournal, facts: {
+            runId, tenant, owner: run.owner, provider: observed.provider, number: observed.number,
+            url: observed.url, branch: observed.branch, state: 'open'
+          } },
+          destinationCheckpointResult: { confirmedHeadSha: attestation.publishSha },
+          checkpointResult: { kind: 'exact_pr_attachment', version: 1,
+            exactCandidate: { ...exact, attached: true }, verificationStepId: verified.id,
+            finalizationStepId: finalizeStep.id, repository: guard.workspace.repository, base: guard.workspace.base,
+            targetSha: attestation.targetSha, headSha: attestation.publishSha,
+            provider: observed.provider, number: observed.number, url: observed.url }
+        }));
+        await emitPullRequestOpenedEvent(deps, run.id, run.tenant, observed);
+        return attached;
+      } catch (error) {
+        let cause: unknown = error;
+        while (cause instanceof Error) {
+          if (cause instanceof ExactCandidateDecisionConflictError) return exactStop(cause.details.code);
+          cause = cause.cause;
+        }
+        throw error;
+      }
+    }
+  }
   const docsBinding = docsPublicationSchema.safeParse((openCheckpoint?.kind === 'publication_pushed' || openCheckpoint?.kind === 'draft_publication')
     ? openCheckpoint.docsPublication : openCheckpoint);
   const returning = docsBinding.success ? docsBinding.data.pr : undefined;
@@ -421,16 +498,26 @@ export async function handlePullRequestOpen(
       });
     }
     const candidate = publicationAttestation(finalizeStep, guard.workspace);
+    if (!exact && deps.requireVerification && !returning && existingPullRequest === null && candidate && guard.verificationMatches(candidate) &&
+        !run.earlyDraftPullRequest && !candidateFields(openJournal)['publicationEffectPending'] &&
+        !candidateFields(openJournal)['receipt'] && !publicationEpoch(runSteps).sourcePushed) {
+      await journal({ publicationReadOnly: true });
+    }
     // A provider-side create can be recovered independently of target drift, but only with an exact receipt.
     const targetSha = await guard.git.readTarget(guard.workspace);
     let prior: CodeHostPullRequestFacts | null;
     try {
       prior = existingPullRequest === null
-      ? await codeHostPort.findByBranch({ target: binding.target, headBranch: branch, baseBranch: binding.baseBranch, credential })
+      ? await (exact ? lookup() : codeHostPort.findByBranch({ target: binding.target, headBranch: branch, baseBranch: binding.baseBranch, credential }))
       : await codeHostPort.read({ target: binding.target, number: existingPullRequest.number, credential });
     } catch (cause) {
+      if (exact) return exactStop('publication_unproved');
       if (targetSha === null) return guard.stop('pr_target_verification_failed', 'target_unavailable', candidate, null);
       throw cause;
+    }
+    if (exact && prior !== null) return exactStop('publication_unproved');
+    if (exact && (targetSha !== candidate?.targetSha || await guard.git.readCandidate(guard.workspace) !== candidate?.publishSha)) {
+      return exactStop(targetSha === null ? 'publication_unproved' : targetSha !== candidate?.targetSha ? 'target_changed' : 'candidate_changed');
     }
     if (returning) {
       if (existingPullRequest?.id !== returning.id || existingPullRequest.tenant !== run.tenant ||
@@ -483,8 +570,9 @@ export async function handlePullRequestOpen(
     );
   }
 
-  let cumulativeSummary: CumulativeImplementationSummary | null = null;
-  for (const step of [...runSteps].reverse()) {
+  const exactBuild = exact && runSteps.find(row => row.id === exact.buildReviewStepId);
+  let cumulativeSummary: CumulativeImplementationSummary | null = exactBuild ? readStoredBuildSummary(exactBuild) ?? null : null;
+  for (const step of exact ? [] : [...runSteps].reverse()) {
     if (step.step === 'implementation.build') {
       const candidate = extractCumulativeSummary(step.checkpointResult);
       if (candidate !== null) {
@@ -611,7 +699,19 @@ export async function handlePullRequestOpen(
       return guard.refresh(candidate, currentTarget);
     }
     if (!guard.verificationMatches(candidate)) return guard.refresh(candidate, currentTarget);
-    const pushed = await guard.git.pushCandidate(guard.workspace, candidate.publishSha, expectedRemoteHead, returning || deps.requireVerification ? async () => {
+    if (exact) {
+      const refusal = await deps.checkExactPins?.(candidate.publishSha);
+      if (refusal) return exactStop(refusal);
+    }
+    if (!returning && existingPullRequest === null && deps.requireVerification) await journal({ publicationEffectPending: true });
+    let exactEffectRefusal: string | undefined;
+    const pushed = await guard.git.pushCandidate(guard.workspace, candidate.publishSha, exact ? null : expectedRemoteHead, returning || deps.requireVerification || exact ? async () => {
+      if (exact) {
+        exactEffectRefusal = await deps.checkExactPins?.(candidate.publishSha);
+        if (exactEffectRefusal) return false;
+        const absent = await lookup().then(value => value === null, () => false);
+        if (!absent) { exactEffectRefusal = 'publication_unproved'; return false; }
+      }
       if ((await deps.runs.findLatestOpenRunStep?.({ runId, step: 'pr.open' }))?.id !== guard.stepId) return false;
       if (deps.requireVerification && (await guard.git.readTarget(guard.workspace) !== candidate.targetSha ||
           await guard.git.readCandidate(guard.workspace) !== candidate.publishSha)) return false;
@@ -621,6 +721,7 @@ export async function handlePullRequestOpen(
       return expectedRemoteHead !== undefined && facts?.number === returning.number && facts.url === returning.url &&
         matchesPublication(facts, guard.workspace, expectedRemoteHead, binding.target.provider);
     } : undefined);
+    if (exactEffectRefusal) return exactStop(exactEffectRefusal);
     let receipt = findPublicationReceipt(runSteps, runId, guard.workspace, candidate.publishSha);
     if (pushed === 'pushed') {
       receipt = {
@@ -630,15 +731,24 @@ export async function handlePullRequestOpen(
       await guard.recordPush(receipt);
     }
     if (pushed === 'unverified' || receipt === null) {
+      if (exact) {
+        const refusal = await deps.checkExactPins?.(candidate.publishSha);
+        return exactStop(refusal ?? 'publication_unproved');
+      }
       return guard.stop('pr_publication_push_unverified', 'push_unverified', candidate, currentTarget, receipt);
     }
     const targetAfterPush = await guard.git.readTarget(guard.workspace);
-    if (targetAfterPush === null) return guard.stop('pr_target_verification_failed', 'target_unavailable', candidate, null, receipt);
-    if (targetAfterPush !== candidate.targetSha || await guard.git.readCandidate(guard.workspace) !== candidate.publishSha) {
-      return guard.refresh(candidate, targetAfterPush, receipt);
-    }
-    if (await guard.git.readSource(guard.workspace) !== candidate.publishSha) {
-      return guard.stop('pr_publication_push_unverified', 'push_unverified', candidate, targetAfterPush, receipt);
+    if (exact) {
+      const refusal = await deps.checkExactPins?.(candidate.publishSha, true);
+      if (refusal) return exactStop(refusal);
+    } else {
+      if (targetAfterPush === null) return guard.stop('pr_target_verification_failed', 'target_unavailable', candidate, null, receipt);
+      if (targetAfterPush !== candidate.targetSha || await guard.git.readCandidate(guard.workspace) !== candidate.publishSha) {
+        return guard.refresh(candidate, targetAfterPush, receipt);
+      }
+      if (await guard.git.readSource(guard.workspace) !== candidate.publishSha) {
+        return guard.stop('pr_publication_push_unverified', 'push_unverified', candidate, targetAfterPush, receipt);
+      }
     }
 
     if (returning) {
@@ -653,6 +763,13 @@ export async function handlePullRequestOpen(
     if (deps.requireVerification && (await deps.runs.findLatestOpenRunStep?.({ runId, step: 'pr.open' }))?.id !== guard.stepId) {
       throw new PullRequestOpenHandlerError('invalid_step', 'Publication occurrence changed.');
     }
+    if (exact) {
+      const absent = await lookup().then(value => value === null, () => false);
+      if (!absent) return exactStop('publication_unproved');
+      const refusal = await deps.checkExactPins?.(candidate.publishSha, true);
+      if (refusal) return exactStop(refusal);
+      if (!await guard.verificationWriteAllowed(candidate)) return exactStop('verification_executor_unavailable');
+    }
     let facts: CodeHostPullRequestFacts | null;
     try {
       facts = await codeHostPort.create({
@@ -660,6 +777,9 @@ export async function handlePullRequestOpen(
         baseBranch: binding.baseBranch, content, credential, branchAlreadyPushed: true
       });
     } catch (error) {
+      // A newly observed PR is not an attachment after a no-PR admission.
+      // Leave the durable push receipt to ordinary receipt-backed recovery.
+      if (exact) return exactStop('publication_unproved');
       facts = await codeHostPort.findByBranch({ target: binding.target, headBranch: branch, baseBranch: binding.baseBranch, credential }).catch(() => null);
       if (facts === null) throw error;
     }
@@ -925,7 +1045,7 @@ function makePublicationGuard(
   if (current === undefined) throw new PullRequestOpenHandlerError('invalid_step', 'Missing current publication occurrence.');
   const checkpoint = current.checkpointResult as { kind?: string; docsPublication?: unknown; repair?: JsonValue; verificationStepId?: string } | null;
   const docsBinding = docsPublicationSchema.safeParse((checkpoint?.kind === 'publication_pushed' || checkpoint?.kind === 'draft_publication') ? checkpoint.docsPublication : checkpoint);
-  const finalize = [...steps].filter(step => step.step === 'pr.finalize' && step.endedAt !== null && step.occurrence.index < current.occurrence.index)
+  const finalize = exactCandidate(current, run) ? priorOccurrence(steps, current) : [...steps].filter(step => step.step === 'pr.finalize' && step.endedAt !== null && step.occurrence.index < current.occurrence.index)
     .sort((a, b) => b.occurrence.index - a.occurrence.index)[0];
   const finalizationEvidence = finalize?.checkpointResult as { kind?: string; refreshSourceSha?: string } | null;
   const epoch = publicationEpoch(steps);
@@ -976,7 +1096,9 @@ function makePublicationGuard(
     },
     async recordPush(receipt: PublicationPushReceipt, priorPublication?: PriorPublication) {
       // A cancellation may have closed this occurrence during the push.
+      const proof = exactCandidate(current, run);
       const payload = { kind: 'publication_pushed', receipt,
+        ...(proof ? { exactCandidate: proof, publicationEffectPending: true } : {}),
         ...(checkpoint?.repair ? { repair: checkpoint.repair } : {}),
         ...(checkpoint?.verificationStepId ? { verificationStepId: checkpoint.verificationStepId } : {}),
         ...(priorPublication !== undefined ? { priorPublication } : {}),

@@ -247,3 +247,13 @@ describe('freezeRunSpecForPullRequest', () => {
     });
   });
 });
+
+it('refuses a replay that would require another spec write or commit', async () => {
+  const { deps, writtenContents, commitCalls, updatedStatuses } = makeDeps();
+  await expect(freezeRunSpecForPullRequest(makeInput({ requireIdempotent: true }), deps)).rejects.toMatchObject({
+    code: 'spec_freeze_failed'
+  });
+  expect(writtenContents).toEqual([]);
+  expect(commitCalls).toEqual([]);
+  expect(updatedStatuses).toEqual([]);
+});

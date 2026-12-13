@@ -128,7 +128,7 @@ export function RunsPage(): ReactNode {
     return () => setDetailActionState({});
   }, [setDetailActionState, selectedRun, implementationDecision]);
   const actions = useRunActions({
-    client, list: state, selectedRun, selectedSteps: detail.actionSteps, startRunOpen,
+    client, list: state, selectedRun, selectedSteps: detail.actionSteps, startRunOpen, candidateBusy: detail.candidateBusy === true,
     revealPane: revealDetailPane, refreshDetail: detail.reloadSpec,
     fallbackFocus: () => mainRef.current?.querySelector<HTMLElement>('[data-run-id][aria-selected="true"]') ?? mainRef.current
   });
@@ -209,6 +209,7 @@ export function RunsPage(): ReactNode {
           />
           <div className="shrink-0" style={{ width: `${sidePaneWidthPx}px` }}>
             <RunDetailPane
+              operatorActionPending={actions.selectedPending}
               run={selectedRun}
               detail={detail}
               runActions={selectedRun === undefined ? null : <RunActionsMenu run={selectedRun} actions={actions} />}

@@ -1,3 +1,4 @@
+import { ExactCandidateDecisionConflictError } from '@autocatalyst/core';
 import { docsGateSchema, docsProducerSchema, docsPublicationSchema, type DocDiffProposal, type DocsGitOperation,
   type DocsOperationInput, type DocsScope, type DocsStore, type DocsTransition } from '@autocatalyst/core';
 import { docsActivitySchema, type DocsActivity, type DocsReviewReference } from '@autocatalyst/api-contract';
@@ -971,6 +972,44 @@ export class DrizzleRunRepository implements RunRepository {
         throw new RunTransitionConflictError('source_occurrence_mismatch');
       }
 
+      if (input.candidateAcceptance) {
+        const { compare, feedback: snapshot, selected, actor } = input.candidateAcceptance;
+        checkExactCandidateCas(tx, existing, compare);
+        if (actor.kind !== 'human' || actor.tenantId !== existing.tenant ||
+            input.expectedStep !== 'implementation.awaiting_input' || input.currentStep !== 'implementation.integrate') {
+          throw new RunTransitionConflictError('source_occurrence_mismatch');
+        }
+        const live = tx.select().from(feedback).where(and(eq(feedback.runId, input.runId),
+          eq(feedback.tenant, existing.tenant), eq(feedback.target, 'implementation'))).all();
+        const expected = new Map(snapshot.map(item => [item.id, item]));
+        const matches = (row: typeof feedback.$inferSelect, item: Feedback) =>
+          row.status === item.status && row.title === item.title && row.body === item.body && row.updatedAt === item.updatedAt &&
+          JSON.stringify(parseJsonValue(feedbackThreadSchema, row.threadJson)) === JSON.stringify(item.thread) &&
+          JSON.stringify(parseNullableJsonValue(feedbackAnchorSchema, row.anchorJson)) === JSON.stringify(item.anchor ?? null);
+        const changed = () => new ExactCandidateDecisionConflictError({ code: 'feedback_changed' });
+        if (selected.some(({ feedbackId }) => {
+          const row = live.find(item => item.id === feedbackId);
+          const item = expected.get(feedbackId);
+          return !row || !item || !matches(row, item);
+        })) throw changed();
+        const newBlockers = live.filter(row => !expected.has(row.id) && (row.status === 'open' || row.status === 'addressed'));
+        if (newBlockers.length) throw new ExactCandidateDecisionConflictError({
+          code: 'feedback_gate_blocked', blockingFeedbackIds: newBlockers.map(row => row.id)
+        });
+        if (live.length !== expected.size || live.some(row => {
+          const item = expected.get(row.id);
+          return !item || !matches(row, item);
+        })) throw changed();
+        for (const item of selected) {
+          const row = live.find(row => row.id === item.feedbackId && row.status === 'open');
+          if (!row) throw changed();
+          const thread = parseJsonValue(feedbackThreadSchema, row.threadJson);
+          if (thread[0]?.author.kind !== 'model') throw changed();
+          thread.push({ id: randomUUID(), author: actor, body: item.reason, createdAt: input.runStep.startedAt });
+          tx.update(feedback).set({ status: 'wont_fix', threadJson: stringifyJsonValue(feedbackThreadSchema, thread),
+            updatedAt: input.runStep.startedAt }).where(eq(feedback.id, row.id)).run();
+        }
+      }
       const docsScope = { runId: input.runId, tenant: existing.tenant };
       const pending = pendingDocs(tx, docsScope);
       if (pending?.id !== input.docsTransition?.operationId) throw new RunTransitionConflictError('source_occurrence_mismatch');
@@ -1040,6 +1079,23 @@ export class DrizzleRunRepository implements RunRepository {
           ...(checkpoint === undefined ? {} : { checkpointResultJson: stringifyJsonValue(jsonValueSchema, checkpoint) })
         }).where(eq(runSteps.id, source.id)).run();
       }
+      if (input.exactPrAttachment) {
+        const { headSha, expectedSourceCheckpoint } = input.exactPrAttachment;
+        const facts = createPullRequestInputSchema.parse(input.exactPrAttachment.facts);
+        if (input.expectedStep !== 'pr.open' || input.currentStep !== 'pr.human_review' ||
+            JSON.stringify(parseNullableJsonValue(jsonValueSchema, source?.checkpointResultJson ?? null)) !== JSON.stringify(expectedSourceCheckpoint) ||
+            facts.runId !== run.id || facts.tenant !== run.tenant || facts.state !== 'open' ||
+            !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(headSha) ||
+            tx.select({ id: pullRequests.id }).from(pullRequests).where(and(eq(pullRequests.tenant, run.tenant),
+              or(eq(pullRequests.runId, run.id), sql`lower(${pullRequests.url}) = lower(${facts.url})`))).get()) {
+          throw new ExactCandidateDecisionConflictError({ code: 'pr_binding_changed' });
+        }
+        tx.insert(pullRequests).values({
+          id: `pr_${randomUUID()}`, runId: run.id, tenant: run.tenant, ownerJson: stringifyJsonValue(nonModelPrincipalSchema, run.owner),
+          provider: facts.provider, number: facts.number, url: facts.url, branch: facts.branch, state: 'open',
+          publicationStage: 'ready', autocatalystHeadSha: headSha, createdAt: run.updatedAt, updatedAt: run.updatedAt
+        }).run();
+      }
       const draft = input.draftPullRequest;
       if (draft?.kind === 'create') {
         const facts = createPullRequestInputSchema.parse(draft.facts);
@@ -1089,10 +1145,13 @@ export class DrizzleRunRepository implements RunRepository {
     return this.#database.drizzle.transaction((tx) => {
       const existingRow = tx.select({ topicId: runs.topicId, archivedAt: runs.archivedAt }).from(runs).where(eq(runs.id, input.runId)).limit(1).all()[0];
       const topicId = existingRow?.topicId ?? '';
+      if (input.candidateCompare) {
+        checkExactCandidateCas(tx, tx.select().from(runs).where(eq(runs.id, input.runId)).get(), input.candidateCompare);
+      }
       if (input.expectedFailedOccurrenceId !== undefined) {
         const open = tx.select({ id: runSteps.id }).from(runSteps).where(and(
           eq(runSteps.runId, input.runId), eq(runSteps.step, 'failed'), isNull(runSteps.endedAt)
-        )).get();
+        )).orderBy(desc(sql<number>`json_extract(${runSteps.occurrenceJson}, '$.index')`)).get();
         if (open?.id !== input.expectedFailedOccurrenceId) throw new RunTransitionConflictError('source_occurrence_mismatch');
       }
       // Guarded update: only a failed terminal run may be reopened. The WHERE clause asserts
@@ -1140,6 +1199,23 @@ export class DrizzleRunRepository implements RunRepository {
     const row = rows[0];
     return row === undefined ? null : rowToRunStepEntity(row);
   }
+}
+
+function checkExactCandidateCas(tx: DrizzleDb | DrizzleTx,
+  run: typeof runs.$inferSelect | undefined, compare: import('@autocatalyst/core').ExactCandidateCas): void {
+  if (!run || run.tenant !== compare.tenant || run.archivedAt !== null ||
+      (compare.failureReason !== undefined && run.failureReason !== compare.failureReason) ||
+      tx.select({ id: pullRequests.id }).from(pullRequests).where(eq(pullRequests.runId, run.id)).get() ||
+      pendingDocs(tx, { runId: run.id, tenant: run.tenant })) {
+    throw new RunTransitionConflictError('source_occurrence_mismatch');
+  }
+  const rows = tx.select().from(runSteps).where(eq(runSteps.runId, run.id)).all();
+  const expected = new Map(compare.steps.map(item => [item.id, item]));
+  if (rows.length !== expected.size || rows.some(row => {
+    const item = expected.get(row.id);
+    return !item || item.endedAt !== row.endedAt ||
+      JSON.stringify(item.checkpointResult) !== JSON.stringify(parseNullableJsonValue(jsonValueSchema, row.checkpointResultJson));
+  })) throw new RunTransitionConflictError('source_occurrence_mismatch');
 }
 
 function rowToRunStepEntity(row: typeof runSteps.$inferSelect): RunStep {
@@ -1616,6 +1692,11 @@ export class DrizzlePullRequestRepository implements PullRequestRepository {
     const rows = this.#database.drizzle.select().from(pullRequests).where(eq(pullRequests.id, id)).limit(1).all();
     const row = rows[0];
     return row === undefined ? null : this.#rowToPullRequest(row);
+  }
+
+  async findCanonicalOwner(tenant: string, url: string): Promise<string | null> {
+    return this.#database.drizzle.select({ runId: pullRequests.runId }).from(pullRequests)
+      .where(and(eq(pullRequests.tenant, tenant), sql`lower(${pullRequests.url}) = lower(${url})`)).get()?.runId ?? null;
   }
 
   async findByRun(runId: string): Promise<PullRequest | null> {

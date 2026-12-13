@@ -70,6 +70,11 @@ export interface PublicationGitPort {
   workspaceHeld?(input: PublicationWorkspace): Promise<boolean>;
   validateResolution?(input: PublicationWorkspace, source: string, target: string): Promise<string | null>;
   isAncestor?(input: PublicationWorkspace, ancestor: string, candidate: string): Promise<boolean>;
+  /** Exact decisions distinguish absence from unavailable observations. */
+  observeExactRefs?(input: PublicationWorkspace): Promise<{ target: string; source: string | null } | null>;
+  inspectExactWorkspace?(input: PublicationWorkspace, options?: { readonly insideVerifier: true }): Promise<
+    { kind: 'clean'; sha: string } | { kind: 'workspace_dirty' | 'workspace_held' | 'workspace_unavailable' | 'candidate_changed' }>;
+  readBlob?(input: PublicationWorkspace, commit: string, path: string): Promise<string | null>;
   readTarget(input: PublicationWorkspace): Promise<string | null>;
   readSource(input: PublicationWorkspace): Promise<string | null>;
   checkRepairMerge?(input: PublicationWorkspace, owner: string, source: string, target: string): Promise<boolean>;
@@ -78,7 +83,7 @@ export interface PublicationGitPort {
   /** For an interrupted build only: validate repository, owned branch and idle Git, permitting edits. */
   readIdleHead?(input: PublicationWorkspace): Promise<string | null>;
   readTree?(input: PublicationWorkspace, commit: string): Promise<string | null>;
-  verifyFreeze(input: PublicationWorkspace, reviewedSha: string, freeze: SpecFreezeResult): Promise<boolean>;
+  verifyFreeze(input: PublicationWorkspace, reviewedSha: string, freeze: SpecFreezeResult, options?: { readonly objectOnly: true }): Promise<boolean>;
   sameTree(input: PublicationWorkspace, first: string, second: string): Promise<boolean>;
   pushCandidate(input: PublicationWorkspace, headSha: string, expectedOldHead?: string | null, authorize?: () => Promise<boolean>): Promise<'pushed' | 'already_present' | 'unverified'>;
 }
@@ -143,7 +148,9 @@ export const publicationAttestationSchema = z.object({
   publishSha: fullGitSha,
   verificationStepId: z.string().min(1).optional(),
   reviewedTree: fullGitSha.optional(),
-  reviewOccurrenceId: z.string().min(1).optional()
+  reviewOccurrenceId: z.string().min(1).optional(),
+  freeze: z.object({ version: z.literal(1), artifactPath: z.string().min(1), shippedAt: z.string().datetime() }).strict().optional(),
+  originalFreezeStepId: z.string().min(1).optional()
 }).strict();
 
 export const publicationPushReceiptSchema = z.object({

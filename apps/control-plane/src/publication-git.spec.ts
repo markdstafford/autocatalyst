@@ -1,3 +1,4 @@
+import Fastify from 'fastify';
 import { execFile } from 'node:child_process';
 import { appendFile, mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -6,7 +7,7 @@ import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import type { DraftReview, ExecutionContext, RunnerEvent } from '@autocatalyst/api-contract';
 import { RunnerProtocolError, writeScratchStepResultFile, type Runner } from '@autocatalyst/execution';
-import { CodeHostError, DefaultOrchestrator, InMemoryRunEventBus, RunDispatchQueue, applyRunDirective, createCodeHostRegistry,
+import { CodeHostError, DefaultControlPlaneService, DefaultOrchestrator, InMemoryRunEventBus, registerControlPlaneRoutes, renderSpecFreeze, RunDispatchQueue, applyRunDirective, createCodeHostRegistry,
   type CodeHostPort, type PullRequestContent, createConvergenceEngine, createPinnedRunWorkflowResolver, createExecutionRunUnitOfWork, createPrActivityReader, startRunLifecycle, type ModelRoutingResolver, type RunRoleWorkInput } from '@autocatalyst/core';
 import { asInternalSqliteDatabase, DrizzleConversationIngressRepository, DrizzleDocsStore, DrizzleRepairLaneRepository, DrizzleRepairRepository, createDrizzleDomainRepositories,
   createSqliteDatabase, migrateSqliteDatabase } from '@autocatalyst/persistence';
@@ -1801,3 +1802,475 @@ describe('shared repair workflow', () => {
     } finally { otherDatabase?.close(); database.close(); }
   }), 25_000);
 });
+
+describe('exact reviewed candidate through the normal flow', () => {
+  it.each([
+    'reviewed pause', 'verification stop', 'finalizer stop', 'direct attachment',
+    'frozen creation', 'frozen attachment', 'freeze cache failure', 'frozen stop remote drift',
+    'frozen attachment retry', 'direct attachment rollback', 'direct attachment changes during association',
+    'guidance race', 'ordinary Recover race', 'finalizer stop target drift', 'finalizer stop no checks'
+  ] as const)('%s', scenario => fixture(async f => {
+    const path = join(f.root, 'candidate.sqlite');
+    const db = createSqliteDatabase({ path });
+    const other = createSqliteDatabase({ path });
+    const app = Fastify();
+    try {
+      await migrateSqliteDatabase(db);
+      const repos = createDrizzleDomainRepositories(db);
+      const concurrent = createDrizzleDomainRepositories(other);
+      const owner = { kind: 'human' as const, tenantId: 'exact-tenant', id: 'maintainer' };
+      const workKind = scenario.startsWith('fro') || scenario.startsWith('freeze') ? 'enhancement' : 'chore';
+      const location = 'context-human/specs/enhancement-neutral.md';
+      if (workKind === 'enhancement') {
+        await mkdir(join(f.work, 'context-human/specs'), { recursive: true });
+        await f.commit(f.work, location, '---\ncreated: 2026-12-13\nlast_updated: 2026-12-13\nstatus: approved\nissue: 250\nspecced_by: autocatalyst\n---\n# Neutral\n\nPreserve this body.\n');
+      }
+      const project = await repos.projects.create({
+        owner, tenant: owner.tenantId, displayName: 'Exact fixture', repoUrl: `file://${f.remote}`,
+        hostRepository: { provider: 'github', owner: 'test', name: 'repo' }, workspaceRootOverride: null,
+        issueTrackerSetting: null, codeHostSetting: { provider: 'github', credentialRef: { id: 'test', purpose: 'code_host' } },
+        credentialRefs: [], allowUnsandboxedHostVerification: true,
+        ...(scenario === 'finalizer stop no checks' ? {} : { verification: [{ name: 'Tests', command: 'check-fixture' }] })
+      });
+      const conversation = await repos.conversations.create({ projectId: project.id, owner, tenant: owner.tenantId,
+        identity: 'exact', activeTopicId: null });
+      const topic = await repos.topics.create({ conversationId: conversation.id, owner, tenant: owner.tenantId, kind: 'main', title: 'Exact fixture' });
+      let tick = Date.parse('2026-12-13T12:00:00.000Z');
+      const clock = () => new Date(tick++).toISOString();
+      let state = await startRunLifecycle({ runs: repos.runs, run: { topicId: topic.id, owner, tenant: owner.tenantId, workKind }, clock });
+      const { branch } = f.input;
+      const runId = state.run.id;
+      const scope = { runId, tenant: owner.tenantId };
+      await repos.runWorkspaceMetadata.upsert({ runId, workspaceHandle: branch, workspaceRepoRoot: f.work, createdAt: clock() });
+      if (workKind === 'enhancement') {
+        await repos.artifacts.create({ ...scope, owner, kind: 'enhancement_spec', canonicalRecord: 'file',
+          location, cachedStatus: 'approved', publicationRefs: [] });
+      }
+      while (state.run.currentStep !== 'implementation.plan') {
+        state = await applyRunDirective({ runs: repos.runs, runId, directive: 'advance', clock });
+      }
+      let createCalls = 0;
+      let pushCalls = 0;
+      let ready = false;
+      let unavailable = false;
+      const facts = async () => ({
+        provider: 'github', number: 42, url: 'https://github.com/test/repo/pull/42', state: 'open' as const,
+        draft: false, branch, baseBranch: 'main', headRepository: 'test/repo', headSha: (await f.gitPort.readSource(f.input))!
+      });
+      let lookupBarrier: (() => Promise<void>) | undefined;
+      let numberedReadBarrier: (() => Promise<void>) | undefined;
+      const port: CodeHostPort = {
+        read: async () => {
+          const snapshot = await facts();
+          const block = numberedReadBarrier;
+          numberedReadBarrier = undefined;
+          await block?.();
+          return snapshot;
+        },
+        findByBranch: async () => {
+          const block = lookupBarrier;
+          lookupBarrier = undefined;
+          if (block) await block();
+          if (unavailable) throw new CodeHostError('provider_unavailable', 'Unavailable.');
+          return ready ? facts() : null;
+        },
+        create: async input => { expect(input.branchAlreadyPushed).toBe(true); createCalls++; return facts(); },
+        merge: async () => { throw new Error('Unauthorized merge'); },
+        update: async () => { throw new Error('Unauthorized update'); }
+      };
+      const hosts = createCodeHostRegistry([{ provider: 'github', create: () => port }]);
+      const runGit = createRunWorkspaceGitPort({ workspacesRoot: join(f.work, '..') });
+      const filesystem = {
+        readFile: ({ relativePath }: { relativePath: string }) => readFile(join(f.work, relativePath), 'utf8'),
+        writeFile: ({ relativePath, contents }: { relativePath: string; contents: string }) => writeFile(join(f.work, relativePath), contents)
+      };
+      let approvals = 0, builds = 0, reviewHead: string | undefined;
+      let blockVerifier = scenario === 'verification stop' || scenario === 'ordinary Recover race';
+      let blockFinalizer = scenario.startsWith('finalizer stop');
+      const tested: { id: string; head: string }[] = [];
+      const finalized: string[] = [];
+      const events = new InMemoryRunEventBus();
+      const feedbackLifecycle = { feedback: repos.feedback, clock, ids: () => `entry-${tick++}` };
+      const phase = { commandIndex: 0, name: 'Tests', phase: 'check' as const, status: 'passed' as const, durationMs: 1 };
+      const make = () => new DefaultOrchestrator({
+        runs: repos.runs, runSteps: repos.runSteps, runWorkspaceMetadata: repos.runWorkspaceMetadata,
+        conversationIngress: new DrizzleConversationIngressRepository(db),
+        autoDispatch: { enabled: false }, events, clock,
+        dispatchQueue: new RunDispatchQueue({ maxConcurrent: 1 }),
+        resolveWorkspaceContext: async () => ({ workspaceRepoRoot: f.work, workspaceHandle: branch }),
+        feedbackLifecycleDependencies: feedbackLifecycle, testingGuides: repos.testingGuides,
+        specFreezeDependencies: { git: runGit, filesystem, clock, artifacts: {
+          create: repos.artifacts.create.bind(repos.artifacts),
+          findById: repos.artifacts.findById.bind(repos.artifacts),
+          listByRun: repos.artifacts.listByRun.bind(repos.artifacts),
+          findByRunAndKind: repos.artifacts.findByRunAndKind.bind(repos.artifacts),
+          updateCachedStatus: input => {
+            if (scenario === 'freeze cache failure') return Promise.reject(new Error('Injected cache failure'));
+            return repos.artifacts.updateCachedStatus(input);
+          }
+        } },
+        verification: { prepare: async () => undefined, executor: {
+          platform: 'darwin', readLog: async () => null, execute: async input => {
+            expect(await input.authorize?.()).toBe(true);
+            tested.push({ id: input.occurrenceId, head: input.candidateSha });
+            if (blockVerifier) {
+              blockVerifier = false;
+              return { outcome: 'blocked', reason: 'verification_executor_unavailable', phases: [] };
+            }
+            return { outcome: 'passed', phases: [phase] };
+          }
+        } },
+        convergenceEngine: createConvergenceEngine({
+          ...feedbackLifecycle, git: runGit, runSteps: repos.runSteps,
+          getPolicy: () => ({ maxRounds: 1, depth: 'build_only' }),
+          routing: {
+            resolveAgentRoute: vi.fn(),
+            resolveDirectRoute: vi.fn(),
+            resolveDistinctAgentRoutes: vi.fn().mockResolvedValue({
+              resolutionsByRole: { implementer: { profileId: 'impl' }, reviewer: { profileId: 'review' } }
+            })
+          },
+          dispatcher: { runRole: async input => {
+            if (input.role === 'implementer') {
+              builds++;
+              await writeFile(join(f.work, 'candidate.txt'), 'neutral implementation\n');
+              return { workResult: { directive: 'advance' } };
+            }
+            expect(input.toolPolicyMode).toBe('read_only');
+            reviewHead = await git(f.work, 'rev-parse', 'HEAD');
+            expect(input.publicationReview?.candidateSha).toBe(reviewHead);
+            return { workResult: { directive: 'advance' }, reviewerResult: (scenario === 'reviewed pause' || scenario === 'guidance race') ? { status: 'findings', findings: [
+              { title: 'Known blocker', body: 'Intentionally accepted', severity: 'blocker' },
+              { title: 'Future warning', body: 'Keep open', severity: 'warning' }
+            ] } : { status: 'satisfied' } };
+          } }
+        }),
+        unitOfWork: { run: async input => {
+          if (input.run.currentStep === 'implementation.testing_guide') return { directive: 'advance',
+            result: { instructions: 'Check the fixture', items: [{ text: 'Inspect the candidate' }] } };
+          expect(input.run.currentStep).toBe('pr.finalize');
+          expect(input.toolPolicyMode).toBe('read_only');
+          finalized.push(input.publicationReview!.candidateSha);
+          if (blockFinalizer) {
+            blockFinalizer = false;
+            return { directive: 'fail', reason: 'runner_failed_before_terminal_result' };
+          }
+          return { directive: 'advance', result: { directive: 'advance', findings: [] } };
+        } },
+        pullRequestOpenDependencies: {
+          projects: repos.projects, conversations: repos.conversations, topics: repos.topics, pullRequests: repos.pullRequests,
+          codeHosts: hosts, resolveCredential: async () => ({ token: 'fixture' }), runWorkspaceGit: runGit,
+          publicationRemoteOverride: f.remote,
+          publicationGit: { ...f.gitPort, async pushCandidate(...args) { pushCalls++; return f.gitPort.pushCandidate(...args); } }
+        }
+      });
+      let orchestrator = make();
+      const policy = { authorize: async () => ({ allowed: true as const }) };
+      const service = new DefaultControlPlaneService({
+        ...repos, policy, events, orchestrator, feedbackLifecycle, workspaceFilesystem: filesystem,
+        issueReferenceIntakeResolver: { lookup: async () => { throw new Error('Unused'); },
+          resolve: async () => { throw new Error('Unused'); } },
+        recovery: { detectCommittedCheckpoints: async () => true,
+          materializeWorkspace: async () => ({ provisioningOutcome: 'present' }) }
+      });
+      let principal: import('@autocatalyst/api-contract').Principal = owner;
+      const unused = async (): Promise<never> => { throw new Error('Unused'); };
+      await registerControlPlaneRoutes(app, { ...repos,
+        probeResources: { create: unused, findById: unused },
+        configurationRecords: { create: unused, list: unused, findById: unused, update: unused, delete: unused },
+        health: { isDatabaseReachable: async () => true }, policy,
+        auth: { bearerToken: 'test-token', resolvePrincipal: () => principal },
+        secrets: { createSecret: async () => { throw new Error('Unused'); }, hasSecret: async () => false },
+        controlPlane: service });
+      const request = (suffix: string, payload?: object) => app.inject({
+        method: payload === undefined ? 'GET' : 'POST', url: `/v1/runs/${runId}/${suffix}`,
+        headers: { authorization: 'Bearer test-token' }, ...(payload === undefined ? {} : { payload })
+      });
+      const dispatch = async (expected: string) => {
+        const result = await orchestrator.dispatch(scope);
+        expect(result.run.currentStep, JSON.stringify(result.runStep.checkpointResult)).toBe(expected);
+        return result;
+      };
+      const open = async (step: string) => (await repos.runs.findLatestOpenRunStep({ runId, step }))!;
+      const list = async () => (await request('steps')).json<{ steps: import('@autocatalyst/api-contract').RunStep[] }>().steps;
+      const assertResponse = (response: Awaited<ReturnType<typeof request>>, status: number) => {
+        expect(response.statusCode, response.body).toBe(status);
+        return response.json();
+      };
+      const refusal = async (suffix: string, payload: object, code: string) =>
+        expect(assertResponse(await request(suffix, payload), 409)).toMatchObject({ error: { code: 'conflict', details: { code } } });
+      const resume = (id: string, sha: string) => ({ mode: 'resume', candidateRecovery: { failedStepId: id, candidateSha: sha } });
+      await dispatch('implementation.integrate_before_build');
+      await dispatch('implementation.build');
+      await dispatch(scenario === 'reviewed pause' || scenario === 'guidance race' ? 'implementation.awaiting_input' : 'implementation.integrate');
+      const R = reviewHead!;
+      const build = (await repos.runSteps.listByRun(runId)).find(row => row.step === 'implementation.build')!;
+      expect(build.checkpointResult).toMatchObject({ completedBuildReview: { candidateSha: R, buildStepId: build.id },
+        cumulativeSummary: { changedFiles: ['candidate.txt'] } });
+      expect(JSON.stringify(await list())).not.toContain('completedBuildReview');
+      if (scenario === 'reviewed pause' || scenario === 'guidance race') {
+        const pause = await open('implementation.awaiting_input');
+        const items = await repos.feedback.listByRun(runId);
+        const blocker = items.find(item => item.title === 'Known blocker')!;
+        const warning = items.find(item => item.title === 'Future warning')!;
+        const select = { kind: 'accept_candidate', candidateSha: R, pauseStepId: pause.id,
+          acceptedFindings: [{ feedbackId: blocker.id, reason: 'Reasoned human decision' }] };
+        expect((await list()).find(row => row.id === pause.id)?.candidateAction).toMatchObject({
+          candidateSha: R, requiredFindingIds: [blocker.id], eligibleFindingIds: expect.arrayContaining([warning.id])
+        });
+        principal = { ...owner, kind: 'system', id: 'not-a-human' };
+        assertResponse(await request('replies', select), 403);
+        principal = owner;
+        await refusal('replies', { ...select, acceptedFindings: [] }, 'feedback_gate_blocked');
+        await writeFile(join(f.work, '.git/MERGE_HEAD'), R + '\n');
+        await refusal('replies', select, 'workspace_held');
+        expect(await readFile(join(f.work, '.git/MERGE_HEAD'), 'utf8')).toBe(R + '\n');
+        await rm(join(f.work, '.git/MERGE_HEAD'));
+        await refusal('replies', { ...select, pauseStepId: 'stale' }, 'stale_pause');
+        await writeFile(join(f.work, 'untracked.txt'), 'pending edit');
+        await refusal('replies', select, 'workspace_dirty');
+        await rm(join(f.work, 'untracked.txt'));
+        let enter!: () => void, release!: () => void;
+        const entered = new Promise<void>(resolve => { enter = resolve; });
+        const released = new Promise<void>(resolve => { release = resolve; });
+        lookupBarrier = async () => { enter(); await released; };
+        const racing = request('replies', select);
+        await entered;
+        if (scenario === 'guidance race') {
+          assertResponse(await request('replies', { kind: 'guidance', body: 'Continue with the ordinary build', pauseStepId: pause.id }), 200);
+          release();
+          expect(assertResponse(await racing, 409)).toMatchObject({ error: { details: { code: 'stale_pause' } } });
+          expect((await repos.feedback.findById(blocker.id))?.status).toBe('open');
+          expect(await open('implementation.build')).not.toBeNull();
+          return;
+        }
+        await concurrent.feedback.appendThreadEntry({ feedbackId: blocker.id, updatedAt: clock(),
+          threadEntry: { id: 'concurrent', author: owner, body: 'Changed during admission', createdAt: clock() } });
+        release();
+        expect(assertResponse(await racing, 409)).toMatchObject({ error: { details: { code: 'feedback_changed' } } });
+        expect((await repos.feedback.findById(blocker.id))?.status).toBe('open');
+        const accepted = assertResponse(await request('replies', select), 200);
+        expect(accepted).toMatchObject({ classification: { directive: 'advance', target: 'implementation', pauseKind: 'convergence_escalation' } });
+        expect(accepted.nextBuildConversation).toBeUndefined();
+        expect((await repos.feedback.findById(blocker.id))?.status).toBe('wont_fix');
+        expect((await repos.feedback.findById(warning.id))?.status).toBe('open');
+        await repos.feedback.updateStatusAndAppendThread({ feedbackId: warning.id, expectedStatus: 'open', nextStatus: 'wont_fix',
+          updatedAt: clock(), threadEntry: { id: 'ordinary-review', author: owner, body: 'Settled using the ordinary feedback action', createdAt: clock() } });
+      }
+      await dispatch('implementation.verify');
+      if (scenario === 'verification stop' || scenario === 'ordinary Recover race') {
+        await dispatch('failed');
+        const fail = await open('failed');
+        assertResponse(await request('recover', { candidateRecovery: { failedStepId: fail.id, candidateSha: R } }), 400);
+        const offer = (await list()).find(row => row.id === fail.id)?.candidateAction;
+        expect(offer).toMatchObject({ kind: 'resume_candidate', candidateSha: R, stoppedStep: 'implementation.verify' });
+        if (scenario === 'ordinary Recover race') {
+          let enter!: () => void, release!: () => void;
+          const entered = new Promise<void>(resolve => { enter = resolve; });
+          const released = new Promise<void>(resolve => { release = resolve; });
+          lookupBarrier = async () => { enter(); await released; };
+          const racing = request('recover', resume(fail.id, R));
+          await entered;
+          assertResponse(await request('recover', { mode: 'resume' }), 200);
+          release();
+          expect(assertResponse(await racing, 409)).toMatchObject({ error: { details: { code: 'stale_failure' } } });
+          const openRows = (await concurrent.runSteps.listByRun(runId)).filter(row => row.endedAt === null && row.step !== 'failed');
+          expect(openRows).toHaveLength(1);
+          expect(openRows[0]?.checkpointResult).toBeNull();
+          return;
+        }
+        const results = await Promise.all([request('recover', resume(fail.id, R)), request('recover', resume(fail.id, R))]);
+        expect(results.map(result => result.statusCode).sort()).toEqual([200, 409]);
+        orchestrator = make();
+        await dispatch('implementation.verify');
+      }
+      await dispatch('implementation.testing_guide');
+      await dispatch('implementation.human_review');
+      assertResponse(await request('replies', { kind: 'approve' }), 200);
+      approvals++;
+      await dispatch('pr.verify');
+      await dispatch('pr.finalize');
+      const beforeFinalize = tested.length;
+      if (scenario.startsWith('finalizer stop')) {
+        await dispatch('failed');
+        const fail = await open('failed');
+        if (scenario === 'finalizer stop target drift') {
+          await f.commit(f.target, 'new-target.txt', 'unexpected target change');
+          await git(f.target, 'push', 'origin', 'main');
+          await refusal('recover', resume(fail.id, R), 'target_changed');
+          expect((await open('failed')).id).toBe(fail.id);
+          expect(await git(f.work, 'rev-parse', 'HEAD')).toBe(R);
+          expect(pushCalls + createCalls).toBe(0);
+          return;
+        }
+        assertResponse(await request('recover', resume(fail.id, R)), 200);
+        await dispatch('pr.verify');
+        await dispatch('pr.finalize');
+      }
+      if (scenario === 'freeze cache failure') {
+        await dispatch('failed');
+        const F = await git(f.work, 'rev-parse', 'HEAD');
+        const failure = await open('failed');
+        const stopped = (await repos.runSteps.listByRun(runId)).find(row => row.step === 'pr.finalize')!;
+        expect(F).not.toBe(R);
+        expect(stopped.checkpointResult).toEqual({ kind: 'publication_freeze_recovery', frozenSourceSha: F });
+        expect((await repos.runs.findById(runId))?.failureReason).toBe('spec_freeze_failed');
+        await refusal('recover', resume(failure.id, F), 'candidate_unproved');
+        const unavailable = (await list()).find(row => row.id === failure.id)?.candidateUnavailable;
+        expect(unavailable?.message).toContain('ordinary Recover');
+        expect((await open('failed')).id).toBe(failure.id);
+        expect(await git(f.work, 'rev-parse', 'HEAD')).toBe(F);
+        assertResponse(await request('recover', { mode: 'resume' }), 200);
+        expect((await open('pr.integrate')).checkpointResult).toMatchObject({ refreshSourceSha: F });
+        expect(pushCalls).toBe(0);
+        return;
+      }
+      await dispatch('pr.open');
+      const F = await git(f.work, 'rev-parse', 'HEAD');
+      const late = scenario.includes('attachment') || scenario === 'frozen creation' || scenario === 'frozen stop remote drift';
+      const attaches = scenario.includes('attachment') || scenario === 'frozen stop remote drift';
+      if (late) {
+        expect(F === R).toBe(workKind === 'chore');
+        if (attaches) {
+          await git(f.work, 'push', 'origin', `HEAD:refs/heads/${branch}`);
+          ready = true;
+        } else unavailable = true;
+        await dispatch('failed');
+        unavailable = false;
+        const fail = await open('failed');
+        const offer = (await list()).find(row => row.id === fail.id)?.candidateAction;
+        expect(offer).toMatchObject({ candidateSha: F, buildReviewedSha: R, proofKind: R === F ? 'direct' : 'spec_freeze' });
+        assertResponse(await request('recover', resume(fail.id, F)), 200);
+        orchestrator = make(); // Claim against persisted decisions, not admission-process memory.
+        if (scenario === 'frozen stop remote drift') {
+          await git(f.target, 'fetch', f.remote, branch);
+          await git(f.target, 'reset', '--hard', 'FETCH_HEAD');
+          const external = await f.commit(f.target, 'unreviewed.txt', 'external advance');
+          await git(f.target, 'push', 'origin', `HEAD:refs/heads/${branch}`);
+          const stopped = await dispatch('failed');
+          expect(stopped.run.failureReason).toBe('remote_head_changed');
+          expect(await git(f.work, 'rev-parse', 'HEAD')).toBe(F);
+          expect(await f.gitPort.readSource(f.input)).toBe(external);
+          expect(await repos.pullRequests.findByRun(runId)).toBeNull();
+          expect(pushCalls + createCalls).toBe(0);
+          return;
+        }
+        await dispatch('pr.verify');
+        if (scenario === 'frozen attachment retry') {
+          blockVerifier = true;
+          await dispatch('failed');
+          const failed = await open('failed');
+          expect((await list()).find(row => row.id === failed.id)?.candidateAction).toMatchObject({
+            proofKind: 'spec_freeze', candidateSha: F, buildReviewedSha: R
+          });
+          assertResponse(await request('recover', resume(failed.id, F)), 200);
+          await dispatch('pr.verify');
+        }
+        await dispatch('pr.finalize');
+        await dispatch('pr.open');
+        expect(tested.slice(beforeFinalize)).toEqual(Array.from({ length: scenario === 'frozen attachment retry' ? 2 : 1 },
+          () => expect.objectContaining({ head: F })));
+        expect(finalized).toEqual([R, F]);
+        expect(await git(f.work, 'rev-parse', 'HEAD')).toBe(F);
+      }
+      if (scenario === 'direct attachment changes during association') {
+        numberedReadBarrier = async () => {
+          await git(f.target, 'fetch', f.remote, branch);
+          await git(f.target, 'reset', '--hard', 'FETCH_HEAD');
+          await f.commit(f.target, 'moved.txt', 'external edit while reading the PR');
+          await git(f.target, 'push', 'origin', `HEAD:refs/heads/${branch}`);
+        };
+        expect((await dispatch('failed')).run.failureReason).toBe('remote_head_changed');
+        expect(await repos.pullRequests.findByRun(runId)).toBeNull();
+        expect(pushCalls + createCalls).toBe(0);
+        return;
+      }
+      if (scenario === 'direct attachment rollback') {
+        const sql = asInternalSqliteDatabase(db).client;
+        sql.exec(`create trigger reject_attachment_gate before insert on run_steps when NEW.step = 'pr.human_review'
+          begin select raise(abort, 'test gate insert failure'); end`);
+        await dispatch('failed');
+        expect(await concurrent.pullRequests.findByRun(runId)).toBeNull();
+        expect((await concurrent.runSteps.listByRun(runId)).some(row => row.step === 'pr.human_review')).toBe(false);
+        sql.exec('drop trigger reject_attachment_gate');
+        const fail = await open('failed');
+        assertResponse(await request('recover', resume(fail.id, F)), 200);
+        orchestrator = make();
+        await dispatch('pr.verify');
+        await dispatch('pr.finalize');
+        await dispatch('pr.open');
+      }
+      await dispatch('pr.human_review');
+      const stored = await repos.pullRequests.findByRun(runId);
+      expect(stored?.number).toBe(42);
+      expect(await repos.pullRequests.readPublishedHead!({ ...scope, pullRequestId: stored!.id })).toBe(F);
+      expect(approvals).toBe(1);
+      expect(builds).toBe(1);
+      const steps = await repos.runSteps.listByRun(runId);
+      expect(steps.filter(row => row.step === 'pr.human_review')).toHaveLength(1);
+      expect(new Set(tested.map(check => check.id)).size).toBe(tested.length);
+      if (scenario === 'finalizer stop no checks') {
+        expect(tested).toHaveLength(0);
+        const verification = (await list()).filter(row => row.step === 'pr.verify').at(-1)?.systemActivity?.[0];
+        expect(verification).toMatchObject({ outcome: 'skipped', reason: 'verification_not_declared', candidateSha: R });
+        expect(verification).not.toHaveProperty('testedSha');
+      }
+      expect([pushCalls, createCalls]).toEqual(attaches ? [0, 0] : [1, 1]);
+      if (attaches) {
+        const attached = (await list()).find(row => row.candidateActivity?.attached);
+        expect(attached?.candidateActivity).toMatchObject({ buildReviewedSha: R, candidateSha: F, attached: true });
+        expect(JSON.stringify(steps)).not.toContain('publication_push_receipt');
+        if (F !== R) {
+          const finalizers = steps.filter(row => row.step === 'pr.finalize');
+          expect(finalizers[0]?.checkpointResult).toMatchObject({ attestation: { reviewedSha: R, publishSha: F, freeze: { artifactPath: location } } });
+          expect(finalizers[1]?.checkpointResult).toMatchObject({ attestation: {
+            reviewedSha: F, publishSha: F, originalFreezeStepId: finalizers[0]?.id
+          } });
+        }
+      }
+    } finally { await app.close(); other.close(); db.close(); }
+  }), 30_000);
+});
+
+it('offers exact freeze object proof only for a single canonical child with the expected file and mode', () => fixture(async f => {
+  const approved = '---\ncreated: 2026-12-13\nlast_updated: 2026-12-13\nstatus: approved\nissue: 250\nspecced_by: autocatalyst\n---\n# Neutral\n';
+  const at = '2026-12-14T00:00:00.000Z';
+  const path = 'context-human/specs/enhancement-test.md';
+  const expected = renderSpecFreeze(approved, at)!;
+  await mkdir(join(f.work, 'context-human/specs'), { recursive: true });
+  const parent = await f.commit(f.work, path, approved);
+  const verify = (commitSha: string, artifactPath = path) => f.gitPort.verifyFreeze(f.input, parent, {
+    commitSha, artifactPath, expectedContents: expected, shippedAt: at
+  }, { objectOnly: true });
+
+  const valid = await f.commit(f.work, path, expected);
+  expect(await verify(valid)).toBe(true);
+  expect(await verify(valid, 'shared.txt')).toBe(false);
+
+  await git(f.work, 'reset', '--hard', parent);
+  const changedBody = await f.commit(f.work, path, expected + 'Extra body.\n');
+  expect(await verify(changedBody)).toBe(false);
+  await git(f.work, 'reset', '--hard', parent);
+  const changedMetadata = await f.commit(f.work, path, expected.replace('issue: 250', 'issue: 251'));
+  expect(await verify(changedMetadata)).toBe(false);
+
+  await git(f.work, 'reset', '--hard', parent);
+  await writeFile(join(f.work, path), expected);
+  await git(f.work, 'add', '--', path);
+  await git(f.work, 'update-index', '--chmod=+x', path);
+  await git(f.work, 'commit', '-m', 'changed mode');
+  expect(await verify(await git(f.work, 'rev-parse', 'HEAD'))).toBe(false);
+
+  await git(f.work, 'reset', '--hard', parent);
+  await writeFile(join(f.work, path), expected);
+  await writeFile(join(f.work, 'extra.txt'), 'extra');
+  await git(f.work, 'add', '--all');
+  await git(f.work, 'commit', '-m', 'extra path');
+  expect(await verify(await git(f.work, 'rev-parse', 'HEAD'))).toBe(false);
+
+  const tree = await git(f.work, 'rev-parse', `${valid}^{tree}`);
+  const grandchild = await git(f.work, 'commit-tree', tree, '-p', valid, '-m', 'same tree');
+  const merge = await git(f.work, 'commit-tree', tree, '-p', parent, '-p', valid, '-m', 'second parent');
+  expect(await verify(grandchild)).toBe(false);
+  expect(await verify(merge)).toBe(false);
+}));

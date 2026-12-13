@@ -91,7 +91,8 @@ export function VerificationEvidence({ step, readLog }: { step: RunStep; readLog
   return <section className="space-y-1 border-l border-border pl-3 text-sm break-words" aria-label="Verification evidence">
     {placement ? <p className="text-subtext">{placement}</p> : null}
     <p className="font-medium">{evidence.reason === 'verification_no_workspace_backend' ? 'Not run — no repository workspace configured' :
-      evidence.placement === 'build_pause' && evidence.outcome === 'blocked' ? 'Unavailable' : outcomes[evidence.outcome]}</p>
+      (evidence.placement === 'build_pause' || step.candidateActivity) && evidence.outcome === 'blocked' ? 'Unavailable' :
+        step.candidateActivity && evidence.outcome === 'skipped' ? 'Not run — no applicable checks' : outcomes[evidence.outcome]}</p>
     {evidence.outcome !== 'reused' ? <time dateTime={evidence.timestamp}>{evidence.timestamp}</time> : null}
     {evidence.executionMode === 'native_unsandboxed' ? <p>Native host execution (unsandboxed)</p> :
       evidence.executor?.kind === 'native' ? <p>Selected: Native host execution (unsandboxed)</p> : null}

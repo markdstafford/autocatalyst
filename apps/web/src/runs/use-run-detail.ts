@@ -88,6 +88,11 @@ export interface RunDetailState {
     | { readonly kind: 'repair'; readonly stepId: string; readonly question: string; readonly verification?: RunStep }
     | { readonly kind: 'build'; readonly stepId: string; readonly question: string; readonly verification?: RunStep };
   declineFinding?(feedbackId: string, reason: string): Promise<RunActionResult>;
+  readonly exactCandidateStep?: RunStep;
+  readonly candidateBusy?: boolean;
+  readonly guidanceBusy?: boolean;
+  readonly candidateFeedback?: readonly FeedbackResponse[];
+  submitCandidate?(stepId: string, acceptedFindings: { feedbackId: string; reason: string }[]): Promise<RunActionResult>;
   answerGuidance?(pauseStepId: string, body: string): Promise<RunActionResult>;
   readonly pullRequest: PullRequestFact;
   readonly pullRequestCheck: PullRequestCheck;
@@ -169,6 +174,11 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
   // For eligibility only; the list row remains the displayed run.
   const [projectedRun, setProjectedRun] = useState<Run>();
   const [sessions, setSessions] = useState<SessionsFact>({ status: 'loading' });
+  const [candidatePending, setCandidatePending] = useState<{ runId: string; stepId: string }>();
+  const candidateOperation = useRef<typeof candidatePending>(undefined);
+  const guidanceOperation = useRef<string | undefined>(undefined);
+  const [pendingGuidance, setPendingGuidance] = useState<string>();
+  const [candidateFeedback, setCandidateFeedback] = useState<{ runId: string; values: FeedbackResponse[] }>();
   const [activity, setActivity] = useState<ActivityFacts>(emptyActivity);
   const cacheRef = useRef<{ client: ControlPlaneClient; authorized: boolean; readScope: object | undefined; principalId: string | undefined; runs: Map<string, HeldRunDetail> } | undefined>(undefined);
   if (cacheRef.current === undefined || cacheRef.current.client !== client || cacheRef.current.authorized !== authorized ||
@@ -218,7 +228,7 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
   const currentStep = run?.currentStep;
   const steps = activity.steps.value ?? [];
   const activeStep = steps.reduce<RunStep | undefined>((latest, step) =>
-    step.step === currentStep && step.endedAt === null && (!latest || step.occurrence.index > latest.occurrence.index)
+    step.runId === runId && step.step === currentStep && step.endedAt === null && (!latest || step.occurrence.index > latest.occurrence.index)
       ? step : latest, undefined);
   const priorAuthor = activeStep && [...steps].sort((a, b) => b.occurrence.index - a.occurrence.index)
     .find(step => step.step === 'spec.author' && step.occurrence.index < activeStep.occurrence.index);
@@ -483,6 +493,9 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
       }));
       const listFeedback = async () => [...(await client.listRunFeedback(id)).feedback];
       const feedbackRead = listFeedback();
+      void feedbackRead.then(values => {
+        if (currentRunRead()) setCandidateFeedback({ runId: id, values });
+      }, () => undefined);
       reads.push(acceptanceOwner.read(acceptanceGeneration, runRead, stepsRead, feedbackRead));
 
       reads.push(
@@ -897,12 +910,50 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
   async function answerGuidance(pauseStepId: string, body: string): Promise<RunActionResult> {
     if (runId === undefined) return { status: 'error', error: new Error('No run is selected.') };
     const selection = selectionRef.current;
+    if (candidateOperation.current?.runId === runId || guidanceOperation.current === pauseStepId) {
+      return { status: 'error', error: new Error('Another reply is in progress.') };
+    }
+    guidanceOperation.current = pauseStepId;
+    setPendingGuidance(pauseStepId);
     try {
       await client.replyToRun(runId, { kind: 'guidance', pauseStepId, body });
       selection?.refresh();
       return { status: 'ok' };
     } catch (error: unknown) {
       return { status: 'error', error };
+    } finally {
+      if (guidanceOperation.current === pauseStepId) {
+        guidanceOperation.current = undefined;
+        setPendingGuidance(undefined);
+      }
+    }
+  }
+
+  async function submitCandidate(stepId: string, acceptedFindings: { feedbackId: string; reason: string }[]): Promise<RunActionResult> {
+    const selection = selectionRef.current;
+    if (!runId || !selection || selection.runId !== runId || activeStep?.id !== stepId || !activeStep.candidateAction ||
+        candidateOperation.current?.runId === runId || guidanceOperation.current === stepId) {
+      return { status: 'error', error: new Error('Refresh and confirm the current occurrence.') };
+    }
+    const operation = { runId, stepId };
+    candidateOperation.current = operation;
+    setCandidatePending(operation);
+    const action = activeStep.candidateAction;
+    try {
+      if (action.kind === 'accept_candidate') {
+        await client.replyToRun(runId, { kind: 'accept_candidate', pauseStepId: stepId, candidateSha: action.candidateSha, acceptedFindings });
+      } else {
+        await client.recoverRun(runId, { mode: 'resume', candidateRecovery: { failedStepId: stepId, candidateSha: action.candidateSha } });
+      }
+      return { status: 'ok' };
+    } catch (error: unknown) {
+      return { status: 'error', error };
+    } finally {
+      if (candidateOperation.current === operation) {
+        candidateOperation.current = undefined;
+        setCandidatePending(undefined);
+      }
+      if (selection === selectionRef.current) selection.refresh();
     }
   }
 
@@ -940,6 +991,10 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
     reopenComment,
     declineFinding,
     answerGuidance,
+    ...(activeStep && (activeStep.candidateAction || activeStep.candidateUnavailable) ? { exactCandidateStep: activeStep, submitCandidate } : {}),
+    ...(candidateFeedback && candidateFeedback.runId === runId ? { candidateFeedback: candidateFeedback.values } : {}),
+    candidateBusy: candidatePending !== undefined && candidatePending.runId === runId,
+    guidanceBusy: pendingGuidance !== undefined && pendingGuidance === activeStep?.id,
     ...(specHandoff ? { specHandoff } : {}),
     ...(guidancePause ? { guidancePause } : {})
   };
