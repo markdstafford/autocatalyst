@@ -557,6 +557,8 @@ applies fake defaults only when unset and rejects real-dispatch / provider-profi
 ## Key entry points
 
 - CI gate: `.github/workflows/ci.yml` fans three hosted jobs into the required `Validate`.
+  An unconditional report checks dependency results; the final `cancelled()` step guard
+  rejects workflow cancellation. `tools/ci/ci.test.mjs` checks actual workflow YAML and scripts.
   `tools/ci/test-assignments.json` and `test-plan.mjs` own selectors for both the resolved-graph
   parity check (`check-test-parity.mjs`) and regular-file capture (`run-tests.mjs`);
   `test-excerpt.mjs` renders bounded inert replay. Inventory, evidence lookup and qualification:

@@ -3,11 +3,14 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
+import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { EXCERPT_LIMIT, testExcerpt } from './test-excerpt.mjs';
 import { assignments, compareTestPlan, testCommand } from './test-plan.mjs';
 
-const workflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+// Use the YAML parser already installed by the pinned Nx release; no new dependency.
+const { parse } = createRequire(import.meta.resolve('nx/package.json'))('yaml');
+const workflow = parse(readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8'));
 const checkoutSha = spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
 
 function temp(t) {
@@ -16,10 +19,15 @@ function temp(t) {
   return dir;
 }
 
-function workflowScript(name) {
-  const step = workflow.split(`name: ${name}\n`)[1];
-  const lines = step.split('        run: |\n')[1].match(/^(?: {10}[^\n]*\n)+/)[0];
-  return lines.replace(/^ {10}/gm, '');
+function assertStatusFunctionLocations(value, path = []) {
+  if (value && typeof value === 'object') {
+    for (const [key, child] of Object.entries(value)) {
+      assertStatusFunctionLocations(child, [...path, key]);
+    }
+  } else if (typeof value === 'string' && /\$\{\{[^}]*\b(?:always|cancelled|failure|success)\s*\(/i.test(value)) {
+    assert.match(path.join('.'), /^jobs\.[^.]+\.(?:steps\.\d+\.)?if$/,
+      `Status functions are not allowed at ${path.join('.')}`);
+  }
 }
 
 test('exact selectors partition the resolved test projects', () => {
@@ -109,7 +117,8 @@ test('missing transcript emits an error and fails the workflow evidence guard', 
   assert.equal(result.status, 23);
   assert.match(result.stderr, /::error::CI test evidence is missing/);
   assert.equal(statSync(join(result.directory, 'manifest.json'), { throwIfNoEntry: false }), undefined);
-  const check = spawnSync('bash', ['-c', workflowScript('Check failure evidence')], {
+  const guard = workflow.jobs['control-plane-tests'].steps.find(step => step.id === 'check-evidence');
+  const check = spawnSync('bash', ['-c', guard.run], {
     encoding: 'utf8', env: result.env
   });
   assert.equal(check.status, 1);
@@ -136,10 +145,32 @@ test('failing excerpt falls back to the command and tail without a recognized er
   assert.ok(Buffer.byteLength(excerpt) <= EXCERPT_LIMIT);
 });
 
-test('the real verdict script fails closed on dependency and cancellation results', () => {
-  const script = workflowScript('Report validation verdict');
+test('Actions status functions are only used in supported job and step conditions', () => {
+  assertStatusFunctionLocations(workflow);
+});
+
+test('Validate always reports the three direct dependencies and ends with a cancellation guard', () => {
+  const job = workflow.jobs.validate;
+  assert.deepEqual(job.needs, ['control-plane-tests', 'web-tests', 'package-checks']);
+  assert.equal(job.if, '${{ always() }}');
+  assert.equal(job.steps.length, 2);
+  const [report, cancel] = job.steps;
+  assert.equal(report.if, '${{ always() }}');
+  assert.deepEqual(report.env, {
+    CONTROL_PLANE_RESULT: '${{ needs.control-plane-tests.result }}',
+    WEB_RESULT: '${{ needs.web-tests.result }}',
+    PACKAGE_RESULT: '${{ needs.package-checks.result }}'
+  });
+  assert.equal(cancel.if, '${{ cancelled() }}');
+  const result = spawnSync('bash', ['-c', cancel.run], { encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /::error::.*cancelled/);
+});
+
+test('the actual Validate report fails closed on non-success dependency results', () => {
+  const script = workflow.jobs.validate.steps[0].run;
   const success = {
-    WORKFLOW_CANCELLED: 'false', CONTROL_PLANE_RESULT: 'success', WEB_RESULT: 'success', PACKAGE_RESULT: 'success'
+    CONTROL_PLANE_RESULT: 'success', WEB_RESULT: 'success', PACKAGE_RESULT: 'success'
   };
   const run = env => spawnSync('bash', ['-c', script], { encoding: 'utf8', env });
   assert.equal(run(success).status, 0);
@@ -149,8 +180,5 @@ test('the real verdict script fails closed on dependency and cancellation result
       assert.equal(result.status, 1, `${name}: ${state}`);
       assert.match(result.stdout, /::error::Validation requires/);
     }
-  }
-  for (const state of ['true', '', 'unexpected']) {
-    assert.equal(run({ ...success, WORKFLOW_CANCELLED: state }).status, 1);
   }
 });

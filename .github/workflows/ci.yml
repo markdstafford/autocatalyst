@@ -151,15 +151,21 @@ jobs:
       - name: Report validation verdict
         if: ${{ always() }}
         env:
-          WORKFLOW_CANCELLED: ${{ cancelled() }}
           CONTROL_PLANE_RESULT: ${{ needs.control-plane-tests.result }}
           WEB_RESULT: ${{ needs.web-tests.result }}
           PACKAGE_RESULT: ${{ needs.package-checks.result }}
         run: |
-          printf 'control-plane-tests: %s\nweb-tests: %s\npackage-checks: %s\nworkflow cancelled: %s\n' \
-            "$CONTROL_PLANE_RESULT" "$WEB_RESULT" "$PACKAGE_RESULT" "$WORKFLOW_CANCELLED"
-          if [[ "$WORKFLOW_CANCELLED" != false || "$CONTROL_PLANE_RESULT" != success ||
+          printf 'control-plane-tests: %s\nweb-tests: %s\npackage-checks: %s\n' \
+            "$CONTROL_PLANE_RESULT" "$WEB_RESULT" "$PACKAGE_RESULT"
+          if [[ "$CONTROL_PLANE_RESULT" != success ||
                 "$WEB_RESULT" != success || "$PACKAGE_RESULT" != success ]]; then
-            echo '::error::Validation requires a live run and three successful work jobs.'
+            echo '::error::Validation requires three successful work jobs.'
             exit 1
           fi
+
+      # Status functions are allowed in if, not env. Check after reporting results.
+      - name: Reject workflow cancellation
+        if: ${{ cancelled() }}
+        run: |
+          echo '::error::Workflow was cancelled before Validate finished.'
+          exit 1

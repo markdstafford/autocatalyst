@@ -31,8 +31,11 @@ needed by core and SDK). `execution:build` also runs `execution:verify-skills` a
 
 The required job ID remains `validate` (displayed as **Validate**). It runs only the
 fail-closed verdict, with three direct dependencies and a two-minute timeout. The job and
-step use `always()`; any result other than three successes and an explicit false cancellation
-flag fails. The aggregate neither reads nor forwards work-job evidence.
+result-reporting step use `always()`; the report fails unless all three results are exactly
+`success`. A final step fails if `cancelled()` is true, so a passing report alone cannot
+complete a green job. This supplies the cancellation signal through the final step's `if`
+rather than the spec's literal pass-to-script wiring: GitHub does not allow status functions
+in step `env`. The aggregate neither reads nor forwards work-job evidence.
 
 ## Finding failure evidence
 
@@ -76,9 +79,12 @@ export. The control-plane build produced both subprocess entry points on the imp
 Full build (including web), lint, and all three boundary checks passed. The upstream/dist
 fidelity command could not resolve `github.com`; its upstream comparison remains unverified.
 
-**Local evidence and verdict exercises.** `node --test tools/ci/ci.test.mjs` passed eight
-tests, including the actual verdict script's live success, failure, skip, dependency
-cancellation, missing/unexpected results and workflow cancellation. It also exercised
+**Local evidence and verdict exercises.** After installing workspace dependencies,
+`node --test tools/ci/ci.test.mjs` passed ten tests. The verdict checks parse the actual YAML,
+verify status-function locations and the final cancellation guard, and exercise the shell
+steps for cancellation, success, failure, skip, and missing or unexpected dependency
+results. The status-function check reproduced the invalid `env` placement before the fix.
+The suite also exercised
 nonzero status preservation, missing/empty evidence, and inert bounded replay. A scratch
 run of each pinned Nx production selector with a temporary neutral Vitest assertion
 confirmed all 4,096 numbered markers in order, the separate stderr marker, exit 1, and
