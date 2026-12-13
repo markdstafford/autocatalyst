@@ -139,6 +139,10 @@ OS start token, occurrence and nonce, not just a PID. Delete a leftover
 private job directory only after confirming the matching VM has stopped.
 Never replay interrupted work or read the disposable system disk for results.
 
+When a verification slot encounters a held workspace, its checkpoint keeps
+the candidate from the matching integration receipt. After inspection, Resume
+requires the clean branch at that exact commit.
+
 ## Build guidance pauses (#245)
 
 The build question waits for the diagnostic check on the exact locally owned candidate; Activity

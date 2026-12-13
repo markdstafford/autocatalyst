@@ -2527,8 +2527,9 @@ export class DefaultOrchestrator implements Orchestrator {
     if (lane?.evidence.pr && (workspace.branch !== lane.evidence.pr.branch ||
         workspace.repository.toLowerCase() !== lane.evidence.pr.repository.toLowerCase() ||
         (lastCheck || lane.evidence.pr.draft ? !await checkExactPr() : await git.readSource(workspace) !== lane.evidence.pr.headSha))) return block('repair_remote_changed');
-    if (await executor?.workspaceHeld?.(workspace.workspaceRepoRoot) ||
-        (!slot.integrate && await git.workspaceHeld?.(workspace))) return block('verification_workspace_held', true);
+    const workspaceHeld = await executor?.workspaceHeld?.(workspace.workspaceRepoRoot) ||
+      (!slot.integrate && await git.workspaceHeld?.(workspace));
+    if (slot.integrate && workspaceHeld) return block('verification_workspace_held', true);
     activity.repository = workspace.repository;
     activity.branch = workspace.branch;
     activity.base = workspace.base;
@@ -2691,6 +2692,7 @@ export class DefaultOrchestrator implements Orchestrator {
         integration.base !== workspace.base || integration.branch !== workspace.branch || integration.placement !== slot.placement ||
         integration.declarationDigest !== activity.declarationDigest || !integration.candidateSha ||
         !integration.sourceSha || !integration.targetSha) {
+      if (workspaceHeld) return block('verification_workspace_held', true);
       return apply({ ...scope, expectedStepId: step.id, origin: 'system', directive: 'revise',
         checkpointResult: { ...state, activity: { ...activity, outcome: 'blocked', reason: 'verification_integration_stale' } } as JsonValue,
         ...(publicationInput != null ? { destinationCheckpointResult: publicationInput as JsonValue } : {})
@@ -2698,6 +2700,8 @@ export class DefaultOrchestrator implements Orchestrator {
     }
     const { candidateSha, sourceSha, targetSha } = integration;
     Object.assign(activity, { candidateSha, sourceSha, targetSha });
+    // Resume after inspection must compare the branch with this integrated candidate.
+    if (workspaceHeld) return block('verification_workspace_held', true);
     if (lastCheck) {
       if (priorIntegration?.endedAt == null || !sameLastCheck(repairLastCheck(priorIntegration.checkpointResult), lastCheck) ||
           candidateSha !== lastCheck.expectedSha || candidateSha !== sourceSha) return block('verification_integration_stale');
