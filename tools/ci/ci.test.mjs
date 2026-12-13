@@ -1,0 +1,156 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { test } from 'node:test';
+import { EXCERPT_LIMIT, testExcerpt } from './test-excerpt.mjs';
+import { assignments, compareTestPlan, testCommand } from './test-plan.mjs';
+
+const workflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+const checkoutSha = spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
+
+function temp(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'ci-tool-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function workflowScript(name) {
+  const step = workflow.split(`name: ${name}\n`)[1];
+  const lines = step.split('        run: |\n')[1].match(/^(?: {10}[^\n]*\n)+/)[0];
+  return lines.replace(/^ {10}/gm, '');
+}
+
+test('exact selectors partition the resolved test projects', () => {
+  const projects = Object.values(assignments).flat();
+  const result = compareTestPlan(projects);
+  assert.deepEqual(result, {
+    counts: [['control-plane-tests', 1], ['web-tests', 1], ['package-checks', 12]],
+    missing: [], unknown: [], duplicates: []
+  });
+  assert.deepEqual(testCommand('web-tests').targets, ['web:test']);
+  assert.throws(() => testCommand('toString'), /nonempty exact/);
+});
+
+test('parity reports omissions, extras, and duplicates across and within jobs', () => {
+  const projects = Object.values(assignments).flat().concat('unassigned');
+  const result = compareTestPlan(projects, { ...assignments, 'web-tests': ['control-plane', 'unknown', 'unknown'] });
+  assert.deepEqual(result.missing, ['unassigned', 'web']);
+  assert.deepEqual(result.unknown, ['unknown']);
+  assert.deepEqual(result.duplicates, [
+    ['control-plane', ['control-plane-tests', 'web-tests']],
+    ['unknown', ['web-tests', 'web-tests']]
+  ]);
+  assert.throws(() => compareTestPlan({}), /Nx projects/);
+});
+
+function simulateCapture(t, source, job = 'web-tests') {
+  const dir = temp(t);
+  const fixture = join(dir, 'producer.mjs');
+  writeFileSync(fixture, source);
+  writeFileSync(join(dir, 'pnpm'), '#!/bin/sh\nexec "$TEST_NODE" "$TEST_FIXTURE" "$@"\n', { mode: 0o700 });
+  const env = {
+    ...process.env,
+    PATH: dir + delimiter + process.env.PATH,
+    TEST_NODE: process.execPath,
+    TEST_FIXTURE: fixture,
+    RUNNER_TEMP: dir,
+    GITHUB_REPOSITORY: 'example/neutral',
+    GITHUB_EVENT_NAME: 'pull_request',
+    GITHUB_JOB: job,
+    CI_JOB_NAME: job === 'web-tests' ? 'Web tests' : 'Build, lint, and package tests',
+    GITHUB_RUN_ID: '101',
+    GITHUB_RUN_ATTEMPT: '2',
+    CI_EVENT_HEAD_SHA: 'a'.repeat(40)
+  };
+  const result = spawnSync(process.execPath, ['tools/ci/run-tests.mjs'], { encoding: 'utf8', env });
+  assert.ifError(result.error);
+  return { ...result, directory: join(dir, 'ci-test-evidence'), env };
+}
+
+test('producer writes to regular files; nonzero exit, full transcript, safe excerpt, and identity survive', t => {
+  const result = simulateCapture(t, `
+    import { fstatSync, writeSync } from 'node:fs';
+    if (!fstatSync(1).isFile() || !fstatSync(2).isFile()) process.exit(42);
+    writeSync(1, Array.from({ length: 4096 }, (_, n) => 'line ' + n + '\\n').join('').repeat(3));
+    writeSync(2, '\\x1b[31mAssertionError: final diagnostic 😀\\x1b[0m\\r\\x1b[0m::warning::inert ##[error]\\n');
+    writeSync(1, 'unrelated trailing output 😀\\n'.repeat(2000));
+    process.exit(19);
+  `, 'package-checks');
+  const transcript = readFileSync(join(result.directory, 'transcript.log'), 'utf8');
+  const manifest = JSON.parse(readFileSync(join(result.directory, 'manifest.json')));
+  const sequence = Array.from({ length: 4096 }, (_, n) => 'line ' + n + '\n').join('').repeat(3);
+  assert.ok(transcript.startsWith('=== Nx stdout ===\n' + sequence));
+  assert.match(transcript, /\x1b\[31mAssertionError: final diagnostic 😀/);
+  assert.equal(result.status, 19);
+  assert.match(result.stdout, /AssertionError: final diagnostic 😀/);
+  assert.match(result.stdout, /unrelated trailing output/);
+  assert.match(result.stdout, /shortened/);
+  assert.doesNotMatch(result.stdout, /::|##\[|\x1b|\r|�/);
+  assert.ok(Buffer.byteLength(result.stdout) <= EXCERPT_LIMIT);
+  assert.deepEqual(manifest, {
+    repository: 'example/neutral', event: 'pull_request', jobKey: 'package-checks',
+    jobName: 'Build, lint, and package tests', runId: '101', runAttempt: '2',
+    headSha: 'a'.repeat(40), checkoutSha, targets: testCommand('package-checks').targets,
+    command: ['pnpm', ...testCommand('package-checks').args].join(' '), exitStatus: 19, signal: null
+  });
+});
+
+test('success replays the job log without creating a failure manifest', t => {
+  const result = simulateCapture(t, 'console.log("neutral passing test output")');
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /Nx tests passed[\s\S]*neutral passing test output/);
+  assert.equal(statSync(join(result.directory, 'manifest.json'), { throwIfNoEntry: false }), undefined);
+});
+
+test('missing transcript emits an error and fails the workflow evidence guard', t => {
+  const result = simulateCapture(t, 'process.exit(23)');
+  assert.equal(result.status, 23);
+  assert.match(result.stderr, /::error::CI test evidence is missing/);
+  assert.equal(statSync(join(result.directory, 'manifest.json'), { throwIfNoEntry: false }), undefined);
+  const check = spawnSync('bash', ['-c', workflowScript('Check failure evidence')], {
+    encoding: 'utf8', env: result.env
+  });
+  assert.equal(check.status, 1);
+  assert.match(check.stdout, /::error::Missing CI test evidence/);
+});
+
+test('reserves excerpt space for the final assertion even when it is far outside the tail', async t => {
+  const path = join(temp(t), 'transcript.log');
+  writeFileSync(path, 'AssertionError: old\ncontext before\nAssertionError: final 😀\ncontext after\n' +
+    'neutral output 😀\n'.repeat(7000) + 'Error: less specific late error\n');
+  const excerpt = await testExcerpt(path, { command: 'pnpm exec nx ...', targets: ['web:test'], status: 1 });
+  assert.match(excerpt, /Final assertion\/error excerpt:[\s\S]*context before[\s\S]*AssertionError: final 😀[\s\S]*context after/);
+  assert.match(excerpt, /Transcript tail:[\s\S]*less specific late error/);
+  assert.ok(Buffer.byteLength(excerpt) <= EXCERPT_LIMIT);
+});
+
+test('failing excerpt falls back to the command and tail without a recognized error', async t => {
+  const path = join(temp(t), 'transcript.log');
+  writeFileSync(path, 'neutral output\n'.repeat(7000) + 'last plain line\n');
+  const excerpt = await testExcerpt(path, { command: 'pnpm exec nx ...', targets: ['web:test'], status: 1 });
+  assert.match(excerpt, /Command: .*pnpm exec nx/);
+  assert.match(excerpt, /Transcript tail:[\s\S]*last plain line/);
+  assert.doesNotMatch(excerpt, /Final assertion\/error/);
+  assert.ok(Buffer.byteLength(excerpt) <= EXCERPT_LIMIT);
+});
+
+test('the real verdict script fails closed on dependency and cancellation results', () => {
+  const script = workflowScript('Report validation verdict');
+  const success = {
+    WORKFLOW_CANCELLED: 'false', CONTROL_PLANE_RESULT: 'success', WEB_RESULT: 'success', PACKAGE_RESULT: 'success'
+  };
+  const run = env => spawnSync('bash', ['-c', script], { encoding: 'utf8', env });
+  assert.equal(run(success).status, 0);
+  for (const name of ['CONTROL_PLANE_RESULT', 'WEB_RESULT', 'PACKAGE_RESULT']) {
+    for (const state of ['failure', 'skipped', 'cancelled', 'neutral', '', 'unexpected']) {
+      const result = run({ ...success, [name]: state });
+      assert.equal(result.status, 1, `${name}: ${state}`);
+      assert.match(result.stdout, /::error::Validation requires/);
+    }
+  }
+  for (const state of ['true', '', 'unexpected']) {
+    assert.equal(run({ ...success, WORKFLOW_CANCELLED: state }).status, 1);
+  }
+});

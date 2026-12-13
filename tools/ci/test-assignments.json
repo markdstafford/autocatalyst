@@ -1,0 +1,18 @@
+{
+  "control-plane-tests": ["control-plane"],
+  "web-tests": ["web"],
+  "package-checks": [
+    "anthropic-direct-adapter",
+    "api-contract",
+    "claude-agent-adapter",
+    "codex-agent-adapter",
+    "core",
+    "execution",
+    "github-code-host-adapter",
+    "github-issue-tracker-adapter",
+    "openai-agent-adapter",
+    "openai-direct-adapter",
+    "persistence",
+    "sdk"
+  ]
+}

@@ -556,7 +556,11 @@ applies fake defaults only when unset and rejects real-dispatch / provider-profi
 
 ## Key entry points
 
-- CI gate: `.github/workflows/ci.yml`; workflow stages and local reproduction: [ci.md](ci.md).
+- CI gate: `.github/workflows/ci.yml` fans three hosted jobs into the required `Validate`.
+  `tools/ci/test-assignments.json` and `test-plan.mjs` own selectors for both the resolved-graph
+  parity check (`check-test-parity.mjs`) and regular-file capture (`run-tests.mjs`);
+  `test-excerpt.mjs` renders bounded inert replay. Inventory, evidence lookup and qualification:
+  [ci.md](ci.md).
 - Root workspace metadata: `package.json`, `pnpm-workspace.yaml`, `.npmrc`.
 - Nx task graph and cache defaults: `nx.json`.
 - Shared TypeScript paths and compiler settings: `tsconfig.base.json`.
