@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    branches: [qualification/266-negative-diagnostics]
 
 permissions:
   contents: read
@@ -59,7 +59,14 @@ jobs:
       - &test
         name: Test
         id: test
-        run: node tools/ci/run-tests.mjs
+        run: |
+          if [[ "$GITHUB_JOB" == web-tests ]]; then
+            evidence="$RUNNER_TEMP/ci-test-evidence"
+            mkdir -p "$evidence"
+            printf 'neutral diagnostic\n' > "$evidence/transcript.log"
+            printf '{"fixture":true}\n' > "$evidence/manifest.json"
+          fi
+          exit 1
 
       - &check-evidence
         name: Check failure evidence
@@ -80,8 +87,8 @@ jobs:
         with:
           name: ci-test-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/ci-test-evidence/transcript.log
-            ${{ runner.temp }}/ci-test-evidence/manifest.json
+            ${{ runner.temp }}/ci-test-evidence/nonexistent-transcript.log
+            ${{ runner.temp }}/ci-test-evidence/nonexistent-manifest.json
           retention-days: 7
           if-no-files-found: error
 
@@ -144,12 +151,13 @@ jobs:
   validate:
     name: Validate
     needs: [control-plane-tests, web-tests, package-checks]
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - name: Report validation verdict
-        if: ${{ always() }}
+        id: verdict
+        if: ${{ !cancelled() }}
         env:
           CONTROL_PLANE_RESULT: ${{ needs.control-plane-tests.result }}
           WEB_RESULT: ${{ needs.web-tests.result }}
@@ -163,9 +171,8 @@ jobs:
             exit 1
           fi
 
-      # Status functions are allowed in if, not env. Check after reporting results.
-      - name: Reject workflow cancellation
-        if: ${{ cancelled() }}
+      - name: Require a completed successful verdict
+        if: ${{ always() && steps.verdict.outcome != 'success' }}
         run: |
-          echo '::error::Workflow was cancelled before Validate finished.'
+          echo '::error::Validation did not complete successfully.'
           exit 1
