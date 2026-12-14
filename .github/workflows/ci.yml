@@ -16,7 +16,7 @@ jobs:
     name: Control-plane tests
     runs-on: ubuntu-latest
     steps:
-      - run: sleep 110
+      - run: echo neutral-success
   web-tests:
     name: Web tests
     runs-on: ubuntu-latest
