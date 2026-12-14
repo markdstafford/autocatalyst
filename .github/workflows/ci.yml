@@ -13,33 +13,116 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CI_EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
 jobs:
-  validate:
-    name: Validate
+  control-plane-tests:
+    name: Control-plane tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      CI_JOB_NAME: Control-plane tests
     steps:
-      - name: Checkout
+      - &checkout
+        name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
 
-      - name: Set up pnpm
+      - &pnpm
+        name: Set up pnpm
         uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
 
-      - name: Set up Node.js
+      - &node
+        name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
           cache: pnpm
 
-      - name: Configure git identity for tests
+      - &git-identity
+        name: Configure git identity for tests
         run: |
           git config --global user.name 'CI tests'
           git config --global user.email 'ci-tests@example.invalid'
 
-      - name: Install dependencies
+      - &install
+        name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      # Gate tests on a successful build. The test target still declares the build
+      # dependency and Nx can reuse it from this job's local task cache.
+      - name: Build control plane and its dependencies
+        run: pnpm exec nx run control-plane:build
+
+      - &test
+        name: Test
+        id: test
+        run: node tools/ci/run-tests.mjs
+
+      - &check-evidence
+        name: Check failure evidence
+        id: check-evidence
+        if: ${{ failure() && steps.test.outcome == 'failure' }}
+        run: |
+          evidence="$RUNNER_TEMP/ci-test-evidence"
+          if [[ ! -s "$evidence/transcript.log" || ! -s "$evidence/manifest.json" ]]; then
+            echo '::error::Missing CI test evidence: expected a nonempty transcript and identity manifest.'
+            exit 1
+          fi
+
+      - &upload-evidence
+        name: Upload failure evidence
+        id: upload-evidence
+        if: ${{ failure() && steps.test.outcome == 'failure' && steps.check-evidence.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-test-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ci-test-evidence/transcript.log
+            ${{ runner.temp }}/ci-test-evidence/manifest.json
+          retention-days: 7
+          if-no-files-found: error
+
+      - &report-upload-error
+        name: Report missing upload
+        if: ${{ failure() && steps.upload-evidence.outcome == 'failure' }}
+        run: |
+          echo '::error::Missing CI test evidence artifact: upload did not succeed.'
+
+  web-tests:
+    name: Web tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CI_JOB_NAME: Web tests
+    steps:
+      - *checkout
+      - *pnpm
+      - *node
+      - *git-identity
+      - *install
+      - *test
+      - *check-evidence
+      - *upload-evidence
+      - *report-upload-error
+
+  package-checks:
+    name: Build, lint, and package tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CI_JOB_NAME: Build, lint, and package tests
+    steps:
+      - *checkout
+      - *pnpm
+      - *node
+      - *git-identity
+      - *install
+
+      - name: Check Nx test target parity
+        run: node tools/ci/check-test-parity.mjs
 
       - name: Build
         run: pnpm build
@@ -50,8 +133,39 @@ jobs:
       - name: Lint
         run: pnpm lint
 
-      - name: Test
-        run: pnpm test
+      - *test
+      - *check-evidence
+      - *upload-evidence
+      - *report-upload-error
 
       - name: Boundary checks
         run: pnpm test:boundaries
+
+  validate:
+    name: Validate
+    needs: [control-plane-tests, web-tests, package-checks]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Report validation verdict
+        id: verdict
+        if: ${{ !cancelled() }}
+        env:
+          CONTROL_PLANE_RESULT: ${{ needs.control-plane-tests.result }}
+          WEB_RESULT: ${{ needs.web-tests.result }}
+          PACKAGE_RESULT: ${{ needs.package-checks.result }}
+        run: |
+          printf 'control-plane-tests: %s\nweb-tests: %s\npackage-checks: %s\n' \
+            "$CONTROL_PLANE_RESULT" "$WEB_RESULT" "$PACKAGE_RESULT"
+          if [[ "$CONTROL_PLANE_RESULT" != success ||
+                "$WEB_RESULT" != success || "$PACKAGE_RESULT" != success ]]; then
+            echo '::error::Validation requires three successful work jobs.'
+            exit 1
+          fi
+
+      - name: Reject non-successful verdict
+        if: ${{ always() && steps.verdict.outcome != 'success' }}
+        run: |
+          echo '::error::Validation verdict did not succeed.'
+          exit 1
