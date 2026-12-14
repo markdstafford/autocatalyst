@@ -144,12 +144,13 @@ jobs:
   validate:
     name: Validate
     needs: [control-plane-tests, web-tests, package-checks]
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - name: Report validation verdict
-        if: ${{ always() }}
+        id: verdict
+        if: ${{ !cancelled() }}
         env:
           CONTROL_PLANE_RESULT: ${{ needs.control-plane-tests.result }}
           WEB_RESULT: ${{ needs.web-tests.result }}
@@ -163,9 +164,8 @@ jobs:
             exit 1
           fi
 
-      # Status functions are allowed in if, not env. Check after reporting results.
-      - name: Reject workflow cancellation
-        if: ${{ cancelled() }}
+      - name: Reject non-successful verdict
+        if: ${{ always() && steps.verdict.outcome != 'success' }}
         run: |
-          echo '::error::Workflow was cancelled before Validate finished.'
+          echo '::error::Validation verdict did not succeed.'
           exit 1

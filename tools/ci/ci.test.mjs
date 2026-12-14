@@ -149,22 +149,27 @@ test('Actions status functions are only used in supported job and step condition
   assertStatusFunctionLocations(workflow);
 });
 
-test('Validate always reports the three direct dependencies and ends with a cancellation guard', () => {
+test('Validate is cancellable at the job and verdict step and rejects any non-success verdict', () => {
   const job = workflow.jobs.validate;
+  assert.equal(job.name, 'Validate');
   assert.deepEqual(job.needs, ['control-plane-tests', 'web-tests', 'package-checks']);
-  assert.equal(job.if, '${{ always() }}');
+  assert.equal(job.if, '${{ !cancelled() }}');
+  assert.equal(job['continue-on-error'], undefined);
   assert.equal(job.steps.length, 2);
-  const [report, cancel] = job.steps;
-  assert.equal(report.if, '${{ always() }}');
+  const [report, reject] = job.steps;
+  assert.equal(report.id, 'verdict');
+  assert.equal(report.if, '${{ !cancelled() }}');
   assert.deepEqual(report.env, {
     CONTROL_PLANE_RESULT: '${{ needs.control-plane-tests.result }}',
     WEB_RESULT: '${{ needs.web-tests.result }}',
     PACKAGE_RESULT: '${{ needs.package-checks.result }}'
   });
-  assert.equal(cancel.if, '${{ cancelled() }}');
-  const result = spawnSync('bash', ['-c', cancel.run], { encoding: 'utf8' });
+  assert.equal(report['continue-on-error'], undefined);
+  assert.equal(reject['continue-on-error'], undefined);
+  assert.equal(reject.if, "${{ always() && steps.verdict.outcome != 'success' }}");
+  const result = spawnSync('bash', ['-c', reject.run], { encoding: 'utf8' });
   assert.equal(result.status, 1);
-  assert.match(result.stdout, /::error::.*cancelled/);
+  assert.match(result.stdout, /::error::Validation verdict did not succeed/);
 });
 
 test('the actual Validate report fails closed on non-success dependency results', () => {
@@ -173,12 +178,19 @@ test('the actual Validate report fails closed on non-success dependency results'
     CONTROL_PLANE_RESULT: 'success', WEB_RESULT: 'success', PACKAGE_RESULT: 'success'
   };
   const run = env => spawnSync('bash', ['-c', script], { encoding: 'utf8', env });
-  assert.equal(run(success).status, 0);
-  for (const name of ['CONTROL_PLANE_RESULT', 'WEB_RESULT', 'PACKAGE_RESULT']) {
+  const passing = run(success);
+  assert.equal(passing.status, 0);
+  assert.equal(passing.stdout, 'control-plane-tests: success\nweb-tests: success\npackage-checks: success\n');
+  for (const name of Object.keys(success)) {
     for (const state of ['failure', 'skipped', 'cancelled', 'neutral', '', 'unexpected']) {
       const result = run({ ...success, [name]: state });
       assert.equal(result.status, 1, `${name}: ${state}`);
       assert.match(result.stdout, /::error::Validation requires/);
     }
+    const missing = { ...success };
+    delete missing[name];
+    const result = run(missing);
+    assert.equal(result.status, 1, `${name}: missing`);
+    assert.match(result.stdout, /::error::Validation requires/);
   }
 });

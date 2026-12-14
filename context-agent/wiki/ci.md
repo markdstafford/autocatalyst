@@ -34,12 +34,13 @@ needed by core and SDK). `execution:build` also runs `execution:verify-skills` a
 `dist/src/skills/assets`. That does not replace the package job's upstream/dist check.
 
 The required job ID remains `validate` (displayed as **Validate**). It runs only the
-fail-closed verdict, with three direct dependencies and a two-minute timeout. The job and
-result-reporting step use `always()`; the report fails unless all three results are exactly
-`success`. A final step fails if `cancelled()` is true, so a passing report alone cannot
-complete a green job. This supplies the cancellation signal through the final step's `if`
-rather than the spec's literal pass-to-script wiring: GitHub does not allow status functions
-in step `env`. The aggregate neither reads nor forwards work-job evidence.
+fail-closed verdict, with three direct dependencies and a two-minute timeout. The job and the
+`verdict` step use `!cancelled()`, so workflow cancellation can stop either without hiding
+failed or skipped dependency results when the workflow is still live. The report fails unless
+all three results are exactly `success`. The final step explicitly fails on
+`always() && steps.verdict.outcome != 'success'`; it is not a cancellation detector. Keep
+status functions in `if`, not step `env`. The aggregate neither reads nor forwards work-job
+evidence.
 
 ## Finding failure evidence
 
@@ -85,11 +86,12 @@ fidelity command could not resolve `github.com`; its upstream comparison remains
 
 **Local evidence and verdict exercises.** After installing workspace dependencies,
 `node --test tools/ci/ci.test.mjs` passed ten tests. The verdict checks parse the actual YAML,
-verify status-function locations and the final cancellation guard, and exercise the shell
-steps for cancellation, success, failure, skip, and missing or unexpected dependency
-results. The status-function check reproduced the invalid `env` placement before the fix.
-The suite also exercised
-nonzero status preservation, missing/empty evidence, and inert bounded replay. A scratch
+verify both cancellation conditions and the final outcome guard, and exercise the failure
+step and the report for success, failure, skip, canceled dependencies, and missing or
+unexpected results. The check for both cancellation conditions rejected the old job-level
+`always()`; the status-function check previously caught the invalid `env` placement.
+The suite also exercised nonzero status preservation, missing/empty evidence, and inert
+bounded replay. A scratch
 run of each pinned Nx production selector with a temporary neutral Vitest assertion
 confirmed all 4,096 numbered markers in order, the separate stderr marker, exit 1, and
 the final assertion in its transcript and ordinary replay. The three full test transcripts
@@ -100,7 +102,21 @@ projects. A subsequent unmodified web run through the capture wrapper reported 1
 1,412 passing tests in its replay and produced no failure manifest. These are local producer
 checks, not hosted coverage or artifact verification.
 
-**How to qualify on GitHub (pending).** Check successful PR and main push runs for the full
+**Hosted cancellation probes (#268).** The repair feedback records these disposable runs:
+
+- [49164405356](https://github.com/markdstafford/autocatalyst/actions/runs/49164405356):
+  canceling during the verdict left **Validate** successful with the old job-level `always()`;
+  the final `cancelled()` guard did not run.
+- [49203716579](https://github.com/markdstafford/autocatalyst/actions/runs/49203716579):
+  canceling before fan-in yielded a canceled **Validate** check run from the required
+  GitHub Actions app (`15368`).
+- [49203716064](https://github.com/markdstafford/autocatalyst/actions/runs/49203716064):
+  canceling during the verdict yielded a canceled **Validate** check run from the same app.
+
+The last two probes used the job and step conditions and outcome guard above, with timing
+delays only in the disposable workflows. They do not qualify the repaired candidate itself.
+
+**Remaining GitHub qualification.** Check successful PR and main push runs for the full
 inventory. On authorized disposable qualification runs, copy
 `tools/ci/fixtures/ci-transcript.spec.ts` into one selected project's `src/` at a time
 (control plane, web, and one package such as API contract); never keep it in the active target
@@ -112,9 +128,9 @@ Validate. Test manual cancellation before fan-in and around verdict, job failure
 with a live aggregate, and supersession on the same ref. Confirm an unfinished canceled
 attempt cannot satisfy the required check. Fixtures cannot establish GitHub's behavior here.
 
-**Hosted timing and rollout (pending).** No authorized hosted runs, job IDs, artifact uploads,
-or matched runner samples were available in this implementation turn. The previous 9m 34s
-(PR #265) and 8m 55s (main) successful runs are historical context, not matched comparisons.
+**Hosted timing and rollout (pending).** The cancellation probes do not provide matched runner
+samples or artifact qualification. The previous 9m 34s (PR #265) and 8m 55s (main) successful
+runs are historical context, not matched comparisons.
 Use at least two successful before/after pairs on equivalent trees and lockfiles, same event
 and runner class. Record links/attempts, image, cache state, head/checkout, queue time,
 checkout/setup/install, test phases and exact target counts. Record actual target timestamps
