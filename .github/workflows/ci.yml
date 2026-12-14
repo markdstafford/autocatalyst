@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [qualification/266-verdict-job-before]
+    branches: [qualification/266-verdict-supersession]
 
 permissions:
   contents: read
