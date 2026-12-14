@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [qualification/266-cancellation-20261213]
+    branches: [qualification/266-verdict-step-during]
 
 permissions:
   contents: read
@@ -36,7 +36,8 @@ jobs:
     timeout-minutes: 2
     steps:
       - name: Report validation verdict
-        if: ${{ always() }}
+        id: verdict
+        if: ${{ !cancelled() }}
         env:
           CONTROL_PLANE_RESULT: ${{ needs.control-plane-tests.result }}
           WEB_RESULT: ${{ needs.web-tests.result }}
@@ -51,9 +52,8 @@ jobs:
             exit 1
           fi
 
-      # Status functions are allowed in if, not env. Check after reporting results.
-      - name: Reject workflow cancellation
-        if: ${{ cancelled() }}
+      - name: Require a completed successful verdict
+        if: ${{ always() && steps.verdict.outcome != 'success' }}
         run: |
-          echo '::error::Workflow was cancelled before Validate finished.'
+          echo '::error::Validation did not complete successfully.'
           exit 1
