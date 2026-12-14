@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [qualification/266-verdict-job-during]
+    branches: [qualification/266-verdict-job-skipped]
 
 permissions:
   contents: read
@@ -14,6 +14,7 @@ concurrency:
 jobs:
   control-plane-tests:
     name: Control-plane tests
+    if: ${{ false }}
     runs-on: ubuntu-latest
     steps:
       - run: echo neutral-success
@@ -43,7 +44,6 @@ jobs:
           WEB_RESULT: ${{ needs.web-tests.result }}
           PACKAGE_RESULT: ${{ needs.package-checks.result }}
         run: |
-          sleep 75
           printf 'control-plane-tests: %s\nweb-tests: %s\npackage-checks: %s\n' \
             "$CONTROL_PLANE_RESULT" "$WEB_RESULT" "$PACKAGE_RESULT"
           if [[ "$CONTROL_PLANE_RESULT" != success ||
