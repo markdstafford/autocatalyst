@@ -1,19 +1,21 @@
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { lstat, mkdtemp, mkdir, readlink, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, mkdir, readFile, readlink, realpath, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
-import { codexAgentAdapterId, codexBusinessAdapterId, codexProviderKind } from '@autocatalyst/codex-agent-adapter';
+import { codexAgentAdapterId, codexBusinessAdapterId, codexProviderKind, createCodexAgentAdapter } from '@autocatalyst/codex-agent-adapter';
 import { claudeProviderKind, claudeSubscriptionAdapterId } from '@autocatalyst/claude-agent-adapter';
-import { nativeHistoryLeaseOwner, privateConversationDirectory, type MaterializedExecutionEnvironment,
-  type ResolvedAgentRunnerProfile } from '@autocatalyst/execution';
+import { createAgentConnection, createAgentOrchestratorRunner, createExecutionEntryPoint,
+  createStepResultContractRegistry, IMPLEMENTER_DISPOSITIONS_SCHEMA_ID, nativeHistoryLeaseOwner,
+  privateConversationDirectory, registerImplementerDispositionsResultContract, type MaterializedExecutionEnvironment,
+  type NativeConversationTurn, type ResolvedAgentRunnerProfile } from '@autocatalyst/execution';
 import { applyRunDirective, recordExecutionSession, runWorkflows, startRunLifecycle } from '@autocatalyst/core';
 import { createDrizzleDomainRepositories, createSqliteDatabase, DrizzleAgentConversationRepository,
   migrateSqliteDatabase } from '@autocatalyst/persistence';
 import { createNativeHistoryLaunch } from './native-history-launch.js';
-import { createReviewedAttemptPort } from './reviewed-conversation.js';
+import { createFreshConversationResolver, createReviewedAttemptPort, reviewedWorkspaceProof } from './reviewed-conversation.js';
 
 // Scripted supervisor models the process boundary, not native execution or OS confinement.
 const script = `
@@ -35,6 +37,16 @@ if (action === 'describe') {
   const actual = provider === 'codex' ? process.env.CODEX_HOME : process.env.CLAUDE_CONFIG_DIR;
   if (actual !== home) process.exit(12);
   writeFileSync(join(home, provider === 'codex' ? 'sessions' : 'projects', 'fixture'), 'synthetic');
+  const separator = process.argv.indexOf('--', 8);
+  const args = separator < 0 ? [] : process.argv.slice(separator + 1);
+  if (args.length) {
+    // Run the scripted transport inside the bridge for the wire comparison.
+    // This does not model production confinement or qualify this bridge.
+    const executable = join(__dirname, 'native.cjs');
+    process.env.AC_SCRIPTED_WRITER = a;
+    process.argv = [process.execPath, executable, ...args];
+    require(executable);
+  }
 } else {
   const reserved = join(__dirname, a+'.reserved');
   const sealed = join(__dirname, a+'.sealed');
@@ -272,6 +284,91 @@ describe('production native history composition', () => {
       expect(await launch.admit(ordinary)).toBeUndefined();
     });
   });
+
+  it('cannot supervise an ephemeral Codex turn with the existing retained launch grant', async () => {
+    await fixture(async ({ host, base, input, workspaceRoot }) => {
+      const work = await input('run_fresh');
+      const original = work.environment;
+      const ws = original.workspace;
+      if (ws.shape !== 'two_roots') throw new Error('Expected two roots.');
+      const hostRepository = join(base, 'host');
+      await mkdir(hostRepository);
+      const git = promisify(execFile);
+      const options = { cwd: hostRepository, timeout: 5000,
+        env: { PATH: process.env['PATH'], GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } };
+      await git('git', ['init', '-b', 'main', '--template='], options);
+      await git('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+        '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-m', 'base'], options);
+      await rmdir(ws.repoRoot);
+      await git('git', ['worktree', 'add', '-b', ws.branchName, ws.repoRoot], options);
+
+      const binary = join(base, 'native.cjs');
+      const trace = join(base, 'launch.jsonl');
+      const fixtureScript = await readFile(new URL('./fixtures/checkout-writer-launch.cjs', import.meta.url), 'utf8');
+      await writeFile(binary, '#!' + process.execPath + '\n' + fixtureScript);
+      const environment = { ...original, toolPolicy: { ...original.toolPolicy, allowedTools: ['shell'] },
+        context: { ...original.context, task: { ...original.context.task, inputs: { role: 'implementer' } } } };
+      const generation = await reviewedWorkspaceProof(environment, workspaceRoot, hostRepository);
+      if (!generation) throw new Error('Expected a new attributable worktree.');
+      const profile: ResolvedAgentRunnerProfile = {
+        ...work.profile, mode: 'agent', profileName: 'fixture', connectionMechanism: 'process_environment',
+        model: { provider: 'openai', model: 'fixture' }, endpoint: {}, inferenceSettings: {}
+      };
+      const launch = createNativeHistoryLaunch(host, build => build.confinementBuild === 'scripted');
+      const freshHandoff = 'Durable handoff: continue from the saved fixture checkpoint.';
+      const registry = registerImplementerDispositionsResultContract(createStepResultContractRegistry());
+      async function execute(prepareConversation: () => Promise<NativeConversationTurn>) {
+        const adapter = createCodexAgentAdapter({ authentication: 'business_sign_in', codexBinary: binary });
+        const telemetryContext = { runId: environment.context.run.id, step: 'implementation.build', role: 'implementer' };
+        const connection = await createAgentConnection({
+          profile, telemetryContext, credentialReference: { required: false },
+          credentialResolver: { async resolveCredential() { throw new Error('Unexpected credential lookup.'); } }
+        });
+        const entry = createExecutionEntryPoint({
+          runner: createAgentOrchestratorRunner({ adapter, profile, telemetryContext, connection }),
+          materialize: async () => environment,
+          resultValidation: { mode: 'scratch_file', contractRegistry: registry, step: 'implementation.build',
+            schemaId: IMPLEMENTER_DISPOSITIONS_SCHEMA_ID, resultFile: 'fixture-result.json' }
+        });
+        const events = [];
+        for await (const event of entry.execute({ context: environment.context, attemptId: 'sess_' + randomUUID(),
+          freshHandoff, prepareConversation, signal: AbortSignal.timeout(5000) })) events.push(event);
+        expect(events.at(-1)).toMatchObject({ type: 'runner_terminal_result', result: { directive: 'advance' } });
+      }
+      async function readTrace() {
+        return (await readFile(trace, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as unknown);
+      }
+
+      // Same business profile and worktree in both routes. The existing fresh route
+      // spends its auth probe and writable submission outside the supervisor.
+      await execute(() => launch.protectFresh(createFreshConversationResolver())(environment, profile));
+      const freshTrace = await readTrace();
+      expect(freshTrace).toEqual([
+        { method: 'initialize', cwd: ws.repoRoot, home: null, writer: null },
+        { method: 'initialize', cwd: ws.repoRoot, home: null, writer: null },
+        { method: 'thread/start', ephemeral: true },
+        { method: 'turn/start', prompt: expect.stringContaining(freshHandoff) }
+      ]);
+      expect(await nativeHistoryLeaseOwner(host.homes.codex)).toBeNull();
+
+      // Positive control for reachability of the existing supervisor. With no resume handle,
+      // it still uses the retained login and turns persistence on. It is not the approved fresh path.
+      const opened = await (await launch.admit({ ...work, environment, profile, generation }))?.open();
+      if (!opened) throw new Error('Expected an available scripted retained launch.');
+      try {
+        const owner = await nativeHistoryLeaseOwner(host.homes.codex);
+        expect(owner).toMatchObject({ generation, runId: environment.context.run.id });
+        await execute(async () => ({ ...opened.native, mode: 'retained', completed() {} }));
+        expect((await readTrace()).slice(freshTrace.length)).toEqual([
+          { method: 'initialize', cwd: ws.repoRoot, home: host.homes.codex, writer: owner?.writerIdentity },
+          { method: 'thread/start', ephemeral: false },
+          { method: 'turn/start', prompt: expect.stringContaining(freshHandoff) }
+        ]);
+      } finally {
+        await opened.finish?.();
+      }
+    });
+  }, 15_000);
 
   it('protects fresh fallback and pinned publication copies without assigning a lease', async () => {
     await fixture(async ({ host, workspaceRoot, input }) => {

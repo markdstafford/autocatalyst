@@ -36,3 +36,34 @@ The original two regressions and independent review of `24631cd8` remain the bas
 3. Keep a live grant until the resource retires: deny inter-turn host commits and cleanup until exact whole-resource stop. This preserves the live handle but blocks the current convergence sequence, which commits between turns; waiting for idle expiry does not resolve custody.
 
 Do not build a partial admission or checkout release path while that choice is unresolved. These tests are negative evidence against existing release signals, not acceptance tests for an enrolled checkout, production activation, or #233.
+
+## Cold-handoff follow-on
+
+Mark approved option 2 for newly enrolled checkouts only. The remaining blocker is at launch, not at
+lease retirement. In `native-history-launch.spec.ts`, **cannot supervise an ephemeral Codex turn with
+the existing retained launch grant** uses the real execution entry point, Codex Business adapter,
+and v1 bridge composition on the same newly created linked worktree. The normal handoff input
+reaches both turns' prompts. On the fresh route, two App Servers initialize in the checkout (auth probe and turn) without
+a reservation, and the thread starts with `ephemeral: true`. The v1 positive control has no resume
+handle but runs in the reserved dedicated home with `ephemeral: false`. It proves the bridge is
+reachable, not that v1 can supervise fresh writes or that the fixture can prove descendant exit.
+
+The v1 bridge accepts a dedicated history home and scope; `NativeConversationTurn.fresh_only` has
+no reserved spawn capability. A retained receipt cannot name either default fresh process.
+The native verification lease has only a launch barrier and process-group tracking; the VM stop
+receipt applies to an isolated verification copy, not a writer of the canonical checkout. The
+existing Git post-commit regression still rules out using ordinary command return as host proof.
+
+**Human input needed before implementation:** Approve a cold-writer mode on a trusted supervisor
+that keeps the current login, ephemeral thread, and tool policy. Reserve before any writable
+checkout access, verify the account in the supervised process or cover the separate auth probe,
+and bind whole-writer stop to the checkout incarnation and attempt. Limit Git to a proven bounded
+command profile or supervise its helpers too. Alternatively, separately authorize the existing
+dedicated-home retained route for this cohort as a different product behavior. Even without resume
+it persists history and leases the home exclusively; it still needs host-command proof and
+qualification of the supervisor's containment. Without either decision, keep custody inactive.
+
+No checkout was enrolled and no host writer was admitted on fixture evidence. Other Codex routes,
+Claude, OpenAI, retries, retained repair, spec/Docs writers, verification, and lifecycle operations
+remain unqualified. The two original regressions and independent review of the earlier commits are
+unchanged. No service restart, platform qualification, #263 change, or #233 activation is implied.

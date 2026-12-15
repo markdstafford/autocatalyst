@@ -291,6 +291,12 @@ Last updated: 2026-12-12 (Normal build implementer conversation rotation, #251).
   resource close, late writes after cancellation and transport loss, and owner-process death
   using an isolated nested test process. `native-history-launch.spec.ts` shows the retained
   supervisor cannot lend a reservation to the ordinary Codex profile for the same run.
+- The same suite's `cannot supervise an ephemeral Codex turn with the existing retained launch
+  grant` test and `src/fixtures/checkout-writer-launch.cjs` compare wire traces on one new linked
+  worktree with the same Business profile: the fresh handoff reaches an unreserved ephemeral
+  turn, while the existing v1 reservation reaches only the dedicated, persistent route.
+  This is a launch-capability test, not checkout enrollment or a stop proof. Run
+  `pnpm nx test control-plane -- native-history-launch.spec.ts -t "cannot supervise"`.
 - No custody gate or production enrollment is enabled. See
   [the proof-boundary decision](../decisions/checkout-writer-proof-boundary.md) before extending
   the launch or checkout lifecycle. The evidence does not qualify any retained proof for cold
