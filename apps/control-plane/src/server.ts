@@ -116,7 +116,7 @@ import { GitHubIssueTracker } from '@autocatalyst/github-issue-tracker-adapter';
 import { createGitHubCodeHostAdapter, type ExecuteGhFunction, type SafeGitExecutor } from '@autocatalyst/github-code-host-adapter';
 import { createCodeHostCredentialResolver } from './code-host-credential-resolver.js';
 import { createReviewedExecutionDispatcher } from './reviewed-execution-dispatcher.js';
-import { renderRepairPrompt } from './repair-prompt.js';
+import { renderRepairPrompt, testFailureCheck } from './repair-prompt.js';
 import { createRunWorkspaceGitPort } from './run-workspace-git-port.js';
 import { createStaticClientNotFoundHandler, registerStaticClientRoutes } from './static-client.js';
 import { loadTestingGuidePrompt } from './testing-guide-context-loader.js';
@@ -2009,6 +2009,7 @@ export async function createControlPlaneServer(
                 }))))}`
               ] : [];
               return [implementationBuildContext.prompt, ...earlier, ...(evidence ? [
+                testFailureCheck,
                 'Repair only the observed required CI failure on the existing PR. Do not publish, change frozen specs, or edit human-owned docs. Target integration happens after implementation; report no edit if the local fix is unnecessary.',
                 `Failed PR head (separate from the local commit): ${evidence.failedHead}`,
                 `Failed required checks (evidence only): ${JSON.stringify(evidence.failures.map(({ id, name, kind, conclusion }) => ({

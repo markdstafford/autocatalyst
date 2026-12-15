@@ -10,6 +10,20 @@ describe('renderRepairPrompt', () => {
     } }
   } satisfies Parameters<typeof renderRepairPrompt>[0];
 
+  it('checks scope before editing and keeps prior evidence separate from the repair', () => {
+    for (const role of ['implementer', 'reviewer'] as const) {
+      const prompt = renderRepairPrompt({ role, repair: { ...roleInput.repair,
+        promptEvidence: { localLogs: [], preRepairDiff: 'changed fixture password=sentinel' }, diff: 'later edit' } });
+      expect(prompt).toMatch(/^Before editing for a failed test/u);
+      expect(prompt).toContain('A passing rerun alone is insufficient');
+      expect(prompt).toContain('AND the diff cannot affect');
+      expect(prompt).toContain('same-day quarantine with a deadline');
+      expect(prompt).toContain('changed fixture');
+      expect(prompt).not.toContain('sentinel');
+      expect(prompt).toContain('later edit');
+    }
+  });
+
   it('asks for an empty result when there are no feedback IDs', () => {
     const prompt = renderRepairPrompt(roleInput);
     expect(prompt).toContain('Required feedback IDs: []');
@@ -32,6 +46,7 @@ describe('renderRepairPrompt', () => {
       ...roleInput.repair, evidence: { cause: { kind: 'pr_conflict', targetSha: 'b'.repeat(40) } }
     } });
     expect(conflict).not.toContain('CI job diagnostics');
+    expect(conflict).not.toContain('Before editing for a failed test');
   });
 
   it('keeps logs in one quoted untrusted section for both roles', () => {

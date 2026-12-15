@@ -3696,6 +3696,11 @@ export class DefaultOrchestrator implements Orchestrator {
         const origin = lane.evidence.cause.kind === 'local' ? lane.evidence.cause.handoff : undefined;
         const latest = lane.lastFailure?.evidence;
         const legacyRepairs = await this.#pullRequestOpenDependencies?.repair?.repository.listByRun(run.id, run.tenant) ?? [];
+        const checkFailure = lane.evidence.cause.kind === 'ci_failure' ||
+          origin?.trigger === 'verification_failed' || latest?.trigger === 'verification_failed';
+        const preRepairDiff = checkFailure && !retained && integration.targetSha
+          ? await git.repairReviewDiff?.(workspace, integration.targetSha, candidateSha).catch(() => undefined)
+          : undefined;
         const promptEvidence = await loadRepairPromptEvidence({
           run, step: runStep, history, workspace, baseline: candidateSha, legacyRepairs,
           ...(artifact ? { artifact } : {}), ...(origin ? { original: origin } : {}), ...(latest ? { latest } : {}),
@@ -3706,7 +3711,8 @@ export class DefaultOrchestrator implements Orchestrator {
         const result = await wiring.engine.run({ ...args, run, runStep, workflow, stepDefinition: getRunStepDefinition('repair')!,
           signal, commitResult: commit, stillOwns, priorRepairBlockers: priorBlockers,
           workspace: { workspaceRepoRoot: workspace.workspaceRepoRoot, workspaceHandle: workspace.branch },
-          repair: { occurrenceId: runStep.id, evidence: lane.evidence, candidateSha, promptEvidence,
+          repair: { occurrenceId: runStep.id, evidence: lane.evidence, candidateSha,
+            promptEvidence: { ...promptEvidence, ...(preRepairDiff ? { preRepairDiff } : {}) },
             ...(conflicts ? { conflicts } : {}), ...(lane.lastFailure ? { lastFailure: lane.lastFailure } : {}) },
           ...(git.repairReviewDiff ? { readRepairDiff: async (head: string) => {
             const baseline = await git.isAncestor?.(workspace, originalRepairBase, head) ? originalRepairBase : lane.candidateSha!;
