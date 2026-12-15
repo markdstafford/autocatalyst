@@ -1193,6 +1193,9 @@ describe('shared repair workflow', () => {
             expect(input.repair?.evidence.cause).toMatchObject({ kind: 'ci_failure', diagnostics: [diagnostic] });
             expect(diagnosticReads).toBe(0);
           }
+          if ((scenario === 'local verification' || scenario === 'queued restart') && input.role === 'implementer') {
+            expect(input.repair?.promptEvidence?.preRepairDiff).toContain('+feature side');
+          }
           if (scenario === 'local verification') expect(input.repair?.promptEvidence?.localLogs[0]?.command).toBe('test -f fix.txt');
           if (input.role === 'reviewer') {
             expect(input.toolPolicyMode).toBe('read_only');

@@ -19,6 +19,8 @@ export interface RepairLocalLog {
 }
 
 export interface RepairPromptEvidence {
+  /** Bounded target-to-candidate excerpt captured before the first edit of this attempt. */
+  readonly preRepairDiff?: string;
   readonly buildSummary?: string;
   readonly spec?: { readonly path: string; readonly sha: string; readonly criteria?: string };
   readonly localLogs: readonly RepairLocalLog[];
