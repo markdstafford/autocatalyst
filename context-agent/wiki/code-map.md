@@ -281,6 +281,17 @@ Last updated: 2026-12-12 (Normal build implementer conversation rotation, #251).
 - `packages/api-contract/src/exact-candidate.ts` defines safe action, refusal and Activity projections. The detail pane uses the returned occurrence and retained SHA, not an operator-supplied ref. Candidate checkpoint internals are stripped from step and event payloads.
 - Focused coverage: `pnpm nx test core -- exact-candidate.spec.ts` (selection); `pnpm nx test control-plane -- publication-git.spec.ts -t "exact reviewed candidate"` (real Git, migrated SQLite and HTTP injection).
 
+## Checkout writer proof boundary (#270)
+
+- `apps/control-plane/src/checkout-writer-custody.integration.spec.ts` and
+  `src/fixtures/checkout-writer.cjs` reproduce a late write after a cold Codex turn and
+  after an ordinary Git post-commit hook, using the real `createRunWorkspaceGitPort.commitFiles`.
+  Run `pnpm nx test control-plane -- checkout-writer-custody.integration.spec.ts`.
+- No custody gate or production enrollment is enabled. See
+  [the proof-boundary decision](../decisions/checkout-writer-proof-boundary.md) before extending
+  the launch or checkout lifecycle. The evidence does not qualify any retained proof for cold
+  launches, live reuse, or host helper effects.
+
 ## Integration and project verification (#230)
 
 - Build guidance pauses (#245): `core/src/build-pause-verification.ts` owns the diagnostic journal,
