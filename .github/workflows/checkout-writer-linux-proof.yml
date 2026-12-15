@@ -1,0 +1,23 @@
+name: Checkout writer Linux proof
+
+on:
+  push:
+    branches: [codex/270-linux-containment-proof]
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-containment:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/checkout-writer-proof
+      - name: Run synthetic cgroup probe
+        run: |
+          uname -sr
+          stat -f -c '%T' /sys/fs/cgroup
+          sudo -n python3 tools/checkout-writer-proof/linux_cgroup_probe.py
