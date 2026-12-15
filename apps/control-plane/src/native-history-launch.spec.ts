@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
-import { codexBusinessAdapterId, codexProviderKind } from '@autocatalyst/codex-agent-adapter';
+import { codexAgentAdapterId, codexBusinessAdapterId, codexProviderKind } from '@autocatalyst/codex-agent-adapter';
 import { claudeProviderKind, claudeSubscriptionAdapterId } from '@autocatalyst/claude-agent-adapter';
 import { nativeHistoryLeaseOwner, privateConversationDirectory, type MaterializedExecutionEnvironment,
   type ResolvedAgentRunnerProfile } from '@autocatalyst/execution';
@@ -257,6 +257,19 @@ describe('production native history composition', () => {
       expect(await check()).toBe(true);
       await expect(lstat(join(workspaceRoot, writer!.runId, privateConversationDirectory, opened!.storageScope)))
         .rejects.toMatchObject({ code: 'ENOENT' });
+    });
+  });
+
+  it('does not provide reserved history authority to an ordinary cold writer of the same run and generation', async () => {
+    await fixture(async ({ host, input }) => {
+      const retained = await input('run_scope');
+      const launch = createNativeHistoryLaunch(host, () => true);
+      const supervised = await (await launch.admit(retained))?.open();
+      expect(supervised?.native.supervisedProcess).toBeDefined();
+      const ordinary = { ...retained, profile: { ...retained.profile, adapterId: codexAgentAdapterId } };
+      expect(await launch.admit(ordinary)).toBeUndefined();
+      expect(await supervised?.finish?.()).toBe(true);
+      expect(await launch.admit(ordinary)).toBeUndefined();
     });
   });
 

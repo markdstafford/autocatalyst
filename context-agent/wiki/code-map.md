@@ -287,6 +287,10 @@ Last updated: 2026-12-12 (Normal build implementer conversation rotation, #251).
   `src/fixtures/checkout-writer.cjs` reproduce a late write after a cold Codex turn and
   after an ordinary Git post-commit hook, using the real `createRunWorkspaceGitPort.commitFiles`.
   Run `pnpm nx test control-plane -- checkout-writer-custody.integration.spec.ts`.
+- Follow-up fixtures exercise inter-turn writes with the real live pool, loss of reuse after
+  resource close, late writes after cancellation and transport loss, and owner-process death
+  using an isolated nested test process. `native-history-launch.spec.ts` shows the retained
+  supervisor cannot lend a reservation to the ordinary Codex profile for the same run.
 - No custody gate or production enrollment is enabled. See
   [the proof-boundary decision](../decisions/checkout-writer-proof-boundary.md) before extending
   the launch or checkout lifecycle. The evidence does not qualify any retained proof for cold

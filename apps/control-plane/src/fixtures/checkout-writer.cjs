@@ -1,4 +1,4 @@
-// Test-only stand-in for a cold App Server or Git post-commit hook. The
+// Test-only stand-in for an App Server or Git post-commit hook. The
 // descendant does nothing except write a fixed marker to a disposable checkout.
 const { spawn } = require('node:child_process');
 const { closeSync, existsSync, openSync, writeFileSync, writeSync } = require('node:fs');
@@ -11,7 +11,7 @@ const scratch = path.join(root, 'scratch');
 const signal = name => path.join(scratch, name);
 
 async function waitFor(predicate) {
-  const deadline = Date.now() + 8_000;
+  const deadline = Date.now() + 15_000;
   while (!predicate()) {
     if (!existsSync(scratch) || Date.now() >= deadline) throw new Error('Fixture barrier closed or expired');
     await delay(10);
@@ -42,16 +42,16 @@ async function startWriter() {
 }
 
 function appServer() {
+  let turns = 0;
   const send = packet => process.stdout.write(JSON.stringify(packet) + '\n');
   createInterface({ input: process.stdin }).on('line', async line => {
     const { id, method, params } = JSON.parse(line);
     const reply = result => send({ id, result });
     const threadId = 'fixture-thread';
-    const turnId = 'fixture-turn';
     switch (method) {
       case 'initialize': reply({}); break;
       case 'initialized': break;
-      case 'account/read': reply({ account: { type: 'chatgpt', planType: 'enterprise' } }); break;
+      case 'account/read': reply({ account: { type: 'chatgpt', email: 'fixture@example.test', planType: 'enterprise' } }); break;
       case 'config/read': reply({ config: {} }); break;
       case 'thread/start':
         if (!params.ephemeral || params.sandbox !== 'workspace-write' ||
@@ -59,14 +59,23 @@ function appServer() {
         reply({ thread: { id: threadId }, model: params.model, modelProvider: 'openai',
           sandbox: { type: 'workspaceWrite', networkAccess: false } });
         break;
-      case 'turn/start':
+      case 'turn/start': {
         if (params.sandboxPolicy?.type !== 'workspaceWrite' || params.sandboxPolicy.networkAccess !== false) process.exit(2);
-        await startWriter();
+        const turnId = `fixture-turn-${++turns}`;
+        if (turns === 1) await startWriter();
+        writeFileSync(signal(turnId), String(process.pid));
         reply({ turn: { id: turnId } });
+        const mode = process.env.AC_WRITER_FIXTURE_MODE;
+        if (mode === 'wait') return;
+        if (mode === 'transport-loss') {
+          await waitFor(() => existsSync(signal('drop-transport')));
+          process.exit(3);
+        }
         send({ method: 'item/completed', params: { threadId, turnId,
           item: { type: 'agentMessage', id: 'fixture-message', text: '{}' } } });
         send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
         break;
+      }
       default: process.exit(2);
     }
   });
