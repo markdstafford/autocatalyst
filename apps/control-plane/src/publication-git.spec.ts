@@ -1,6 +1,6 @@
 import Fastify from 'fastify';
 import { execFile } from 'node:child_process';
-import { appendFile, mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import fs, { appendFile, mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -11,6 +11,7 @@ import { CodeHostError, DefaultControlPlaneService, DefaultOrchestrator, InMemor
   type CodeHostPort, type PullRequestContent, createConvergenceEngine, createPinnedRunWorkflowResolver, createExecutionRunUnitOfWork, createPrActivityReader, startRunLifecycle, type ModelRoutingResolver, type RunRoleWorkInput } from '@autocatalyst/core';
 import { asInternalSqliteDatabase, DrizzleConversationIngressRepository, DrizzleDocsStore, DrizzleRepairLaneRepository, DrizzleRepairRepository, createDrizzleDomainRepositories,
   createSqliteDatabase, migrateSqliteDatabase } from '@autocatalyst/persistence';
+import { createNativeVerification } from './native-verification.js';
 import { createDocsGit } from './docs-git.js';
 import { createPublicationGit, materializePublicationReviewSnapshot } from './publication-git.js';
 import { createRunWorkspaceGitPort } from './run-workspace-git-port.js';
@@ -30,7 +31,7 @@ async function setup(root: string) {
   const remote = join(root, 'remote.git');
   const target = join(root, 'target');
   const workspaceRoot = join(root, 'workspaces');
-  const work = join(workspaceRoot, 'run');
+  const work = join(workspaceRoot, 'repo');
   await mkdir(workspaceRoot);
   await git(root, 'init', '--bare', '-b', 'main', remote);
   await git(root, 'clone', remote, target);
@@ -997,7 +998,7 @@ describe('shared repair workflow', () => {
     expect(await readFile(join(f.work, 'next.txt'), 'utf8')).toBe('new target change');
   }));
 
-  it.each(['local verification', 'before build conflict', 'non-required CI', 'later PR conflict',
+  it.each(['late write during CI repair', 'local verification', 'before build conflict', 'non-required CI', 'later PR conflict',
     'human change request', 'retry with one CI slot', 'attempt exhaustion', 'disabled then human', 'material return',
     'delayed confirmation', 'legacy lifetime carryover', 'conflict cleared without a push',
     'multi-round repair', 'round cap retries', 'queued restart', 'claimed restart', 'VM repair restart', 'independent admissions',
@@ -1030,6 +1031,8 @@ describe('shared repair workflow', () => {
       const targetDrift = scenario === 'last candidate target drift';
       const ciReapproval = scenario === 'last candidate CI reapproval';
       const inheritedCandidate = scenario === 'last candidate inherited commit';
+      const lateWrite = scenario === 'late write during CI repair';
+      let cleanupAttempts = 0;
       const vmRestart = scenario === 'VM repair restart';
       let interruptVmRepair = vmRestart;
       const localFailure = localPass || targetDrift || ['local verification', 'last candidate local fail',
@@ -1039,7 +1042,7 @@ describe('shared repair workflow', () => {
         repoUrl: `file://${f.remote}`, hostRepository: { provider: 'github', owner: 'test', name: 'repo' },
         workspaceRootOverride: null, issueTrackerSetting: null,
         codeHostSetting: { provider: 'github', credentialRef: { id: 'credential', purpose: 'code_host' } }, credentialRefs: [],
-        ...(cleared || skip ? {} : { verification: [{ name: 'Tests', command: 'test -f fix.txt', timeoutSeconds: 10,
+        ...(cleared || skip ? {} : { verification: [{ name: 'Tests', command: lateWrite ? 'test -f fix.txt && mkdir repair-cache' : 'test -f fix.txt', timeoutSeconds: 10,
           ...(vmRestart ? { platform: 'linux' as const } : {}) }] }),
         allowUnsandboxedHostVerification: true });
       const conversation = await repos.conversations.create({ projectId: project.id, owner, tenant: owner.tenantId, identity: 'repair', activeTopicId: null });
@@ -1313,6 +1316,19 @@ describe('shared repair workflow', () => {
             expect(input.candidateSha).toBe(await f.gitPort.readCandidate(f.input));
             verified++;
             tested.push(input.candidateSha);
+            if (lateWrite) {
+              await mkdir(join(f.work, '..', 'scratch'));
+              const native = createNativeVerification('/usr/bin:/bin');
+              const rmdir = fs.rmdir;
+              const fault = vi.spyOn(fs, 'rmdir').mockImplementation(async path => {
+                if (String(path).endsWith('/repair-cache') && ++cleanupAttempts === 1) {
+                  await writeFile(join(String(path), 'late'), 'cache');
+                }
+                await rmdir(path);
+              });
+              try { return await native.execute(input); }
+              finally { fault.mockRestore(); }
+            }
             if (interruptVmRepair && edits > 0) {
               const phases = [{ commandIndex: 0, name: 'Tests', phase: 'check' as const, status: 'running' as const }];
               await input.reportProgress?.(phases);
@@ -1763,6 +1779,13 @@ describe('shared repair workflow', () => {
           expect(await repos.pullRequests.readPublishedHead({ ...scope, pullRequestId: prId! })).toBe(newHead);
           expect(history.at(-1)?.checkpointResult).toMatchObject({ confirmedHeadSha: newHead });
           expect(pushes).toBe(cleared ? 0 : 1);
+          if (lateWrite) {
+            expect(cleanupAttempts).toBe(2);
+            expect(tested).toEqual([newHead]);
+            expect(history.filter(step => step.step === 'pr.verify').at(-1)?.checkpointResult).toMatchObject({
+              activity: { outcome: 'passed', candidateSha: newHead, testedSha: newHead, phases: [{ status: 'passed' }] }
+            });
+          }
           expect(reviews).toBe(1);
           if (conflict) expect((await git(f.work,'show','-s','--format=%P',newHead!)).split(' ')).toEqual([head,targetConflict]);
         }
