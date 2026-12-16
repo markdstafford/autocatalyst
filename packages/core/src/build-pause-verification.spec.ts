@@ -66,6 +66,21 @@ describe('build pause verification custody', () => {
     expect(execute).toHaveBeenCalledTimes(2);
   });
 
+  it.each([false, true])('preserves an advisory native cleanup failure (hold: %s)', async hold => {
+    const execute = async () => ({ outcome: 'blocked' as const, reason: 'verification_cleanup_failed', hold,
+      phases: unstartedPhases(declaration).map(phase => ({ ...phase, status: 'passed' as const, exitCode: 0 })) });
+    const outcome = await verifyBuildPause({
+      activity: { ...base }, interrupted: false, pin: pinDeclaration(declaration),
+      executor: { platform: 'linux', execute, readLog: async () => null },
+      signal: new AbortController().signal, inspect: async () => ({ repoRoot: '/owned/repo' }),
+      authorize: async () => true, report: async () => undefined
+    });
+    expect(outcome).toMatchObject({ outcome: 'blocked', reason: 'verification_cleanup_failed', testedSha: sha,
+      phases: [{ status: 'passed' }] });
+    expect(outcome.cleanup).toBe(hold ? 'inspection_required' : undefined);
+    expect(verificationSatisfied(outcome)).toBe(false);
+  });
+
   it.each(['guest_platform_not_explicit', 'guest_platform_incompatible'] as const)(
     'keeps an enrolled platform block advisory (%s)', async code => {
       const execute = vi.fn();

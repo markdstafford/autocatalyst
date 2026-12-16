@@ -2989,7 +2989,8 @@ export class DefaultOrchestrator implements Orchestrator {
     if (result.bootDurationsMs) activity.bootDurationsMs = result.bootDurationsMs;
     if (result.executorCleanup) activity.executorCleanup = result.executorCleanup;
     if (signal.aborted || result.outcome === 'canceled') throw new StaleDispatchError();
-    if (result.hold) return block('verification_process_state_unknown', true);
+    if (result.hold) return block(result.outcome === 'blocked' && result.reason === 'verification_cleanup_failed'
+      ? result.reason : 'verification_process_state_unknown', true);
     if (exact) {
       const refusal = await this.#checkCandidatePins(run, exact, candidateSha);
       if (refusal) return block(refusal);

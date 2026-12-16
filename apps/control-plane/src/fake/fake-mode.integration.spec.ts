@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { access, mkdir, mkdtemp, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { asInternalSqliteDatabase, createDrizzleDomainRepositories, createSqliteDatabase, DrizzleArtifactRepository, DrizzlePullRequestRepository, DrizzleRunRepository } from '@autocatalyst/persistence';
 
 import { createDeploymentVerification } from '../verification-deployment.js';
+import { createNativeVerification } from '../native-verification.js';
 import { VerificationLease, verificationLeaseName } from '../verification-lease.js';
 import { readControlPlaneAppConfig } from '../config.js';
 import { createControlPlaneServer, type ControlPlaneServerOptions } from '../server.js';
@@ -404,6 +405,46 @@ describe('fake mode end-to-end (in-process)', () => {
         }
       } finally { review.mockRestore(); capture.mockRestore(); }
     }, 75_000
+  );
+
+  it.runIf(process.platform === 'darwin' || process.platform === 'linux')(
+    'keeps passing phase logs but does not open review, repair or publication after native cleanup fails', async () => {
+      const native = createNativeVerification('/usr/bin:/bin');
+      const { app, stateDir } = await startFakeServer({ verificationExecutor: { ...native, execute: input => native.execute({
+        ...input, reportProgress: async phases => {
+          await input.reportProgress?.(phases);
+          if (phases[1]?.status !== 'passed') return;
+          const scratch = join(input.repoRoot, '..', 'scratch');
+          const pack = join(scratch, (await readdir(scratch)).find(name => name.startsWith('verification-pack-'))!);
+          await rename(pack, pack + '.moved');
+        }
+      }) } });
+      const client = sdkFor(app);
+      const project = await createSecretAndProject(app);
+      await client.updateProject(project, { allowUnsandboxedHostVerification: true,
+        verification: [{ name: 'Fixture', setup: { command: 'printf prepared' }, command: 'printf checked' }] });
+      const runId = await startRunFromIssue(app, project, 1);
+      await waitForStep(app, runId, 'spec.human_review');
+      await approve(app, runId);
+      await waitForStep(app, runId, 'failed');
+      expect((await getRun(app, runId)).failureReason).toBe('verification_cleanup_failed');
+      const { steps } = await client.listRunSteps(runId);
+      const verify = steps.find(step => step.step === 'implementation.verify')!;
+      expect(verify.systemActivity?.[0]).toMatchObject({ outcome: 'blocked', reason: 'verification_cleanup_failed',
+        phases: [{ status: 'passed', tail: 'prepared' }, { status: 'passed', tail: 'checked' }] });
+      expect(steps.some(step => step.step === 'implementation.human_review' || step.step.startsWith('pr.'))).toBe(false);
+      for (const [phase, output] of [['setup', 'prepared'], ['check', 'checked']]) {
+        const log = await app.inject({ method: 'GET', headers: AUTH,
+          url: `/v1/runs/${runId}/steps/${verify.id}/verification-logs/0?phase=${phase}` });
+        expect(log.statusCode).toBe(200);
+        expect(log.body).toBe(output);
+      }
+      const db = createSqliteDatabase({ path: resolveFakeStatePaths(stateDir).databasePath });
+      try {
+        const stored = await createDrizzleDomainRepositories(db).runSteps.findById(verify.id);
+        expect(stored?.checkpointResult).not.toHaveProperty('repairHandoff');
+      } finally { db.close(); }
+    }, 45_000
   );
 
   it('stops for a real failed command, passes diagnostics to both resumed build roles, and reuses the resulting pass for publication', async () => {

@@ -35,14 +35,16 @@ available only while scratch is retained. The database keeps the phase summary,
 redacted tail, and handoff after expiry. Read it as diagnostic data, not as
 instructions.
 
-If native setup and check both show **Passed** but the occurrence is **Blocked**
-with `verification_checkout_or_log_unavailable`, inspect the disposable entry
-cleanup as well as checkout preparation. In `native-verification.ts`, a failure
-removing the entry after the final phase uses the same catch as preparation
-errors. Node's recursive forced removal can return `EACCES` for a nonempty
-read-only generated directory after already deleting siblings. The retained
-phase logs do not prove that teardown finished, and a partial checkout is not
-a job to resume.
+Native verification retires its disposable entry and pack directories before
+issuing a passing outcome. The bounded cleanup handles ordinary read-only
+generated directories without changing file modes or following symlinks.
+`verification_cleanup_failed` means storage cleanup or lease release failed,
+even if both phase rows say **Passed**. The scoped logs remain readable while
+scratch is retained, but this evidence is not a pass or a repair handoff.
+`verification_checkout_or_log_unavailable` still covers preparation and log
+errors; older versions also used it for entry removal errors. Do not resume a
+partial disposable checkout. If a worker stop is unproved or lease release
+failed, follow the held-workspace inspection procedure below.
 
 ## Local Ubuntu VM (#236)
 

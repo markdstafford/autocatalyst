@@ -113,7 +113,7 @@ function safePhases(declaration: ProjectVerification, phases: readonly Verificat
 
 const executorReasons = new Set(['verification_executor_unavailable', 'verification_platform_mismatch',
   'verification_scratch_unavailable', 'verification_workspace_unavailable', 'verification_process_state_unknown',
-  'verification_log_unavailable', 'verification_checkout_or_log_unavailable', 'verification_checkout_submodule',
+  'verification_log_unavailable', 'verification_checkout_or_log_unavailable', 'verification_cleanup_failed', 'verification_checkout_submodule',
   'verification_checkout_transformed']);
 
 export async function verifyBuildPause(input: {
@@ -195,7 +195,8 @@ export async function verifyBuildPause(input: {
   }
   const settled = await input.inspect(false);
   if (result?.hold || settled.hold || activity.phases?.some(phase => phase.termination === 'cleanup_unproved')) {
-    return block('verification_process_state_unknown', true);
+    return block(result?.outcome === 'blocked' && result.reason === 'verification_cleanup_failed'
+      ? result.reason : 'verification_process_state_unknown', true);
   }
   if (activity.phases) activity.phases = activity.phases.map(phase => phase.status === 'running'
     ? { ...phase, status: 'not_run' } : phase);

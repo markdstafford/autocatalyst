@@ -48,6 +48,23 @@ it('distinguishes unavailable pause verification from a failed phase and a valid
   expect(screen.getByText('Not run — no project verification declared')).toBeDefined();
 });
 
+it('names native cleanup failure separately from passing commands', () => {
+  const step = attempt('implementation.verify', 0, 0, 1);
+  render(<VerificationEvidence step={{ ...step, systemActivity: [{
+    kind: 'project_verification', key: step.id, placement: 'after_build', timestamp: at(1),
+    outcome: 'blocked', reason: 'verification_cleanup_failed',
+    phases: [
+      { commandIndex: 0, name: 'Fixture', phase: 'setup', status: 'passed' },
+      { commandIndex: 0, name: 'Fixture', phase: 'check', status: 'passed' }
+    ]
+  }] }} />);
+  expect(screen.getByText('Blocked')).toBeDefined();
+  expect(screen.getByText(/Native verification cleanup failed/u)).toBeDefined();
+  expect(screen.getByText('Fixture · setup · passed')).toBeDefined();
+  expect(screen.getByText('Fixture · check · passed')).toBeDefined();
+  expect(screen.queryByText(/could not be prepared/u)).toBeNull();
+});
+
 it.each([
   ['after_build', 'Blocked', 'guest_platform_not_explicit', 'does not declare a platform'],
   ['after_build', 'Blocked', 'guest_platform_incompatible', 'requires macOS'],
