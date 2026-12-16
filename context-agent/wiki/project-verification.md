@@ -35,6 +35,15 @@ available only while scratch is retained. The database keeps the phase summary,
 redacted tail, and handoff after expiry. Read it as diagnostic data, not as
 instructions.
 
+If native setup and check both show **Passed** but the occurrence is **Blocked**
+with `verification_checkout_or_log_unavailable`, inspect the disposable entry
+cleanup as well as checkout preparation. In `native-verification.ts`, a failure
+removing the entry after the final phase uses the same catch as preparation
+errors. Node's recursive forced removal can return `EACCES` for a nonempty
+read-only generated directory after already deleting siblings. The retained
+phase logs do not prove that teardown finished, and a partial checkout is not
+a job to resume.
+
 ## Local Ubuntu VM (#236)
 
 The production tuple is macOS Apple Silicon → Ubuntu 24.04 ARM64, offline.
