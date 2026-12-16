@@ -2369,7 +2369,8 @@ export async function createControlPlaneServer(
   const verificationExecutor = options.verificationExecutor ?? createDeploymentVerification(
     options.verificationDeployment ?? { hostFallback: 'project_opt_in', sandbox: 'none' },
     process.env['PATH'] ?? '/usr/bin:/bin',
-    options.workspaceRoots ? [options.workspaceRoots.reposRoot, options.workspaceRoots.workspacesRoot] : []
+    options.workspaceRoots ? [options.workspaceRoots.reposRoot, options.workspaceRoots.workspacesRoot] : [],
+    fields => app.log.warn({ ...fields, event: 'native_verification_error' }, 'Native verification operation failed.')
   );
   const prepareVerificationWorkspace = async (run: Run) => {
     if (!options.workspaceRoots) throw new Error('Workspace roots are unavailable.');

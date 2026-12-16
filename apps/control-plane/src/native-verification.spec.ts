@@ -1,14 +1,15 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import fs, { chmod, link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { projectVerificationSchema } from '@autocatalyst/api-contract';
 import { createNativeVerification } from './native-verification.js';
 import { renderRepairPrompt } from './repair-prompt.js';
 import { createControlPlaneServer } from './server.js';
+import { VerificationLease, verificationLeaseName } from './verification-lease.js';
 
 const exec = promisify(execFile);
 const nativeTest = it.runIf(process.platform === 'darwin' || process.platform === 'linux');
@@ -57,6 +58,174 @@ nativeTest('checks committed bytes and shares generated outputs only with the pa
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+nativeTest.each(['once', 'persistent', 'failed check', 'replaced'] as const)(
+  'bounds late cache writes during native cleanup (%s)', async scenario => {
+    const root = await mkdtemp(join(tmpdir(), 'verification-test-'));
+    const rmdir = fs.rmdir;
+    let attempts = 0;
+    const fault = vi.spyOn(fs, 'rmdir').mockImplementation(async path => {
+      const dir = String(path);
+      if (dir.endsWith('/late-output') && (++attempts === 1 || scenario === 'persistent')) {
+        await writeFile(join(dir, 'late'), 'cache');
+        if (scenario === 'replaced') {
+          await rename(dir, join(root, 'original'));
+          await mkdir(dir);
+          await writeFile(join(dir, 'sentinel'), 'replacement');
+        }
+      }
+      await rmdir(path);
+    });
+    try {
+      const input = await fixture(root, 'run');
+      const warn = vi.fn();
+      const native = createNativeVerification('/usr/bin:/bin', warn);
+      const result = await native.execute({ ...input, signal: new AbortController().signal, authorize: async () => true,
+        declaration: projectVerificationSchema.parse([{ name: 'Fixture',
+          setup: { command: 'mkdir late-output && test "$NX_DAEMON" = false' },
+          command: scenario === 'failed check' ? 'printf failed; exit 1' : 'printf checked'
+        }]), reportProgress: async () => undefined });
+      const failed = scenario === 'failed check';
+      expect(result.phases[1]).toMatchObject({ status: failed ? 'failed' : 'passed', exitCode: failed ? 1 : 0 });
+      expect((await native.readLog(input.repoRoot, result.phases[1]!.logKey!))?.toString()).toBe(failed ? 'failed' : 'checked');
+      await expect(stat(join(input.repoRoot, '.git', verificationLeaseName))).rejects.toMatchObject({ code: 'ENOENT' });
+      const residue = (await readdir(input.scratch)).filter(name => name.startsWith('verification-entry-'));
+      if (scenario === 'persistent' || scenario === 'replaced') {
+        expect(result).toMatchObject({ outcome: 'blocked', reason: 'verification_cleanup_failed' });
+        expect(attempts).toBe(scenario === 'persistent' ? 4 : 1);
+        expect(warn).toHaveBeenCalledWith({ occurrenceId: 'run', stage: 'entry',
+          code: scenario === 'persistent' ? 'ENOTEMPTY' : 'unknown' });
+        if (scenario === 'replaced') {
+          expect(await readFile(join(input.scratch, residue[0]!, 'checkout', 'late-output', 'sentinel'), 'utf8')).toBe('replacement');
+        }
+      } else {
+        expect(attempts).toBe(2);
+        expect(result.outcome).toBe(failed ? 'failed' : 'passed');
+        expect(residue).toEqual([]);
+        expect(warn).not.toHaveBeenCalled();
+      }
+    } finally { fault.mockRestore(); await rm(root, { recursive: true, force: true }); }
+  }
+);
+
+nativeTest('distinguishes final progress failure without disclosing exception data', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'verification-test-'));
+  try {
+    const input = await fixture(root, 'run');
+    const warn = vi.fn();
+    const native = createNativeVerification('/usr/bin:/bin', warn);
+    const result = await native.execute({ ...input, signal: new AbortController().signal, authorize: async () => true,
+      declaration: projectVerificationSchema.parse([{ name: 'Fixture', command: 'printf checked' }]),
+      reportProgress: async phases => {
+        if (phases[0]?.status === 'passed') throw Object.assign(new Error(root), { code: 'SQLITE_BUSY' });
+      } });
+    expect(result).toMatchObject({ outcome: 'blocked', reason: 'verification_progress_failed', phases: [{ status: 'passed' }] });
+    expect(warn.mock.calls).toEqual([[{ occurrenceId: 'run', stage: 'progress', code: 'SQLITE_BUSY' }]]);
+    expect(await readdir(input.scratch)).toEqual(['verification-' + result.phases[0]!.logKey + '.log']);
+    await expect(stat(join(input.repoRoot, '.git', verificationLeaseName))).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+nativeTest('cleans up read-only output without touching retained logs, live files or symlink targets', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'verification-test-'));
+  try {
+    const input = await fixture(root, 'run');
+    const external = join(root, 'external');
+    await mkdir(external);
+    const sentinel = join(external, 'sentinel');
+    await writeFile(sentinel, 'outside', { mode: 0o400 });
+    await chmod(external, 0o555);
+    try {
+      const result = await executor.execute({
+        ...input, signal: new AbortController().signal, authorize: async () => true,
+        declaration: projectVerificationSchema.parse([{ name: 'Read-only output',
+          setup: { command: 'mkdir -p output/nested && printf generated > output/nested/file && chmod 0555 output/nested output && printf prepared' },
+          command: 'cat output/nested/file'
+        }]),
+        reportProgress: async phases => {
+          if (phases[1]?.status !== 'passed') return;
+          const entry = (await readdir(input.scratch)).find(name => name.startsWith('verification-entry-'))!;
+          await symlink(external, join(input.scratch, entry, 'outside'));
+          await link(sentinel, join(input.scratch, entry, 'linked-file'));
+        }
+      });
+      expect(result).toMatchObject({ outcome: 'passed', phases: [{ status: 'passed' }, { status: 'passed' }] });
+      const keys = result.phases.map(phase => phase.logKey!);
+      expect((await readdir(input.scratch)).sort()).toEqual(keys.map(key => 'verification-' + key + '.log').sort());
+      const logs = await Promise.all(keys.map(key => executor.readLog(input.repoRoot, key)));
+      expect(logs.map(log => log?.toString())).toEqual(['prepared', 'generated']);
+      await expect(stat(join(input.repoRoot, '.git', verificationLeaseName))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect((await input.git('rev-parse', 'HEAD')).stdout.trim()).toBe(input.candidateSha);
+      expect(await readFile(join(input.repoRoot, 'tracked.txt'), 'utf8')).toBe('dirty live checkout\n');
+      expect(await readFile(sentinel, 'utf8')).toBe('outside');
+      expect((await stat(external)).mode & 0o777).toBe(0o555);
+      expect((await stat(sentinel)).mode & 0o777).toBe(0o400);
+    } finally {
+      await chmod(external, 0o700);
+      // On a regression the generated directories may still be read-only.
+      for (const name of await readdir(input.scratch)) {
+        if (!name.startsWith('verification-entry-')) continue;
+        const output = join(input.scratch, name, 'checkout', 'output');
+        await chmod(output, 0o700).catch(() => undefined);
+        await chmod(join(output, 'nested'), 0o700).catch(() => undefined);
+      }
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+nativeTest.each(['entry', 'pack', 'canceled'] as const)('settles a replaced %s scope without losing phase evidence', async scenario => {
+  const root = await mkdtemp(join(tmpdir(), 'verification-test-'));
+  const controller = new AbortController();
+  try {
+    const input = await fixture(root, 'run');
+    const external = join(root, 'external');
+    await mkdir(external);
+    const sentinel = join(external, 'sentinel');
+    await writeFile(sentinel, 'outside');
+    const result = await executor.execute({
+      ...input, signal: controller.signal, authorize: async () => true,
+      declaration: projectVerificationSchema.parse([{ name: 'Fixture', setup: { command: 'printf prepared' }, command: 'printf checked' }]),
+      reportProgress: async phases => {
+        if (phases[1]?.status !== 'passed') return;
+        const prefix = scenario === 'pack' ? 'verification-pack-' : 'verification-entry-';
+        const scope = join(input.scratch, (await readdir(input.scratch)).find(name => name.startsWith(prefix))!);
+        await rename(scope, join(root, 'moved-scope'));
+        await symlink(external, scope);
+        if (scenario === 'canceled') controller.abort();
+      }
+    });
+    expect(result).toMatchObject({
+      ...(scenario === 'canceled' ? { outcome: 'canceled' } : { outcome: 'blocked', reason: 'verification_cleanup_failed' }),
+      phases: [{ status: 'passed', tail: 'prepared' }, { status: 'passed', tail: 'checked' }]
+    });
+    expect((await executor.readLog(input.repoRoot, result.phases[1]!.logKey!))?.toString()).toBe('checked');
+    expect(await readFile(sentinel, 'utf8')).toBe('outside');
+    await expect(stat(join(input.repoRoot, '.git', verificationLeaseName))).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+nativeTest.each(['lease release', 'unproved stop'] as const)('does not pass after %s', async scenario => {
+  const root = await mkdtemp(join(tmpdir(), 'verification-test-'));
+  const fault = scenario === 'lease release'
+    ? vi.spyOn(VerificationLease.prototype, 'release').mockImplementationOnce(() => { throw new Error(root); })
+    : vi.spyOn(VerificationLease.prototype, 'groupIsLive').mockReturnValueOnce(true);
+  try {
+    const input = await fixture(root, 'run');
+    const result = await executor.execute({
+      ...input, signal: new AbortController().signal, authorize: async () => true,
+      declaration: projectVerificationSchema.parse([{ name: 'Fixture', command: 'printf checked' }])
+    });
+    expect(result).toMatchObject({
+      outcome: 'blocked',
+      reason: scenario === 'lease release' ? 'verification_cleanup_failed' : 'verification_process_state_unknown',
+      hold: true,
+      phases: [{ status: 'passed', tail: 'checked' }]
+    });
+    expect(fault).toHaveBeenCalledTimes(1);
+    expect(await executor.workspaceHeld!(input.repoRoot)).toBe(true);
+    expect((await readdir(input.scratch)).some(name => name.startsWith('verification-entry-'))).toBe(scenario === 'unproved stop');
+  } finally { fault.mockRestore(); await rm(root, { recursive: true, force: true }); }
+});
+
 nativeTest('renders the retained diagnostic before the native verification tail', async () => {
   const root = await mkdtemp(join(tmpdir(), 'verification-test-'));
   try {
@@ -67,6 +236,7 @@ nativeTest('renders the retained diagnostic before the native verification tail'
       "while [ $i -lt 1300 ]; do printf 'repeated output\\n'; i=$((i+1)); done >&2; exit 4";
     const result = await executor.execute({ ...input, signal: new AbortController().signal, authorize: async () => true,
       declaration: projectVerificationSchema.parse([{ name: 'Repair test', command }]) });
+    expect(result.outcome).toBe('failed');
     const phase = result.phases[0]!;
     expect(phase).toMatchObject({ status: 'failed', exitCode: 4 });
     expect(phase.tail).not.toContain('startup failed');

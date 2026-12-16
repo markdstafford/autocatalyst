@@ -116,6 +116,8 @@ export const knownFailureReasonCodes = [
   'verification_interrupted',
   'verification_log_unavailable',
   'verification_checkout_or_log_unavailable',
+  'verification_progress_failed',
+  'verification_cleanup_failed',
 ] as const;
 
 export type KnownFailureReasonCode = typeof knownFailureReasonCodes[number];
