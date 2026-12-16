@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { access, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import fs, { access, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -992,6 +992,57 @@ describe('fake mode end-to-end (in-process)', () => {
     await workspace.git('reset', '--keep', source);
     expect((await resume()).statusCode).toBe(200);
     await waitForStep(app, runId, 'implementation.human_review');
+  }, 45_000);
+
+  it.each([false, true])('rechecks late writes before PR publication (persistent: %s)', async persistent => {
+    const { app, stateDir } = await startFakeServer();
+    const client = sdkFor(app);
+    const project = await createSecretAndProject(app);
+    await client.updateProject(project, { allowUnsandboxedHostVerification: true,
+      verification: [{ name: 'PR check', command: 'mkdir generated-cache && printf verified' }] });
+    const runId = await startRunFromIssue(app, project, 1);
+    await waitForStep(app, runId, 'spec.human_review');
+    await approve(app, runId);
+    await waitForStep(app, runId, 'implementation.human_review');
+    const target = await advanceFixtureTarget(stateDir, 'fresh-check.txt');
+    const rmdir = fs.rmdir;
+    let attempts = 0;
+    const fault = vi.spyOn(fs, 'rmdir').mockImplementation(async path => {
+      if (String(path).endsWith('/generated-cache') && (++attempts === 1 || persistent)) {
+        await writeFile(join(String(path), 'late'), 'cache');
+      }
+      await rmdir(path);
+    });
+    try {
+      await approve(app, runId);
+      await waitForStep(app, runId, persistent ? 'failed' : 'pr.human_review');
+    } finally { fault.mockRestore(); }
+    const { steps } = await client.listRunSteps(runId);
+    const check = steps.find(step => step.step === 'pr.verify')?.systemActivity?.[0];
+    expect(attempts).toBe(persistent ? 4 : 2);
+    expect(check).toMatchObject({ targetSha: target, phases: [{ status: 'passed', tail: 'verified' }] });
+    if (check?.kind !== 'project_verification') throw new Error('Missing PR verification.');
+    if (persistent) {
+      expect(check).toMatchObject({ outcome: 'blocked', reason: 'verification_cleanup_failed' });
+      expect(check.testedSha).toBeUndefined();
+      expect(steps.some(step => step.step === 'pr.human_review')).toBe(false);
+      await expect(client.getRunPullRequest(runId)).rejects.toMatchObject({ status: 404 });
+    } else {
+      expect(check).toMatchObject({ outcome: 'passed', testedSha: check.candidateSha });
+      const { pullRequest } = await client.getRunPullRequest(runId);
+      const git = promisify(execFile);
+      const { stdout } = await git('git', ['--git-dir', resolveFakeStatePaths(stateDir).fixtureRemote,
+        'rev-parse', 'refs/heads/' + pullRequest.branch]);
+      // Finalization marks the approved spec complete after the tested commit.
+      const remote = resolveFakeStatePaths(stateDir).fixtureRemote;
+      const spec = 'context-human/specs/feature-fixture-issue-1.md';
+      const delta = await git('git', ['--git-dir', remote, 'diff', '--name-only', check.testedSha!, stdout.trim()]);
+      expect(delta.stdout.trim()).toBe(spec);
+      const read = async (sha: string) => (await git('git', ['--git-dir', remote, 'show', sha + ':' + spec])).stdout;
+      expect(await read(stdout.trim())).toBe((await read(check.testedSha!)).replace('status: approved', 'status: complete'));
+      expect(steps.filter(step => step.step === 'pr.open')).toHaveLength(1);
+      expect(steps.filter(step => step.step === 'pr.human_review')).toHaveLength(1);
+    }
   }, 45_000);
 
   it('uses the integrated PR candidate after a blocked verifier on a moved target', async () => {

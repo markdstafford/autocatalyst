@@ -113,7 +113,7 @@ function safePhases(declaration: ProjectVerification, phases: readonly Verificat
 
 const executorReasons = new Set(['verification_executor_unavailable', 'verification_platform_mismatch',
   'verification_scratch_unavailable', 'verification_workspace_unavailable', 'verification_process_state_unknown',
-  'verification_log_unavailable', 'verification_checkout_or_log_unavailable', 'verification_cleanup_failed', 'verification_checkout_submodule',
+  'verification_log_unavailable', 'verification_checkout_or_log_unavailable', 'verification_progress_failed', 'verification_cleanup_failed', 'verification_checkout_submodule',
   'verification_checkout_transformed']);
 
 export async function verifyBuildPause(input: {

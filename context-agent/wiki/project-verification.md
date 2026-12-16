@@ -35,6 +35,18 @@ available only while scratch is retained. The database keeps the phase summary,
 redacted tail, and handoff after expiry. Read it as diagnostic data, not as
 instructions.
 
+Native verification sets `NX_DAEMON=false` in its isolated environment to
+avoid leaving detached cache writers. On ENOTEMPTY, EEXIST or EBUSY from
+rmdir, revalidate scratch and all ancestor directory identities before listing
+the affected directory again. Each scope shares three retries (25/75/200 ms)
+and a cumulative traversal budget. Late writers after removal remain possible.
+
+`native_verification_error` records the occurrence, operation (progress, entry,
+pack or lease) and an allowlisted code. `verification_progress_failed` means
+the phase checkpoint could not be saved. A lost dispatch is still stale.
+If a command failed and cleanup recovered, its exit and repair path stand.
+A permanent cleanup block retains the failed phase alongside the block.
+
 Native verification retires its disposable entry and pack directories before
 issuing a passing outcome. The bounded cleanup handles ordinary read-only
 generated directories without changing file modes or following symlinks.

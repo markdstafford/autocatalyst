@@ -9,8 +9,9 @@ function unavailable(code: Exclude<VerificationNoLaunch, { name: string }>['code
   return { kind: 'blocked', reason: 'verification_executor_unavailable', noLaunch: { code } };
 }
 
-export function createDeploymentVerification(config: VerificationDeploymentConfig, toolchainPath: string, roots: readonly string[]) {
-  const native = createNativeVerification(toolchainPath);
+export function createDeploymentVerification(config: VerificationDeploymentConfig, toolchainPath: string, roots: readonly string[],
+  warn?: Parameters<typeof createNativeVerification>[1]) {
+  const native = createNativeVerification(toolchainPath, warn);
   const policy = config.sandbox === 'local_ubuntu_vm' ? new VmQualificationPolicy(config.qualificationFile, roots) : undefined;
   const admit: NonNullable<VerificationExecutionPort['admit']> = async input => {
     if (config.sandbox === 'disabled') return unavailable('sandbox_disabled');

@@ -2975,6 +2975,9 @@ export class DefaultOrchestrator implements Orchestrator {
       const live = await admitVerification(executor, await admissionInput(candidateSha));
       return live.kind === 'eligible' && verificationExecutorMatches(live.executor, selected.executor);
     };
+    // An executor must finish teardown even when the progress CAS lost ownership.
+    // Discard its result in that case rather than settling a stale occurrence.
+    let staleProgress = false;
     const result = await executor.execute({ repoRoot: workspace.workspaceRepoRoot, occurrenceId: step.id, candidateSha,
       declaration, signal, admission: { ...start, executor: selected.executor },
       authorize: async () => !signal.aborted && await this.#dispatchSourceMatches(source) &&
@@ -2982,8 +2985,13 @@ export class DefaultOrchestrator implements Orchestrator {
       reportProgress: async phases => {
         activity.phases = [...phases];
         recordVerificationExecution(activity, phases);
-        await recordRunning();
+        try { await recordRunning(); }
+        catch (error) {
+          if (error instanceof StaleDispatchError) staleProgress = true;
+          throw error;
+        }
       } });
+    if (staleProgress) throw new StaleDispatchError();
     activity.phases = result.phases;
     recordVerificationExecution(activity, result.phases);
     if (result.bootDurationsMs) activity.bootDurationsMs = result.bootDurationsMs;

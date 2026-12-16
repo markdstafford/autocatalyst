@@ -49,6 +49,7 @@ const prerequisites: Record<string, string> = {
   verification_scratch_unavailable: 'Restore the run’s writable scratch directory before resuming.',
   verification_log_unavailable: 'Restore writable space for verification logs before resuming.',
   verification_checkout_or_log_unavailable: 'The disposable checkout or its logs could not be prepared. Check host disk and repository access.',
+  verification_progress_failed: 'Verification progress could not be saved. Check control plane storage before resuming.',
   verification_cleanup_failed: 'Native verification cleanup failed. Ask a host operator to inspect the disposable verification files before resuming.',
   verification_checkout_submodule: 'The exact native checkout cannot materialize this candidate’s Git submodules.',
   verification_checkout_transformed: 'Checkout bytes differ from the committed blobs. Check Git attributes such as eol, ident, and working-tree-encoding.'
