@@ -34,6 +34,7 @@ export interface CreateRunStateTransitionEventInput {
 export function createRunStateTransitionEvent(input: CreateRunStateTransitionEventInput): RunStateTransitionEvent {
   const id = input.idGenerator?.() ?? `evt_${randomUUID()}`;
   const createdAt = input.clock?.() ?? new Date().toISOString();
+  const { reviewNotes: _notes, ...runStep } = input.runStep;
   return runStateTransitionEventSchema.parse({
     id,
     type: 'run_state_transition',
@@ -45,7 +46,7 @@ export function createRunStateTransitionEvent(input: CreateRunStateTransitionEve
       ...(input.directive === 'fail' && input.reason !== undefined ? { reason: input.reason } : {})
     },
     run: input.run,
-    runStep: { ...input.runStep, checkpointResult: publicCandidateCheckpoint(publicSpecCheckpoint(publicBuildCheckpoint(withoutTestEditEvidence(input.runStep.checkpointResult)))) },
+    runStep: { ...runStep, checkpointResult: publicCandidateCheckpoint(publicSpecCheckpoint(publicBuildCheckpoint(withoutTestEditEvidence(runStep.checkpointResult)))) },
     tenant: input.tenant,
     createdAt
   });
@@ -67,6 +68,7 @@ export interface CreateRunRecoveryEventInput {
 export function createRunRecoveryEvent(input: CreateRunRecoveryEventInput): RunRecoveryEvent {
   const id = input.idGenerator?.() ?? `evt_${randomUUID()}`;
   const createdAt = input.clock?.() ?? new Date().toISOString();
+  const { reviewNotes: _notes, ...runStep } = input.runStep;
   return runRecoveryEventSchema.parse({
     id,
     type: 'run_recovery',
@@ -78,7 +80,7 @@ export function createRunRecoveryEvent(input: CreateRunRecoveryEventInput): RunR
       provisioningOutcome: input.provisioningOutcome
     },
     run: input.run,
-    runStep: { ...input.runStep, checkpointResult: publicCandidateCheckpoint(publicSpecCheckpoint(publicBuildCheckpoint(withoutTestEditEvidence(input.runStep.checkpointResult)))) },
+    runStep: { ...runStep, checkpointResult: publicCandidateCheckpoint(publicSpecCheckpoint(publicBuildCheckpoint(withoutTestEditEvidence(runStep.checkpointResult)))) },
     tenant: input.tenant,
     createdAt
   });

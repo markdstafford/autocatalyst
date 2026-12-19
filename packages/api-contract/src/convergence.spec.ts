@@ -15,7 +15,8 @@ import {
   implementationConvergenceDepthSchema,
   reviewerFindingSchema,
   reviewerFindingSeveritySchema,
-  reviewerResultSchema
+  reviewerResultSchema,
+  specReviewerResultSchema
 } from './convergence.js';
 
 describe('reviewerFindingSeveritySchema', () => {
@@ -68,6 +69,49 @@ describe('reviewerResultSchema', () => {
     });
     expect(result.status).toBe('findings');
   });
+});
+
+describe.each([
+  { name: 'build and repair', schema: reviewerResultSchema, scope: {} },
+  { name: 'spec', schema: specReviewerResultSchema, scope: { scope: 'document' } }
+])('$name approval notes', ({ schema, scope }) => {
+  const note = { title: 'Review observation', body: 'The examples cover both cases.', severity: 'info', ...scope };
+
+  it('accepts omitted, empty, and ordered info notes without changing findings verdicts', () => {
+    for (const result of [
+      { status: 'satisfied' },
+      { status: 'satisfied', findings: [] },
+      { status: 'satisfied', findings: [note, { ...note, title: 'Second observation' }] },
+      { status: 'findings', findings: [note, { ...note, severity: 'warning' }, { ...note, severity: 'blocker' }] }
+    ]) {
+      expect(schema.parse(result)).toEqual(result);
+    }
+  });
+
+  it.each(['warning', 'blocker'])('rejects %s in a mixed array at the item severity path', severity => {
+    const result = schema.safeParse({ status: 'satisfied', findings: [note, { ...note, severity }] });
+    expect(result.success).toBe(false);
+    if (!result.success) expect(result.error.issues).toMatchObject([{ path: ['findings', 1, 'severity'] }]);
+  });
+
+  it('rejects canonical nulls, invalid note fields, and extra keys', () => {
+    for (const findings of [null, [{ ...note, body: '' }], [{ ...note, extra: 'unexpected' }]]) {
+      expect(schema.safeParse({ status: 'satisfied', findings }).success).toBe(false);
+    }
+  });
+});
+
+it('keeps spec approval notes scoped and rejects model-supplied anchors', () => {
+  const passage = { title: 'Observation', body: 'The example reads well.', severity: 'info', scope: 'passage' };
+  expect(specReviewerResultSchema.parse({ status: 'satisfied', findings: [passage, { ...passage, passageQuote: 'An example' }] }).findings)
+    .toHaveLength(2);
+  for (const invalid of [
+    { ...passage, scope: undefined },
+    { ...passage, scope: 'document', passageQuote: 'Unexpected' },
+    { ...passage, anchor: { kind: 'artifact', artifactId: 'example' } }
+  ]) {
+    expect(specReviewerResultSchema.safeParse({ status: 'satisfied', findings: [invalid] }).success).toBe(false);
+  }
 });
 
 describe('findingDispositionSchema', () => {

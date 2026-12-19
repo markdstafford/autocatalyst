@@ -5,6 +5,13 @@ import { verificationActivitySchema, verificationShaSchema } from './verificatio
 
 export const reviewerFindingSeveritySchema = z.enum(['blocker', 'warning', 'info']);
 
+export const reviewNoteSchema = z.object({
+  title: z.string().min(1),
+  body: z.string().min(1),
+  severity: z.literal('info')
+}).strict();
+export type ReviewNote = z.infer<typeof reviewNoteSchema>;
+
 export const reviewerFindingSchema = z.object({
   externalId: z.string().min(1).optional(),
   title: z.string().min(1),
@@ -19,7 +26,7 @@ export const reviewerFindingContextSchema = reviewerFindingSchema.extend({
 
 const satisfiedReviewerResultSchema = z.object({
   status: z.literal('satisfied'),
-  findings: z.array(reviewerFindingSchema).length(0).optional()
+  findings: z.array(reviewerFindingSchema.extend({ severity: reviewNoteSchema.shape.severity })).optional()
 }).strict();
 
 const findingsReviewerResultSchema = z.object({
@@ -39,15 +46,16 @@ export const reviewerResultSchema = z.discriminatedUnion('status', [
 ]);
 
 const specFindingBaseSchema = reviewerFindingSchema.omit({ anchor: true });
-export const specReviewerFindingSchema = z.discriminatedUnion('scope', [
-  specFindingBaseSchema.extend({ scope: z.literal('document') }).strict(),
-  specFindingBaseSchema.extend({
-    scope: z.literal('passage'),
-    passageQuote: z.string().optional()
-  }).strict()
-]);
+function scopedSpecFinding<Severity extends typeof reviewerFindingSeveritySchema | typeof reviewNoteSchema.shape.severity>(severity: Severity) {
+  const base = specFindingBaseSchema.extend({ severity });
+  return z.discriminatedUnion('scope', [
+    base.extend({ scope: z.literal('document') }),
+    base.extend({ scope: z.literal('passage'), passageQuote: z.string().optional() })
+  ]);
+}
+export const specReviewerFindingSchema = scopedSpecFinding(reviewerFindingSeveritySchema);
 export const specReviewerResultSchema = z.discriminatedUnion('status', [
-  satisfiedReviewerResultSchema.extend({ findings: z.array(specReviewerFindingSchema).length(0).optional() }),
+  satisfiedReviewerResultSchema.extend({ findings: z.array(scopedSpecFinding(reviewNoteSchema.shape.severity)).optional() }),
   findingsReviewerResultSchema.extend({ findings: z.array(specReviewerFindingSchema).min(1) })
 ]);
 export type SpecReviewerFinding = z.infer<typeof specReviewerFindingSchema>;
@@ -135,6 +143,7 @@ const convergenceRoundRecordBaseSchema = z.object({
   changedFileCount: z.number().int().min(0),
   changedFilePaths: z.array(z.string().min(1)).default([]).readonly(),
   findings: z.array(convergenceRoundFindingSchema),
+  notes: z.array(reviewNoteSchema).min(1).optional(),
   dispositions: z.array(findingDispositionSchema),
   outcome: convergenceRoundOutcomeSchema,
   altitude: implementationAltitudeSchema

@@ -1,6 +1,7 @@
 import { convergenceRoundRecordSchema, type ConvergenceRoundRecord, type JsonValue, type RunStep } from '@autocatalyst/api-contract';
 import type { RepairDecision } from './pr-ci-repair.js';
 import { repairOccurrence } from './repair-lane.js';
+import { withoutConvergenceNotes } from './review-notes.js';
 
 export interface ImplementationSummaryRoundInput {
   readonly fixSummary?: string;
@@ -33,6 +34,7 @@ export function hasFreshBuildIntent(value: JsonValue | null): boolean {
 }
 
 export function publicBuildCheckpoint(value: JsonValue | null): JsonValue | null {
+  value = withoutConvergenceNotes(value);
   const fields = checkpointObject(value);
   if (!fields || !['firstBuildConversation', 'buildPauseBasis', 'buildPauseCommitSha', 'buildPauseVerification', 'completedBuildReview'].some(key => Object.hasOwn(fields, key))) return value;
   const publicFields = { ...fields };

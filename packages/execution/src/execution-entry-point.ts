@@ -22,6 +22,7 @@ import {
 import { readScratchStepResultFile } from './result-file.js';
 import type { ResultNormalizer, ResultNormalizerRegistry } from './result-normalizers.js';
 import { validateStepResult, type ResultDegradationPolicy } from './result-tolerance.js';
+import { formatReviewerResultIssues, isReviewerResultContract } from './reviewer-result-diagnostics.js';
 import { RunnerProtocolError } from './runner.js';
 import type { Runner, RunnerSessionMetadata } from './runner.js';
 
@@ -94,6 +95,9 @@ export interface CreateExecutionEntryPointOptions {
   readonly runner: Runner;
   readonly materialize: (context: ExecutionContext) => Promise<MaterializedExecutionEnvironment>;
   readonly resultValidation: ExecutionResultValidationConfig | ExecutionResultValidationResolver;
+  readonly logReviewerResultSchemaFailure?: (fields: {
+    readonly runId: string; readonly step: string; readonly schemaId: string; readonly detail: string;
+  }) => void;
 }
 
 type RawTerminalEvent = Extract<RunnerEvent, { type: 'runner_terminal_result' }>;
@@ -291,6 +295,8 @@ async function* executeAttempt(
     environment,
     config,
     runId: expectedRunId,
+    step: input.context.run.currentStep,
+    logReviewerResultSchemaFailure: options.logReviewerResultSchemaFailure,
     signal
   }));
   const sessionMetadata = await abortable(signal, async () => options.runner.getSessionMetadata?.() ?? null);
@@ -380,6 +386,8 @@ interface BuildTerminalInput {
   readonly environment: MaterializedExecutionEnvironment;
   readonly config: ExecutionResultValidationConfig;
   readonly runId: string;
+  readonly step: string;
+  readonly logReviewerResultSchemaFailure: CreateExecutionEntryPointOptions['logReviewerResultSchemaFailure'];
   readonly signal: AbortSignal | undefined;
 }
 
@@ -459,6 +467,17 @@ async function buildTerminalBoundaryEvent(input: BuildTerminalInput): Promise<Ex
   });
 
   if (validation.status === 'failed') {
+    if (validation.code === 'schema_validation_failed' && contract.step === input.step &&
+        isReviewerResultContract(contract.step, contract.schemaId)) {
+      const detail = formatReviewerResultIssues(validation.issues);
+      try {
+        input.logReviewerResultSchemaFailure?.({ runId: input.runId, step: contract.step, schemaId: contract.schemaId, detail });
+      } catch { /* Logging must not change result classification. */ }
+      return {
+        ...makeFailTerminal(rawTerminal, `Execution failed: schema_validation_failed: ${detail}`),
+        resultValidationFailure: 'schema_validation_failed'
+      };
+    }
     return makeFailTerminal(rawTerminal, `Execution failed: ${validation.code}`);
   }
 

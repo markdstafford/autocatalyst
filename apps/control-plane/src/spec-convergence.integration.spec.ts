@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-import type { FeedbackResponse, Run, RunStep, Session } from '@autocatalyst/api-contract';
+import type { FeedbackResponse, Principal, Run, RunStep, Session } from '@autocatalyst/api-contract';
 import { claudeAgentAdapterId, claudeProviderKind, createClaudeAgentAdapter } from '@autocatalyst/claude-agent-adapter';
 import { codexAgentAdapterId, codexProviderKind, createCodexAgentAdapter } from '@autocatalyst/codex-agent-adapter';
 import { buildProviderAdapterKey, type ControlPlaneService } from '@autocatalyst/core';
@@ -46,14 +46,16 @@ type Launch = {
 
 async function harness(
   script: (launch: Launch, previous: readonly Launch[], signal?: AbortSignal) => unknown | Promise<unknown>,
-  cancelProvider?: 'claude' | 'codex'
+  cancelProvider?: 'claude' | 'codex',
+  useTenantFixture = false
 ) {
   const codex = cancelProvider === 'codex';
   const providerKind = codex ? codexProviderKind : claudeProviderKind;
   const adapterId = codex ? codexAgentAdapterId : claudeAgentAdapterId;
   const paths = await ensureFakeState(await mkdtemp(join(tmpdir(), 'ac-spec-convergence-')));
+  let activePrincipal: Principal = principal;
   const options = { databasePath: paths.databasePath, bearerToken: 'spec-convergence-test',
-    ...(cancelProvider ? { resolvePrincipal: () => principal } : {}),
+    ...(cancelProvider || useTenantFixture ? { resolvePrincipal: () => activePrincipal } : {}),
     masterSecret: 'spec-convergence-integration-secret',
     workspaceRoots: { reposRoot: paths.reposRoot, workspacesRoot: paths.workspacesRoot } };
   const bootstrap = await createControlPlaneServer({ ...options, autoDispatch: { enabled: false } });
@@ -94,6 +96,7 @@ async function harness(
   const launches: Launch[] = [];
   const failures: unknown[] = [];
   const telemetry: Record<string, unknown>[] = [];
+  const diagnostics: Record<string, unknown>[] = [];
   const adapter = codex ? createCodexAgentAdapter() : createClaudeAgentAdapter();
   let service!: ControlPlaneService;
   const app = await createControlPlaneServer({
@@ -103,6 +106,7 @@ async function harness(
     logger: { stream: { write(line: string) {
       const record = JSON.parse(line) as Record<string, unknown>;
       if (record['component'] === 'spec-convergence' || record['msg'] === 'dispatch_result_discarded') telemetry.push(record);
+      if (record['event'] === 'reviewer_result_schema_validation_failed') diagnostics.push(record);
     } } },
     providerAdapters: new Map([[buildProviderAdapterKey(providerKind, adapterId), () => ({
       ...adapter,
@@ -169,15 +173,79 @@ async function harness(
   }, { timeout: 4500, interval: 30 });
   const git = (...args: string[]) => execFileSync('git', args, { cwd: launches[0]!.repoRoot, encoding: 'utf8' });
   return {
-    paths, start, request, wait, git, launches, telemetry,
+    paths, start, request, wait, git, launches, telemetry, diagnostics,
     get runId() { return runId; },
     tick: () => service.tick({ runId, principal, tenant: principal.tenantId }),
     replay: () => service.replayRunEvents({ runId, principal, tenant: principal.tenantId, replay: 'retained' }),
     async steps() { return (await request('GET', '/steps')).json().steps as RunStep[]; },
+    async otherTenantSteps() {
+      activePrincipal = { id: 'other-operator', tenantId: 'other-tenant', kind: 'human' };
+      try { return await request('GET', '/steps'); } finally { activePrincipal = principal; }
+    },
     async feedback() { return (await request('GET', '/feedback')).json().feedback as FeedbackResponse[]; },
     async close() { await app.close(); }
   };
 }
+
+const reviewNotes = [{ title: 'Spec observation', body: 'The examples show both branches.', severity: 'info' }];
+const satisfiedWithNotes = { status: 'satisfied', findings: [{
+  ...reviewNotes[0], scope: 'passage', passageQuote: 'Unpublished fixture example.', externalId: 'private-note-reference'
+}] };
+
+it.each([false, true])('reaches the same spec gate with optional notes (%s)', async withNotes => {
+  const runtime = await harness(launch => launch.role === 'implementer'
+    ? author('# Draft\n\nUnpublished fixture example.')
+    : withNotes ? satisfiedWithNotes : proceed, undefined, true);
+  try {
+    await runtime.start();
+    await runtime.wait('spec.human_review');
+    const steps = await runtime.steps();
+    const reviewed = steps.find(step => step.step === 'spec.author')!;
+    expect(reviewed.endedAt).not.toBeNull();
+    expect(reviewed.reviewNotes).toEqual(withNotes ? [{ altitude: 'build', round: 1, notes: reviewNotes }] : undefined);
+    expect(steps.filter(step => step.reviewNotes).map(step => step.id)).toEqual(withNotes ? [reviewed.id] : []);
+    expect(runtime.launches.map(launch => launch.role)).toEqual(['implementer', 'reviewer']);
+    expect(await runtime.feedback()).toEqual([]);
+    expect((await runtime.otherTenantSteps()).statusCode).toBe(403);
+    for (const value of [reviewed.checkpointResult, await runtime.replay()]) {
+      expect(JSON.stringify(value)).not.toMatch(/Spec observation|private-note-reference|Unpublished fixture example/);
+    }
+  } finally { await runtime.close(); }
+}, 15000);
+
+it('preserves the accepted spec notes without projecting the recovery copy', async () => {
+  const runtime = await harness(launch => launch.role === 'implementer' ? author('# Draft') : satisfiedWithNotes);
+  const database = new Database(runtime.paths.databasePath);
+  try {
+    database.exec("CREATE TRIGGER fail_spec_notes BEFORE INSERT ON artifacts WHEN NEW.kind='feature_spec' BEGIN SELECT RAISE(ABORT, 'injected artifact outage'); END");
+    await runtime.start();
+    await runtime.wait('failed');
+    const original = (await runtime.steps()).find(step => step.step === 'spec.author')!;
+    expect(original.reviewNotes).toEqual([{ altitude: 'build', round: 1, notes: reviewNotes }]);
+    database.exec('DROP TRIGGER fail_spec_notes');
+    const recovered = await runtime.request('POST', '/recover', { mode: 'resume' });
+    expect(recovered.statusCode, recovered.body).toBe(200);
+    await runtime.wait('spec.human_review');
+    expect((await runtime.steps()).filter(step => step.reviewNotes).map(step => step.id)).toEqual([original.id]);
+    expect(runtime.launches.map(launch => launch.role)).toEqual(['implementer', 'reviewer']);
+    expect(await runtime.feedback()).toEqual([]);
+  } finally { database.close(); await runtime.close(); }
+}, 15000);
+
+it('does not publish notes if the spec reviewer no longer owns the exact candidate', async () => {
+  const runtime = await harness(async launch => {
+    if (launch.role === 'implementer') return author('# Draft');
+    await writeFile(launch.candidatePath!, '# Changed candidate');
+    return satisfiedWithNotes;
+  });
+  try {
+    await runtime.start();
+    expect((await runtime.wait('failed')).failureReason).toBe('spec_review_candidate_changed');
+    expect((await runtime.steps()).some(step => step.reviewNotes)).toBe(false);
+    expect(await runtime.feedback()).toEqual([]);
+    expect(JSON.stringify(await runtime.replay())).not.toContain(reviewNotes[0]!.title);
+  } finally { await runtime.close(); }
+}, 15000);
 
 it('commits only the selected candidate, settles findings, and binds exact quote ranges via the feedback API', async () => {
   const initial = '# Draft 🚀\n\nkeep once\nvanish later\nrepeat now repeat now\nbecome ambiguous\n';
@@ -328,6 +396,12 @@ it('retries an invalid reviewer verdict once and does not commit an unreviewed d
       role: 'reviewer', altitude: 'build', round: 1, outcome: 'failed', failureCode: 'reviewer_result_invalid'
     }]);
     expect(JSON.stringify(runtime.telemetry)).not.toContain('private verdict text');
+    expect(runtime.diagnostics).toHaveLength(2);
+    for (const diagnostic of runtime.diagnostics) {
+      expect(diagnostic).toMatchObject({ runId: runtime.runId, step: 'spec.author',
+        schemaId: 'autocatalyst.reviewer_result.v1', detail: 'status: Expected status "satisfied" or "findings".' });
+      expect(JSON.stringify(diagnostic)).not.toContain('private verdict text');
+    }
   } finally { await runtime.close(); }
 }, 15000);
 

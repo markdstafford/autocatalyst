@@ -7,10 +7,39 @@
 - Runtime Micromanager source, pin, synchronization, fidelity checks and E2E handoff: [micromanager-runtime.md](micromanager-runtime.md).
 - Web client design system (tokens, shell dimensions, alignment rules, component rules): [design-system.md](design-system.md).
 
-Last updated: 2026-12-12 (Normal build implementer conversation rotation, #251).
+Last updated: 2026-12-19 (Satisfied review notes, #275).
 
 > How agents navigate the codebase. Keep this current: whenever you add, move, or significantly
 > change a module, update the relevant section in the same change.
+
+## Satisfied review notes (#275)
+
+- `api-contract/src/convergence.ts` validates optional info-only notes on the satisfied verdict
+  (including repair and scoped spec reviews); `run-step.ts` defines the optional read group.
+  Provider projections describe the branch rule but keep their existing transport shapes.
+- `core/src/review-notes.ts` extracts only title/body/severity and projects build and repair edit
+  round notes. The build engines and repair lane store them with accepted reviews, not feedback.
+  `spec-convergence.ts` stores them in private intake after candidate validation, then in the
+  private round with its owning occurrence ID so resume copies do not duplicate history.
+- `control-plane-service.ts` projects the notes exclusively on the owning row in authenticated
+  `GET /v1/runs/:id/steps`. The generic build/repair and spec checkpoint projections omit them;
+  `runner-event-consumer.ts` also keeps them out of build terminal activity.
+- `execution/src/reviewer-result-diagnostics.ts` renders bounded scratch validation detail for
+  reviewer contracts only. `execution-entry-point.ts` attaches its private classification marker
+  and the server logs the same safe detail. The core consumer maps the marker to the existing
+  canonical failure phrase for classification and public events.
+- Tests: `execution-entry-point.spec.ts` exercises real scratch validation (including redaction),
+  `spec-convergence.integration.spec.ts` exercises spec approval, auth and recovery, and the
+  `production reviewed Codex reuse` cases in `integration.spec.ts` compare build and CI repair
+  through the production boundary with and without notes. See
+  [review-note custody](../decisions/satisfied-review-note-custody.md).
+- Verification in the build workspace: focused contract, scratch capture, convergence, event
+  projection, and production build/repair/spec tests passed, as did lint for changed TypeScript.
+  The required `pnpm nx run-many -t test -p api-contract execution core control-plane` did not
+  pass locally: loopback listeners are denied (`listen EPERM` in execution proxy and core SSE
+  tests). The existing repair `last candidate CI pass` and `CI skip` cases passed; `last candidate
+  rounds skip` timed out waiting for the terminal transition on both this change and unmodified
+  HEAD in the same sandbox. CI Validate remains the full test gate.
 
 ## Normal build implementer conversations (#251)
 

@@ -5,6 +5,7 @@ import { buildPauseBasis, buildPauseContinuation } from './build-pause-verificat
 import { guardConvergenceFeedback, commitConvergenceEffect, type CommitDispatchResult } from './dispatch-result-commits.js';
 import type { SpecConvergenceInput, SpecConvergenceResult } from './spec-convergence.js';
 import { createHash, randomUUID } from 'node:crypto';
+import { satisfiedReviewNotes } from './review-notes.js';
 import type {
   ConvergenceCheckpoint,
   ConvergenceRoundFinding,
@@ -836,6 +837,10 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
         : (escalation ?? 'max_rounds');
       const ownedPin = outcome !== 'continue' && reviewPin && candidate && basis && !input.signal?.aborted &&
         (!input.stillOwns || await input.stillOwns()) && await input.pinBuildReview?.(candidate, reviewAttemptId);
+      const requiresPin = !input.repair && !input.ciRepair && basis && input.pinBuildReview;
+      if (!requiresPin || (ownedPin && ownedPin.treeSha === reviewPin?.treeSha)) {
+        Object.assign(roundRecord, satisfiedReviewNotes(reviewerResult));
+      }
       if (ownedPin && candidate && basis && ownedPin.treeSha === reviewPin?.treeSha &&
           persisted.feedback.length === findings.length) {
         const summary = buildCumulativeImplementationSummary({

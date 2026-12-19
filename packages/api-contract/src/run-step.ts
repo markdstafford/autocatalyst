@@ -5,7 +5,7 @@ import { verificationShaSchema } from './verification-activity.js';
 import { testEditEvidenceSchema } from './repair-test-edit-evidence.js';
 
 import { prCiCoverageSchema, runSystemActivitySchema } from './run-system-activity.js';
-import { convergenceCheckpointSchema } from './convergence.js';
+import { convergenceCheckpointSchema, implementationAltitudeSchema, reviewNoteSchema } from './convergence.js';
 import { jsonValueSchema, sessionRoleSchema } from './domain-value-objects.js';
 
 import { draftActivitySchema, draftReviewSchema } from './draft-review.js';
@@ -38,6 +38,12 @@ const checkpointResultSchema = jsonValueSchema.nullable().superRefine((value, ct
   }
 });
 
+export const reviewNoteGroupSchema = z.object({
+  altitude: implementationAltitudeSchema,
+  round: z.number().int().min(1),
+  notes: z.array(reviewNoteSchema).min(1)
+}).strict();
+
 export const runStepSchema = z.object({
   id: z.string().min(1),
   runId: z.string().min(1),
@@ -49,6 +55,7 @@ export const runStepSchema = z.object({
   durationMs: z.number().int().min(0).nullable(),
   occurrence: occurrenceSchema,
   checkpointResult: checkpointResultSchema,
+  reviewNotes: z.array(reviewNoteGroupSchema).min(1).optional(),
   buildPauseVerificationStepId: z.string().min(1).optional(),
   verificationStepId: z.string().min(1).optional(),
   draftReview: draftReviewSchema.optional(),
