@@ -12,7 +12,8 @@ import type { RepairActivityReader } from './pr-ci-repair.js';
 import { fullGitSha, publicationRecoveryStep } from './pr-publication.js';
 import { priceRunSessions } from './session-pricing.js';
 import { ArchivedRunRecoveryError, RunTransitionConflictError, FeedbackConcurrentModificationError, type RunReadContext, type TopicRepository } from './domain-repositories.js';
-import { hasSpecConvergenceState, publicSpecCheckpoint, recoverableSelectedSpecCheckpoint } from './spec-convergence.js';
+import { hasSpecConvergenceState, projectSpecReviewNotes, publicSpecCheckpoint, recoverableSelectedSpecCheckpoint } from './spec-convergence.js';
+import { projectBuildReviewNotes } from './review-notes.js';
 import type {
   Artifact,
   CreateConversationWithFirstRunRequest,
@@ -844,7 +845,8 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       const ref = verificationReference(step);
       const confirmedHead = fullGitSha.safeParse((step.checkpointResult as { confirmedHeadSha?: unknown } | null)?.confirmedHeadSha);
       const testEditEvidence = projectTestEditEvidence(step);
-      return { ...step, ...exact, ...(testEditEvidence ? { testEditEvidence } : {}), ...(pauseRef ? { buildPauseVerificationStepId: pauseRef } : {}),
+      const reviewNotes = step.step === 'spec.author' ? projectSpecReviewNotes(step) : projectBuildReviewNotes(step);
+      return { ...step, ...exact, ...(reviewNotes ? { reviewNotes } : {}), ...(testEditEvidence ? { testEditEvidence } : {}), ...(pauseRef ? { buildPauseVerificationStepId: pauseRef } : {}),
         ...(pauseEvidence ? { systemActivity: [...step.systemActivity ?? [], pauseEvidence] } : {}),
         ...(draft ? { draftReview: draft } : {}), ...(activity ? { draftActivity: activity } : {}), ...(confirmedHead.success ? { confirmedHeadSha: confirmedHead.data } : {}), checkpointResult: publicCandidateCheckpoint(publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(withoutTestEditEvidence(step.checkpointResult))))), ...(ref ? { verificationStepId: ref } : {}) };
     }) };

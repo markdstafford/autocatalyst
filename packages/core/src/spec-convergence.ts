@@ -4,9 +4,9 @@ import { constants } from 'node:fs';
 import { lstat, open, realpath, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
-  reviewedSpecAuthorResultSchema, specReviewerResultSchema,
+  reviewedSpecAuthorResultSchema, reviewNoteGroupSchema, specReviewerResultSchema,
   type Feedback, type FindingDisposition, type JsonValue, type Principal, type Run,
-  type SpecAuthorResult, type SpecReviewerFinding, type ImplementationAltitude
+  type SpecAuthorResult, type SpecReviewerFinding, type ImplementationAltitude, type ReviewNote, type RunStep
 } from '@autocatalyst/api-contract';
 import { makeSanitizedFailureReason } from '@autocatalyst/execution';
 import { resolveReviewedRoutes, type ConvergenceEngineInput } from './convergence-engine.js';
@@ -18,6 +18,7 @@ import type { WorkspaceContext } from './orchestrator.js';
 import { parseSpecFrontmatter, renderReviewedSpecCandidate } from './spec-frontmatter.js';
 import { locateSpecQuote, validateSpecAnchor, type SpecQuoteLookup } from './spec-anchor-validator.js';
 import { safeFailureReasonFromError } from './safe-failure-reason.js';
+import { satisfiedReviewNotes } from './review-notes.js';
 
 type Role = 'implementer' | 'reviewer';
 type Outcome = 'converged' | 'max_rounds' | 'oscillation';
@@ -56,6 +57,8 @@ type Round = {
   implementerSessionId?: string;
   reviewerSessionId?: string;
   findings: string[];
+  notes?: ReviewNote[];
+  notesOwnerStepId?: string;
   findingEvidence: { feedbackId: string; scope: Evidence['scope']; severity: Evidence['severity']; lookup: Evidence['lookup']; candidateDigest: string }[];
   dispositions: FindingDisposition[];
   dispositionRejected: string[];
@@ -83,7 +86,7 @@ type State = {
   decisionAuthors: Record<string, Principal>;
   openIds: string[];
   pending?: Candidate;
-  intake?: { findings: SpecReviewerFinding[]; reviewer: Principal; sessionId?: string };
+  intake?: { findings: SpecReviewerFinding[]; reviewer: Principal; sessionId?: string; notes?: ReviewNote[]; notesOwnerStepId?: string };
   last?: Candidate;
   outcome?: Outcome;
   completion?: CompleteSpecAuthoringOutput['checkpointResult'];
@@ -158,6 +161,19 @@ export function hasSpecConvergenceState(value: JsonValue | null): boolean {
   return stateOf(value) !== undefined;
 }
 
+export function projectSpecReviewNotes(step: RunStep): RunStep['reviewNotes'] {
+  if (step.step !== 'spec.author') return undefined;
+  const rounds = stateOf(step.checkpointResult)?.rounds;
+  if (!Array.isArray(rounds)) return undefined;
+  const groups = rounds.flatMap(entry => {
+    if (entry?.notesOwnerStepId !== step.id) return [];
+    const { altitude, round, notes } = entry;
+    const parsed = reviewNoteGroupSchema.safeParse({ altitude, round, notes });
+    return parsed.success ? [parsed.data] : [];
+  });
+  return groups.length ? groups : undefined;
+}
+
 export function recoverableSelectedSpecCheckpoint(value: JsonValue | null): boolean {
   const state = stateOf(value);
   return !!state?.outcome && !!state.last;
@@ -180,7 +196,7 @@ function checkpoint(state: State): JsonValue {
     maxRounds: state.maxRounds,
     currentAltitude: getImplementationAltitudeLadder(state)[state.altitudeIndex]!,
     round: state.round,
-    rounds: state.rounds,
+    rounds: state.rounds.map(({ notes: _notes, notesOwnerStepId: _owner, ...round }) => round),
     findings: Object.values(state.evidence).map(({ quote: _quote, signature: _signature, ...audit }) => audit),
     openFeedbackIds: state.openIds,
     ...(state.distinct !== undefined ? { routing: { distinct: state.distinct,
@@ -456,7 +472,7 @@ async function runSpecReview(
             }),
             dispositions: [...Object.values(current.decisions), ...pending.dispositions]
           }),
-          ...(attempt ? { correction: 'Return a valid verdict with scoped findings. Never supply anchors.' } : {})
+          ...(attempt ? { correction: 'Return a valid verdict with scoped findings and no anchors. Use satisfied only with optional info notes, or findings with at least one item for issues that need a response.' } : {})
         });
         if (output.workResult.directive === 'cancelled' || input.signal?.aborted) return cancelledSpec;
         if (output.workResult.directive === 'needs_input') return pause('reviewer', output.workResult.question, output.sessionId);
@@ -465,7 +481,9 @@ async function runSpecReview(
         if (output.workResult.directive === 'advance' && parsed.success) {
           const profile = routes.reviewerRoute.profile;
           if (await readCandidate(await getWorkspace(), pending) !== markdown) return fail('spec_review_candidate_changed');
+          const notes = satisfiedReviewNotes(parsed.data);
           current.intake = { findings: parsed.data.status === 'findings' ? parsed.data.findings : [],
+            ...(notes.notes ? { notes: notes.notes, notesOwnerStepId: runStep.id } : {}),
             reviewer: output.modelPrincipal?.kind === 'model' ? output.modelPrincipal
               : { id: `${profile.model.provider}:${profile.model.model}`, kind: 'model', tenantId: run.tenant },
             ...(output.sessionId ? { sessionId: output.sessionId } : {}) };
@@ -529,6 +547,7 @@ async function runSpecReview(
         : previous?.altitude === altitude && current.openIds.some(id => previous.findings.includes(id))
           ? 'oscillation' : 'continue';
       current.rounds.push({ altitude, round, findings: raised,
+        ...(reviewed.notes && reviewed.notesOwnerStepId ? { notes: reviewed.notes, notesOwnerStepId: reviewed.notesOwnerStepId } : {}),
         findingEvidence: raised.map(feedbackId => {
           const evidence = current.evidence[feedbackId]!;
           return { feedbackId, scope: evidence.scope, severity: evidence.severity,

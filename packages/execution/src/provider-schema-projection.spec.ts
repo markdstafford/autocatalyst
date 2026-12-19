@@ -188,9 +188,8 @@ describe('OpenAI strict mode compatibility (INIT-1)', () => {
 // ---------------------------------------------------------------------------
 // INIT-2: Discriminated union branch constraints
 //
-// The canonical schemas enforce branch-specific requirements that the provider
-// projection must also represent, so the provider cannot accept payloads the
-// execution boundary will later reject.
+// Object-root transports describe branch constraints. Canonical validation at
+// capture enforces rules that cannot be expressed in the flat projection.
 // ---------------------------------------------------------------------------
 
 describe('discriminated union branch constraints (INIT-2)', () => {
@@ -261,6 +260,23 @@ describe('discriminated union branch constraints (INIT-2)', () => {
       expect(reviewerResultSchema.safeParse({
         status: 'satisfied', verifiedRevisionFindings: [{ ...verified, reason: '  ' }]
       }).success).toBe(false);
+    });
+
+    it.each(['openai_agents_output_type', 'claude_output_format'] as const)('describes the reviewer rules in %s', target => {
+      for (const [step, schemaId] of [
+        ['implementation.build', 'autocatalyst.reviewer_result.v1'],
+        ['repair', 'autocatalyst.repair.reviewer.v1'],
+        ['spec.author', 'autocatalyst.reviewer_result.v1']
+      ] as const) {
+        const projected = projectStepResultSchemaForProvider({ step, schemaId, target, schema: reviewerResultSchema }).schema;
+        const prefix = step === 'spec.author' ? 'properties.response.anyOf.0.' : '';
+        for (const field of ['status', 'findings']) {
+          expect(projected).toHaveProperty(`${prefix}properties.${field}.description`, expect.stringMatching(/satisfied.*info.*findings.*at least one/));
+        }
+        if (step === 'spec.author') {
+          expect(projected).toHaveProperty('properties.response.anyOf.1.properties.directive.enum', ['needs_input']);
+        }
+      }
     });
   });
 

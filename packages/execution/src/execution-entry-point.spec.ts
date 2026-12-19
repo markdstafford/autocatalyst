@@ -1333,6 +1333,7 @@ describe('createExecutionEntryPoint — implementation.build per-round result fi
     readonly scratchRoot: string;
     readonly schemaId: string;
     readonly resultFile: string;
+    readonly logReviewerResultSchemaFailure?: NonNullable<Parameters<typeof createExecutionEntryPoint>[0]['logReviewerResultSchemaFailure']>;
   }): Promise<ExecutionTerminalResultEvent | undefined> {
     const context = makeBuildContext();
     const env: MaterializedExecutionEnvironment = {
@@ -1343,6 +1344,7 @@ describe('createExecutionEntryPoint — implementation.build per-round result fi
     const entryPoint = createExecutionEntryPoint({
       runner: makeFakeRunner([terminal]),
       materialize: vi.fn().mockResolvedValue(env),
+      ...(args.logReviewerResultSchemaFailure ? { logReviewerResultSchemaFailure: args.logReviewerResultSchemaFailure } : {}),
       resultValidation: {
         mode: 'scratch_file',
         step: 'implementation.build',
@@ -1357,6 +1359,57 @@ describe('createExecutionEntryPoint — implementation.build per-round result fi
     const out = collected[0];
     return out?.type === 'runner_terminal_result' ? out : undefined;
   }
+
+  const note = { title: 'Review observation', body: 'Both examples were clear.', severity: 'info' };
+  it.each([
+    { findings: [note, { ...note, title: 'Second observation', externalId: null }], valid: true, path: '' },
+    { findings: [{ ...note, severity: 'warning' }], valid: false, path: 'findings[0].severity' },
+    { findings: [{ ...note, severity: 'blocker' }], valid: false, path: 'findings[0].severity' },
+    { findings: [note, { ...note, severity: 'blocker' }], valid: false, path: 'findings[1].severity' }
+  ])('validates satisfied notes from scratch ($valid, $path)', async ({ findings, valid, path: severityPath }) => {
+    const scratchRoot = await mkdtemp(path.join(tmpdir(), 'ep-review-notes-'));
+    const resultFile = 'verdict.json';
+    const log = vi.fn();
+    try {
+      await writeFile(path.join(scratchRoot, resultFile), JSON.stringify({ status: 'satisfied', findings }));
+      const terminal = await runWithScratch({ scratchRoot, schemaId: REVIEWER_RESULT_SCHEMA_ID, resultFile, logReviewerResultSchemaFailure: log });
+      if (valid) {
+        expect(terminal?.result).toEqual({ directive: 'advance', result: { status: 'satisfied',
+          findings: [note, { ...note, title: 'Second observation' }] } });
+        expect(log).not.toHaveBeenCalled();
+      } else {
+        const detail = `${severityPath}: Expected severity "info" on a satisfied verdict.`;
+        expect(terminal?.result).toEqual({ directive: 'fail', reason: `Execution failed: schema_validation_failed: ${detail}` });
+        expect(terminal?.resultValidationFailure).toBe('schema_validation_failed');
+        expect(log).toHaveBeenCalledExactlyOnceWith({ runId: terminal?.runId, step: 'implementation.build', schemaId: REVIEWER_RESULT_SCHEMA_ID, detail });
+      }
+    } finally {
+      await rm(scratchRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('bounds validation diagnostics without rendering unknown keys or received literals', async () => {
+    const scratchRoot = await mkdtemp(path.join(tmpdir(), 'ep-review-redact-'));
+    const resultFile = 'redact-verdict.json';
+    const log = vi.fn();
+    const sentinel = 'PRIVATE_FIXTURE_LITERAL';
+    try {
+      await writeFile(path.join(scratchRoot, resultFile), JSON.stringify({ status: 'satisfied',
+        findings: Array.from({ length: 12 }, () => ({ title: '', body: note.body, severity: sentinel, [sentinel]: true })) }));
+      const terminal = await runWithScratch({ scratchRoot, schemaId: REVIEWER_RESULT_SCHEMA_ID, resultFile, logReviewerResultSchemaFailure: log });
+      expect(log).toHaveBeenCalledTimes(1);
+      const detail = log.mock.calls[0]![0].detail as string;
+      expect(detail).toContain('findings[0].title: Value is below the schema minimum.');
+      expect(detail).toContain('findings[0]: Remove fields not defined by the schema.');
+      expect(detail).toContain('Additional issues omitted.');
+      expect(detail.match(/findings\[\d+\]/gu)).toHaveLength(5);
+      expect(detail.length).toBeLessThanOrEqual(512);
+      expect(terminal?.result.reason).toBe(`Execution failed: schema_validation_failed: ${detail}`);
+      expect(JSON.stringify({ terminal, log: log.mock.calls })).not.toContain(sentinel);
+    } finally {
+      await rm(scratchRoot, { recursive: true, force: true });
+    }
+  });
 
   it('validates the implementer disposition file as a disposition and the reviewer verdict file against the reviewer contract — never crossed', async () => {
     const scratchRoot = await mkdtemp(path.join(tmpdir(), 'ep-build-'));

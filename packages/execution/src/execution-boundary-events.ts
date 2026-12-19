@@ -51,6 +51,8 @@ export const executionTerminalResultEventSchema = z
       .strict()
       .optional(),
     outcome: z.literal('cancelled').optional(),
+    // Execution-owned marker; raw runner terminals cannot supply it.
+    resultValidationFailure: z.literal('schema_validation_failed').optional(),
     sessionMetadata: executionSessionMetadataSchema.optional()
   })
   .strict();

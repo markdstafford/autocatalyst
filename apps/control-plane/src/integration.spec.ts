@@ -2962,12 +2962,20 @@ describe('real feature dispatch workspace context', () => {
 describe('production reviewed Codex reuse', () => {
   it.each([
     ['spec.author', 'reuse'], ['spec.author', 'refusal'], ['implementation.build', 'reuse'],
+    ['implementation.build', 'reuse_with_notes'],
     ['implementation.build', 'refusal'], ['implementation.build', 'budget'], ['implementation.build', 'expired'],
     ['implementation.build', 'evicted'], ['implementation.build', 'restart'], ['implementation.build', 'late_resource'],
     ['implementation.build', 'budget_guidance']
   ] as const)('dispatches %s with %s conversation state', { timeout: 60_000 }, async (step, scenario) => {
     await withTempDatabasePath(async databasePath => {
       const spec = step === 'spec.author';
+      const withNotes = scenario === 'reuse_with_notes';
+      const reuse = scenario === 'reuse' || withNotes;
+      const buildNotes = [
+        { title: 'Build observation', body: 'Both examples are easy to follow.', severity: 'info' },
+        { title: 'Second build observation', body: 'The test names explain the cases.', severity: 'info' }
+      ];
+      const repairNotes = [{ title: 'Repair observation', body: 'The updated example is clear.', severity: 'info' }];
       const killIdle = scenario === 'refusal';
       const guidance = scenario === 'restart' || scenario === 'late_resource' || scenario === 'budget_guidance';
       const nativeOpen = ReviewedLiveConversations.prototype.open;
@@ -3203,13 +3211,15 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
                   expect(await readFile(join(workspace.repoRoot, 'fixture-code.txt'), 'utf8')).toBe('repaired\n');
                   await appendFile(providerTrace, JSON.stringify({ role: 'reviewer', step, pid: 'fixture-reviewer',
                     diagnosticsHash: createHash('sha256').update(diagnostics).digest('hex') }) + '\n');
-                  result = { status: 'satisfied' };
+                  result = { status: 'satisfied', ...(withNotes ? { findings: repairNotes } : {}) };
                 } else {
                   expect(step).toBe('implementation.build');
                   const round = ++reviews;
                   result = round === 1 || (guidance && round === 2)
                     ? { status: 'findings', findings: [{ title: 'Clarify scope', body: 'The fixture must clarify scope.', severity: 'blocker' }] }
-                    : { status: 'satisfied' };
+                    : { status: 'satisfied', ...(withNotes ? { findings: buildNotes.map((note, index) => ({
+                      ...note, externalId: `private-note-id-${index}`
+                    })) } : {}) };
                   if (round === 1 && killIdle) {
                     process.kill(Number(await readFile(authorPid, 'utf8')));
                     await new Promise(resolve => setTimeout(resolve, 75));
@@ -3392,7 +3402,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
           }
           const [firstAuthor, firstReview, secondAuthor, secondReview] = turns.slice(-4);
           if (spec) expect(turns[0]!.pid).not.toBe(firstAuthor!.pid); // Rejected dispositions did not promote.
-          expect(firstAuthor!.pid === secondAuthor!.pid).toBe(scenario === 'reuse');
+          expect(firstAuthor!.pid === secondAuthor!.pid).toBe(reuse);
           if (spec) expect(firstReview!.pid).toBe(secondReview!.pid);
           expect(firstAuthor!.pid).not.toBe(firstReview!.pid);
 
@@ -3450,7 +3460,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
           if (spec) expect(evidence).not.toContainEqual(expect.objectContaining({ decision: 'input_evaluated' }));
           const sessions = (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/sessions`, headers })).json().sessions;
           expect(sessions.filter((session: { step: string }) => session.step === step)).toHaveLength(turns.length);
-          if (!spec && scenario === 'reuse') {
+          if (!spec && reuse) {
             const beforeApproval = createSqliteDatabase({ path: databasePath });
             let scratchRoot: string;
             try {
@@ -3469,6 +3479,13 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
             expect(opened.currentStep, JSON.stringify({ opened, logs })).toBe('pr.human_review');
             const readSteps = async () => runStepListResponseSchema.parse(
               (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/steps`, headers })).json()).steps;
+            const history = await readSteps();
+            const build = history.findLast(row => row.step === 'implementation.build' && row.endedAt !== null)!;
+            expect(build.reviewNotes, JSON.stringify(build.checkpointResult)).toEqual(withNotes ? [{ altitude: 'build', round: 2, notes: buildNotes }] : undefined);
+            expect(JSON.stringify(build.checkpointResult)).not.toContain(buildNotes[0]!.body);
+            const feedback = async () => (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/feedback`, headers })).json().feedback;
+            expect((await feedback()).map(({ title, status }: { title: string; status: string }) => ({ title, status })))
+              .toEqual([{ title: 'Clarify scope', status: 'resolved' }]);
             const originalGate = (await readSteps()).find(row => row.step === 'pr.human_review' && row.endedAt === null);
             expect(originalGate).toBeDefined();
             const readPr = async () => (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/pull-request`, headers })).json().pullRequest;
@@ -3505,6 +3522,16 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
             }, { timeout: 30_000, interval: 100 });
             const repairedSteps = await readSteps();
             const repair = repairedSteps.find(row => row.step === 'repair')!;
+            expect(repair.endedAt).not.toBeNull();
+            expect(repair.reviewNotes).toEqual(withNotes ? [{ altitude: 'build', round: 1, notes: repairNotes }] : undefined);
+            expect(repairedSteps.filter(row => row.reviewNotes).map(row => row.step)).toEqual(withNotes ? ['implementation.build', 'repair'] : []);
+            expect(JSON.stringify(repair.checkpointResult)).not.toContain(repairNotes[0]!.body);
+            const replay = await service!.replayRunEvents({ runId, principal: hardcodedDevelopmentPrincipal,
+              tenant: hardcodedDevelopmentPrincipal.tenantId, replay: 'retained' });
+            expect(replay.status).toBe('ok');
+            expect(JSON.stringify(replay)).not.toMatch(/Build observation|Repair observation|private-note-id/);
+            expect((await feedback()).map(({ title, status }: { title: string; status: string }) => ({ title, status })))
+              .toEqual([{ title: 'Clarify scope', status: 'resolved' }]);
             const finalGate = repairedSteps.find(row => row.step === 'pr.human_review' && row.endedAt === null);
             const verifier = repairedSteps.find(row => row.id === finalGate?.verificationStepId);
             expect(verifier?.systemActivity).toContainEqual(expect.objectContaining({

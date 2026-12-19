@@ -1,5 +1,6 @@
 import {
   RunnerProtocolError,
+  REVIEWER_RESULT_SCHEMA_ID,
   validateExecutionBoundaryEventStream,
   normalizeFailureReasonForPublicSurface,
   type ExecutionBoundaryEvent,
@@ -33,11 +34,27 @@ export interface ConsumeRunnerEventsResult {
   readonly sessionMetadata?: ExecutionTerminalResultEvent['sessionMetadata'];
 }
 
+function terminalFailureReason(event: ExecutionTerminalResultEvent) {
+  return event.resultValidationFailure === 'schema_validation_failed'
+    ? 'Execution failed: schema_validation_failed'
+    : normalizeFailureReasonForPublicSurface(event.result.reason);
+}
+
 function toClientTerminalEvent(event: ExecutionTerminalResultEvent, hideResult = false): RunnerTerminalResultClientEvent {
-  const reason = event.result.directive === 'fail' ? normalizeFailureReasonForPublicSurface(event.result.reason) : undefined;
-  const result = hideResult
-    ? { directive: event.result.directive, ...(reason ? { reason } : {}) }
-    : event.result;
+  const { result: terminalResult } = event;
+  const reason = terminalResult.directive === 'fail' ? terminalFailureReason(event) : undefined;
+  let result = hideResult
+    ? { directive: terminalResult.directive, ...(reason ? { reason } : {}) }
+    : event.resultValidationFailure && reason ? { ...terminalResult, reason } : terminalResult;
+  // Build terminal activity precedes candidate acceptance. Notes are only
+  // published from the owning round in the dedicated step-history projection.
+  if (!hideResult && event.resultContract?.step === 'implementation.build' &&
+      event.resultContract.schemaId === REVIEWER_RESULT_SCHEMA_ID && terminalResult.directive === 'advance' &&
+      terminalResult.result?.['status'] === 'satisfied' && Array.isArray(terminalResult.result['findings']) &&
+      terminalResult.result['findings'].length > 0) {
+    const { findings: _notes, ...verdict } = terminalResult.result;
+    result = { ...terminalResult, result: verdict };
+  }
   const base: RunnerTerminalResultClientEvent = {
     id: event.id,
     type: 'runner_terminal_result',
@@ -94,7 +111,7 @@ function mapTerminalToWorkResult(event: ExecutionTerminalResultEvent): RunWorkRe
     case 'fail':
       return {
         directive: 'fail',
-        reason: normalizeFailureReasonForPublicSurface(event.result.reason) ?? 'runner_failed_before_terminal_result'
+        reason: terminalFailureReason(event) ?? 'runner_failed_before_terminal_result'
       };
   }
 }

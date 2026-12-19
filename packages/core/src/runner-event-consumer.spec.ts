@@ -34,6 +34,24 @@ async function consumeEvents(events: ExecutionBoundaryEvent[]) {
 }
 
 describe('consumeRunnerEvents — fail reason normalization', () => {
+  it.each([true, false])('uses execution custody, not the reason prefix, to classify a detailed failure (%s)', async owned => {
+    const eventsStore = new InMemoryRetainedRunEventStore();
+    const reason = 'Execution failed: schema_validation_failed: findings[0].severity: Expected info.';
+    const event = { ...makeTerminalEvent('fail', { reason }), step: 'implementation.build',
+      ...(owned ? { resultValidationFailure: 'schema_validation_failed' as const } : {}) };
+    const result = await consumeRunnerEvents({
+      eventsStore, runId, tenant, events: (async function* () { yield event; })()
+    });
+    expect(result.workResult).toEqual({ directive: 'fail', reason: owned
+      ? 'Execution failed: schema_validation_failed' : 'runner_failed_before_terminal_result' });
+    const replay = await eventsStore.replayAfter({ runId, tenant, replay: 'retained' });
+    expect(JSON.stringify(replay)).not.toContain('resultValidationFailure');
+    if (owned) {
+      expect(replay).toMatchObject({ events: [{ result: { directive: 'fail', reason: 'Execution failed: schema_validation_failed' } }] });
+      expect(JSON.stringify(replay)).not.toContain('findings[0]');
+    }
+  });
+
   it('preserves allowlisted terminal fail reasons', async () => {
     const result = await consumeEvents([makeTerminalEvent('fail', { reason: 'schema_validation_failed' })]);
     expect(result.workResult).toEqual({ directive: 'fail', reason: 'schema_validation_failed' });

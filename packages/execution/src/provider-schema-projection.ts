@@ -171,12 +171,12 @@ const claudeFindingItem = {
 // reviewerResultSchema projection
 //
 // Canonical: discriminatedUnion('status', [
-//   satisfiedReviewerResultSchema: { status: 'satisfied', findings?: [] }
+//   satisfiedReviewerResultSchema: { status: 'satisfied', findings?: info notes }
 //   findingsReviewerResultSchema:  { status: 'findings',  findings: [min 1] }
 // ])
 //
 // Both provider transports require an object root. Branch-specific requirements
-// (satisfied has no findings; findings has at least one) remain enforced by the
+// (satisfied allows only optional info notes; findings has at least one) remain enforced by the
 // canonical schema at result capture, before a result file or advance event.
 // ---------------------------------------------------------------------------
 function specFindingItem(target: ProviderSchemaProjectionTarget) {
@@ -191,6 +191,9 @@ function specFindingItem(target: ProviderSchemaProjectionTarget) {
 }
 
 function buildReviewerResultProjection(target: ProviderSchemaProjectionTarget, spec = false): ProviderStructuredOutputSchema {
+  const status = { type: 'string', enum: ['satisfied', 'findings'],
+    description: 'Use satisfied for approval with optional info notes only. Use findings for issues requiring a response, with at least one item.' };
+  const description = 'For status satisfied, include only optional notes with severity info. For status findings, include at least one item.';
   const verifiedRevisionFindings = {
     type: 'array',
     items: {
@@ -206,13 +209,13 @@ function buildReviewerResultProjection(target: ProviderSchemaProjectionTarget, s
   };
   if (target === 'openai_agents_output_type') {
     // OpenAI strict mode requires type: 'object' at the root — bare anyOf is rejected by the SDK.
-    // Discriminated union enforcement (satisfied requires no findings, findings requires non-empty)
-    // is handled at the execution boundary via the canonical Zod schema.
+    // The canonical Zod schema enforces the status-dependent rules.
     return {
       type: 'object',
       properties: {
-        status: { type: 'string', enum: ['satisfied', 'findings'] },
+        status,
         findings: {
+          description,
           anyOf: [
             { type: 'array', items: spec ? specFindingItem(target) : strictFindingItem },
             { type: 'null' }
@@ -230,8 +233,8 @@ function buildReviewerResultProjection(target: ProviderSchemaProjectionTarget, s
   return {
     type: 'object',
     properties: {
-      status: { type: 'string', enum: ['satisfied', 'findings'] },
-      findings: { type: 'array', items: spec ? specFindingItem(target) : claudeFindingItem },
+      status,
+      findings: { type: 'array', description, items: spec ? specFindingItem(target) : claudeFindingItem },
       ...(!spec ? { verifiedRevisionFindings } : {})
     },
     required: ['status'],

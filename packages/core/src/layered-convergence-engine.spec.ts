@@ -1583,17 +1583,21 @@ describe('createLayeredConvergenceEngine — open human implementation feedback'
     expect(await feedback.findById(prior.id)).toEqual(prior);
   });
 
-  it('does not persist or settle revision verification when HEAD changes after review', async () => {
+  it.each([true, false])('only stores revision verification and notes for the exact reviewed HEAD (%s)', async stable => {
     const prior = resumedReviewerFeedback('historical');
     const feedback = new FullFeedbackRepo();
     feedback.seed(prior);
-    const readCleanHead = vi.fn().mockResolvedValueOnce('sha_1').mockResolvedValueOnce('changed');
+    const readCleanHead = vi.fn().mockResolvedValueOnce('sha_1').mockResolvedValueOnce(stable ? 'sha_1' : 'changed');
+    // The note even reuses the old finding's title, body, and ID: it cannot
+    // override the independently verified disposition as a finding would.
+    const note = { title: prior.title, body: prior.body, severity: 'info' as const };
     const runSteps = new StubRunStepRepo();
     const engine = createLayeredConvergenceEngine({
       dispatcher: new ScriptedDispatcher([
         implResultAdvance(1, 'build', [{ feedbackId: prior.id, disposition: 'fixed', summary: 'Added input validation.' }]),
         reviewerResultDispatch(1, 'build', {
           status: 'satisfied',
+          findings: [{ ...note, externalId: prior.id }],
           verifiedRevisionFindings: [{ feedbackId: prior.id, verification: 'fixed', reason: 'Checked the empty input test.' }]
         })
       ]),
@@ -1607,11 +1611,19 @@ describe('createLayeredConvergenceEngine — open human implementation feedback'
         feedbackId: prior.id, title: prior.title, body: prior.body, severity: 'blocker'
       }]])
     });
-    expect(result.workResult).toEqual({ directive: 'fail', reason: 'reviewer_feedback_settlement_failed' });
+    if (stable) {
+      expect(result.workResult.directive).toBe('advance');
+      expect(result.checkpointResult.rounds[0]?.notes).toEqual([note]);
+      expect(runSteps.checkpoints.at(-1)?.checkpointResult).toMatchObject({ rounds: [{ notes: [note] }] });
+      expect((await feedback.findById(prior.id))?.status).toBe('resolved');
+    } else {
+      expect(result.workResult).toEqual({ directive: 'fail', reason: 'reviewer_feedback_settlement_failed' });
+      expect(result.checkpointResult.rounds[0]?.notes).toBeUndefined();
+      expect(runSteps.checkpoints).toHaveLength(1); // Round snapshot only; no settlement receipt.
+      expect(runSteps.checkpoints[0]?.checkpointResult).not.toHaveProperty('revisionSettlement');
+      expect(await feedback.findById(prior.id)).toEqual(prior);
+    }
     expect(readCleanHead).toHaveBeenCalledTimes(2);
-    expect(runSteps.checkpoints).toHaveLength(1); // Round snapshot only; no settlement receipt.
-    expect(runSteps.checkpoints[0]?.checkpointResult).not.toHaveProperty('revisionSettlement');
-    expect(await feedback.findById(prior.id)).toEqual(prior);
   });
 
   it.each(['wont_fix', 'addressed', 'write error'] as const)(

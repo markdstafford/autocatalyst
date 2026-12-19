@@ -827,6 +827,7 @@ export function createDelegatingExecutionEntryPoint(input: {
   readonly resolvePinnedRoute?: (context: ExecutionContext) => ModelRoutingResolution | undefined;
   readonly resolvePublicationReview?: (context: ExecutionContext) => PublicationReviewSnapshot | undefined;
   readonly prepareDefaultConversation?: NonNullable<ExecutionEntryPointInput['prepareConversation']>;
+  readonly logReviewerResultSchemaFailure?: NonNullable<Parameters<typeof createExecutionEntryPoint>[0]['logReviewerResultSchemaFailure']>;
 }): ExecutionEntryPoint {
   const { resolveRole } = input;
   /**
@@ -902,6 +903,7 @@ export function createDelegatingExecutionEntryPoint(input: {
       }
       const perRunEntryPoint = createExecutionEntryPoint({
         runner,
+        ...(input.logReviewerResultSchemaFailure ? { logReviewerResultSchemaFailure: input.logReviewerResultSchemaFailure } : {}),
         materialize: async context => {
           const env = await materializeWithScratch(context, resolvedProfile);
           const publicationReview = input.resolvePublicationReview?.(context);
@@ -1747,6 +1749,10 @@ export async function createControlPlaneServer(
       accessMode?: AgentSandboxAccessMode;
     }>();
     const entryPoint = createDelegatingExecutionEntryPoint({
+      logReviewerResultSchemaFailure: fields => {
+        const event = 'reviewer_result_schema_validation_failed';
+        app.log.warn({ ...fields, event }, event);
+      },
       resolvePinnedRoute: context => pinnedReviewedRoutes.get(context),
       resolvePublicationReview: context => publicationReviews.get(context),
       factory: runnerFactory,
