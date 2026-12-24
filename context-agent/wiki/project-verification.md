@@ -254,6 +254,10 @@ timeouts through the authorized host or codebase process rather than repeatedly 
 pause shows the result alongside the pending question. Attempt logs can expire independently of the
 phase summary and tail.
 
+Both repair prompts label retained verification logs with the attempt number, defaulting to
+`attempt 1` when legacy evidence omits it. The control-plane prompt test checks that label
+alongside the command index, tested SHA, exit status, retained output, and redaction.
+
 ## Inspect and clear a native verification place
 
 1. Find the project and numbered place under

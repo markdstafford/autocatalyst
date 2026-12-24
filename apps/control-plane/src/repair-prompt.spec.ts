@@ -113,7 +113,7 @@ describe('renderRepairPrompt', () => {
       expect(prompt).toContain('context-human/specs/feature-demo.md');
       expect(prompt).toContain('Keep the published API.');
       const block = prompt.slice(prompt.indexOf('Local verification logs'));
-      expect(block).toContain('setup #0, tested SHA ' + 'b'.repeat(40) + ', exit 1');
+      expect(block).toContain('setup #0, attempt 1, tested SHA ' + 'b'.repeat(40) + ', exit 1');
       expect(block).toContain('AssertionError: first diagnostic');
       expect(block).toContain(JSON.stringify('later output\n'.repeat(1800) + 'end of capture').slice(1));
       expect(block).not.toMatch(/sentinel|<system>|\[im_end\]|shortened/);
