@@ -1,6 +1,6 @@
 ---
 created: 2026-06-04
-last_updated: 2026-11-29
+last_updated: 2026-12-24
 purpose: Index of the architecture decision records — read this to find the right ADR without opening each.
 ---
 
@@ -46,3 +46,4 @@ which changes over time.
 | [ADR-032 — Web client stack](adr-032-web-client-stack.md) | React 19 with Vite, Tailwind 4, headless Base UI primitives behind the client's own components, lucide-react, Shiki, Vitest, and Playwright. |
 | [ADR-033 — Spec comment anchors](adr-033-spec-comment-anchors.md) | A spec anchor is code-point offsets plus the quoted text; when read, offsets that no longer match are repaired by searching for the quote, and marked stale when it is gone; optional at the control plane, required by the web client. |
 | [ADR-034 — Cache-aware session pricing](adr-034-cache-aware-session-pricing.md) | Proposed: normalize owned usage and price it at read time against immutable effective-dated rate revisions. |
+| [ADR-035 — Codebases don't need to know about Autocatalyst](adr-035-codebases-do-not-know-about-autocatalyst.md) | A codebase contains no code, tests or scripts just for Autocatalyst, not even an optional hook. Autocatalyst keeps its own settings. |

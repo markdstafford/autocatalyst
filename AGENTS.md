@@ -38,6 +38,8 @@ rediscover it. Organize it however serves agents best; humans rarely look here.
 6. Keep `context-human/concepts/index.md` and `context-human/adrs/index.md` current — add or update
    the entry whenever you add or rename a concept or ADR. Maintain index(es) for `context-agent/` too
    where the volume warrants.
+7. Keep codebases unaware of Autocatalyst. Never require or invite anyone to add code, output or files to a
+   codebase just for Autocatalyst (ADR-035).
 
 ## Agent decision format (`context-agent/decisions/<topic>.md`)
 
