@@ -765,7 +765,7 @@ Provider composition test seams:
 
 Runtime startup applies committed migrations with `migrateSqliteDatabase(database)`. Use the Drizzle Kit command only to generate future migrations from `packages/persistence/src/schema.ts`; do not require migration generation before running tests or the app.
 
-`packages/persistence/src/__tests__/run-lifecycle-integration.spec.ts` seeds runs with current repositories, then rewinds the schema and journal to pre-0018 to test legacy workflow enrollment. Keep the fixture's schema rewind in sync with new migrations (including the 0022 session evidence column) so the upgrade can replay them.
+`packages/persistence/src/__tests__/run-lifecycle-integration.spec.ts` seeds runs with current repositories, then rewinds the schema and journal to pre-0018 to test legacy workflow enrollment. Rewind both together: leaving the 0024 `native_verification_concurrency` column after deleting its journal entry makes the replay attempt to add it twice. `packages/persistence/src/project-agent-sandbox.spec.ts` migrates a historical project row through the latest journal and compares the entire row, including the 0024 default of 1.
 
 ## Package generation path
 
