@@ -3264,6 +3264,9 @@ export class DefaultOrchestrator implements Orchestrator {
     if (result.bootDurationsMs) activity.bootDurationsMs = result.bootDurationsMs;
     if (result.executorCleanup) activity.executorCleanup = result.executorCleanup;
     if (signal.aborted || result.outcome === 'canceled') throw new StaleDispatchError();
+    // Progress records the candidate for interruption diagnostics. It is not a
+    // settled receipt: cleanup or custody can still block after a phase passes.
+    delete activity.testedSha;
     if (selected.executor.kind === 'native' && (result.outcome === 'blocked' && result.reason === 'verification_timeout' ||
         result.phases.some(phase => phase.termination === 'timeout'))) {
       activity.testedSha = candidateSha;

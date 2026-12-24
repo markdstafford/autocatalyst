@@ -53,6 +53,9 @@ generated directories without changing file modes or following symlinks.
 `verification_cleanup_failed` means storage cleanup or lease release failed,
 even if both phase rows say **Passed**. The scoped logs remain readable while
 scratch is retained, but this evidence is not a pass or a repair handoff.
+At a verification gate, the orchestrator clears the progress-only `testedSha`
+before settlement. A cleanup block keeps the candidate and phase evidence
+without a tested SHA; timeout and interruption record their own diagnostics.
 `verification_checkout_or_log_unavailable` still covers preparation and log
 errors; older versions also used it for entry removal errors. Do not resume a
 partial disposable checkout. If a worker stop is unproved or lease release
