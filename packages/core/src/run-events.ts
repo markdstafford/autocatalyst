@@ -1,3 +1,4 @@
+import { withoutCiSettleMetadata } from './ci-repair-settle.js';
 import { publicCandidateCheckpoint } from './exact-candidate.js';
 import { withoutTestEditEvidence } from './repair-test-edit-checkpoint.js';
 import { publicBuildCheckpoint } from './implementation-summary.js';
@@ -46,7 +47,7 @@ export function createRunStateTransitionEvent(input: CreateRunStateTransitionEve
       ...(input.directive === 'fail' && input.reason !== undefined ? { reason: input.reason } : {})
     },
     run: input.run,
-    runStep: { ...runStep, checkpointResult: publicCandidateCheckpoint(publicSpecCheckpoint(publicBuildCheckpoint(withoutTestEditEvidence(runStep.checkpointResult)))) },
+    runStep: { ...runStep, checkpointResult: publicCandidateCheckpoint(publicSpecCheckpoint(publicBuildCheckpoint(withoutCiSettleMetadata(withoutTestEditEvidence(runStep.checkpointResult))))) },
     tenant: input.tenant,
     createdAt
   });
@@ -80,7 +81,7 @@ export function createRunRecoveryEvent(input: CreateRunRecoveryEventInput): RunR
       provisioningOutcome: input.provisioningOutcome
     },
     run: input.run,
-    runStep: { ...runStep, checkpointResult: publicCandidateCheckpoint(publicSpecCheckpoint(publicBuildCheckpoint(withoutTestEditEvidence(runStep.checkpointResult)))) },
+    runStep: { ...runStep, checkpointResult: publicCandidateCheckpoint(publicSpecCheckpoint(publicBuildCheckpoint(withoutCiSettleMetadata(withoutTestEditEvidence(runStep.checkpointResult))))) },
     tenant: input.tenant,
     createdAt
   });

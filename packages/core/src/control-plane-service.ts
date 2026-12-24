@@ -1,3 +1,4 @@
+import { withoutCiSettleMetadata } from './ci-repair-settle.js';
 import { CandidateRefusal, projectCandidateActivity, publicCandidateCheckpoint } from './exact-candidate.js';
 import { buildPauseReference, readBuildPause } from './build-pause-verification.js';
 import { projectTestEditEvidence, withoutTestEditEvidence } from './repair-test-edit-checkpoint.js';
@@ -848,7 +849,7 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       const reviewNotes = step.step === 'spec.author' ? projectSpecReviewNotes(step) : projectBuildReviewNotes(step);
       return { ...step, ...exact, ...(reviewNotes ? { reviewNotes } : {}), ...(testEditEvidence ? { testEditEvidence } : {}), ...(pauseRef ? { buildPauseVerificationStepId: pauseRef } : {}),
         ...(pauseEvidence ? { systemActivity: [...step.systemActivity ?? [], pauseEvidence] } : {}),
-        ...(draft ? { draftReview: draft } : {}), ...(activity ? { draftActivity: activity } : {}), ...(confirmedHead.success ? { confirmedHeadSha: confirmedHead.data } : {}), checkpointResult: publicCandidateCheckpoint(publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(withoutTestEditEvidence(step.checkpointResult))))), ...(ref ? { verificationStepId: ref } : {}) };
+        ...(draft ? { draftReview: draft } : {}), ...(activity ? { draftActivity: activity } : {}), ...(confirmedHead.success ? { confirmedHeadSha: confirmedHead.data } : {}), checkpointResult: publicCandidateCheckpoint(publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(withoutCiSettleMetadata(withoutTestEditEvidence(step.checkpointResult)))))), ...(ref ? { verificationStepId: ref } : {}) };
     }) };
   }
 

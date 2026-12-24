@@ -59,6 +59,17 @@ describe('createRunStateTransitionEvent', () => {
     expect(() => runStateTransitionEventSchema.parse(event)).not.toThrow();
   });
 
+  it('keeps the private CI settle checkpoint out of client transition events', () => {
+    const event = createRunStateTransitionEvent({
+      runId: 'run_1', directive: 'advance', toStep: 'pr.human_review',
+      run: { ...validRun, currentStep: 'pr.human_review' }, tenant: 'tenant_1',
+      runStep: { ...validRunStep, step: 'pr.human_review', checkpointResult: {
+        ciRepairSettle: { headSha: 'a'.repeat(40), waiting: true }, publishedCiGeneration: 42, confirmedHeadSha: 'a'.repeat(40)
+      } }
+    });
+    expect(event.runStep.checkpointResult).toEqual({ confirmedHeadSha: 'a'.repeat(40) });
+  });
+
   it('uses injected idGenerator and clock', () => {
     const event = createRunStateTransitionEvent({
       runId: 'run_1', directive: 'start', toStep: 'intake',

@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { and, eq, isNull } from 'drizzle-orm';
 import { z } from 'zod';
-import { draftPullRequestBindingSchema, draftReviewSchema, earlyDraftPullRequestPolicySchema, convergenceCheckpointSchema, feedbackThreadSchema, repairCheckNamesSchema, type JsonValue, type Run, type RunStep } from '@autocatalyst/api-contract';
+import { ciSettleTimeoutSchema, draftPullRequestBindingSchema, draftReviewSchema, earlyDraftPullRequestPolicySchema, convergenceCheckpointSchema, feedbackThreadSchema, repairCheckNamesSchema, type JsonValue, type Run, type RunStep } from '@autocatalyst/api-contract';
 import { buildEntryRunStep, fullGitSha, getRunStepDefinition, initialPullRequestBase, publicationAttestationSchema, publicationPushReceiptSchema,
   repairEvidenceSchema, repairFailureSchema, repairSessionFailureEvidenceSchema, repairHandoff,
   repairIntegrationStep, repairOccurrence, repairReturnSchema, verificationCheckpoint,
-  type RepairAdmission, type RepairAttempt, type RepairAttemptState, type RepairLaneStore, type RepairPosition } from '@autocatalyst/core';
+  type CiRepairAvailability, type RepairAdmission, type RepairAttempt, type RepairAttemptState, type RepairLaneStore, type RepairPosition } from '@autocatalyst/core';
 import { buildRunStepInsideTransaction, DrizzleRunRepository, insertFeedback } from './domain-repositories.js';
 import { feedback, pullRequests, runs, runSteps, runWorkspaceMetadata } from './schema.js';
 import { asInternalSqliteDatabase, type SqliteDatabase } from './sqlite.js';
@@ -34,7 +34,7 @@ function decode(row: Row): RepairAttempt {
     lastFailure: row.last_failure_json === null ? null : repairFailureSchema.parse(JSON.parse(row.last_failure_json))
   };
 }
-function open(tx: Tx, runId: string, stepId: string) {
+function open(tx: Pick<Tx, 'select'>, runId: string, stepId: string) {
   const run = tx.select().from(runs).where(eq(runs.id, runId)).get();
   const step = tx.select().from(runSteps).where(and(eq(runSteps.runId, runId), eq(runSteps.id, stepId), isNull(runSteps.endedAt))).get();
   return run && !run.terminal && step?.step === run.currentStep ? { run, step } : null;
@@ -85,6 +85,39 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
       ORDER BY json_extract(occurrence_json,'$.index') DESC LIMIT 1`).get(runId) as { base: string | null } | undefined;
     return row?.base ?? initialPullRequestBase;
   }
+  #legacyBusy(prId: string) {
+    return !!this.#sql.prepare(`SELECT 1 FROM pr_ci_repair_heads WHERE pull_request_id=? AND
+      (workspace_hold=1 OR state IN ('queued','running','awaiting_human','publishing')) LIMIT 1`).get(prId);
+  }
+  #ciDecision(prId: string, head: string, limit: number) {
+    const decided = !!this.#sql.prepare(`SELECT 1 FROM repair_pr_observations
+      WHERE pull_request_id=? AND head_sha=? AND cause='ci_failure' AND target_key=''
+      UNION ALL SELECT 1 FROM pr_ci_repair_heads WHERE pull_request_id=? AND head_sha=? LIMIT 1`).get(prId, head, prId, head);
+    const { used, latest } = this.#sql.prepare(`SELECT count(*) AS used, coalesce(max(ordinal),0) AS latest FROM (
+      SELECT ordinal FROM pr_ci_repair_heads WHERE pull_request_id=? AND ordinal IS NOT NULL UNION ALL
+      SELECT ci_lifetime_ordinal FROM repair_pr_observations WHERE pull_request_id=? AND ci_lifetime_ordinal IS NOT NULL
+    )`).get(prId, prId) as { used: number; latest: number };
+    const code = decided ? 'repair_deduplicated' : limit === 0 ? 'repair_disabled'
+      : used >= limit ? 'repair_budget_exhausted' : 'eligible';
+    return { code, used, ordinal: latest + 1 } as const;
+  }
+  async ciAvailability({ run, origin, pr, limit }: Parameters<RepairLaneStore['ciAvailability']>[0]): Promise<CiRepairAvailability> {
+    const current = open(this.#db, run.id, origin.id);
+    if (current?.run.tenant !== run.tenant || this.#read(run.id) || this.#held(run.id) || this.#legacyBusy(pr.id)) return 'unavailable';
+    const bound = this.#db.select().from(pullRequests).where(eq(pullRequests.runId, run.id)).get();
+    if (!this.#matchesPr(this.#db, run, bound, pr) || !Number.isSafeInteger(limit) || limit < 0) return 'unavailable';
+    return this.#ciDecision(pr.id, pr.headSha, limit).code;
+  }
+  #matchesPr(db: Pick<Tx, 'select'>, run: Run, pr: typeof pullRequests.$inferSelect | undefined,
+    bound: NonNullable<RepairAdmission['evidence']['pr']>, observed?: RepairAdmission['observedPr']) {
+    const draft = pr?.publicationStage === 'draft' && pr.draftJson ? draftPullRequestBindingSchema.parse(JSON.parse(pr.draftJson)) : null;
+    return pr && pr.id === bound.id && pr.state === 'open' && pr.tenant === run.tenant &&
+      bound.base === (draft?.base ?? this.#base(run.id)) && (draft?.headSha ?? pr.autocatalystHeadSha) === bound.headSha &&
+      Boolean(draft) === Boolean(bound.draft) && (!draft || draft.repository === bound.repository) && pr.branch === bound.branch &&
+      pr.url.toLowerCase() === `https://github.com/${bound.repository}/pull/${pr.number}`.toLowerCase() &&
+      (!observed || (observed.id === pr.id && observed.provider === pr.provider && observed.number === pr.number && observed.url === pr.url)) &&
+      db.select().from(runWorkspaceMetadata).where(eq(runWorkspaceMetadata.runId, run.id)).get()?.workspaceHandle === pr.branch;
+  }
   async activity(run: Run, steps: readonly RunStep[]) {
     const entries: { stepId: string; entry: unknown }[] = [];
     const boundRun = this.#sql.prepare('SELECT tenant FROM runs WHERE id=?').get(run.id) as { tenant: string } | undefined;
@@ -98,10 +131,13 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
       const raw = JSON.parse(row.evidence_json);
       const parsed = repairEvidenceSchema.safeParse({ cause: raw.cause, pr: raw.pr });
       if (!parsed.success) continue;
+      const timeout = row.decision === 'repair_queued' && row.cause === 'ci_failure'
+        ? ciSettleTimeoutSchema.safeParse(raw.ciSettleTimeout) : undefined;
       entries.push({ stepId: row.origin_step_id, entry: {
         kind: 'repair_trigger', cause: row.cause, key: `${row.origin_step_id}:${row.cause}:${row.head_sha}:${row.target_key}`,
         timestamp: row.observed_at, code: row.decision, headSha: row.head_sha,
         ...(row.target_key ? { targetSha: row.target_key } : {}), ...(row.lane_id ? { laneId: row.lane_id } : {}),
+        ...(timeout?.success ? { ciSettleTimeout: timeout.data } : {}),
         ...(parsed.data.cause.kind === 'ci_failure' ? { checks: parsed.data.cause.checks, limit: raw.limit, used: raw.used } : {})
       } });
     }
@@ -253,16 +289,8 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
       const cause = evidence.cause;
       const remote = cause.kind === 'ci_failure' || cause.kind === 'pr_conflict';
       const pr = tx.select().from(pullRequests).where(eq(pullRequests.runId, run.id)).get();
-      if (pr && this.#sql.prepare(`SELECT 1 FROM pr_ci_repair_heads WHERE pull_request_id=? AND
-        (workspace_hold=1 OR state IN ('queued','running','awaiting_human','publishing')) LIMIT 1`).get(pr.id)) return null;
-      const draft = pr?.publicationStage === 'draft' && pr.draftJson ? draftPullRequestBindingSchema.parse(JSON.parse(pr.draftJson)) : null;
-      if (bound && (bound.base !== (draft?.base ?? this.#base(run.id)) || !pr || pr.id !== bound.id || pr.state !== 'open' || pr.tenant !== run.tenant ||
-          (draft?.headSha ?? pr.autocatalystHeadSha) !== bound.headSha || Boolean(draft) !== Boolean(bound.draft) ||
-          (draft && draft.repository !== bound.repository) || pr.branch !== bound.branch ||
-          pr.url.toLowerCase() !== `https://github.com/${bound.repository}/pull/${pr.number}`.toLowerCase() ||
-          (input.observedPr && (input.observedPr.id !== pr.id || input.observedPr.provider !== pr.provider ||
-            input.observedPr.number !== pr.number || input.observedPr.url !== pr.url)) ||
-          tx.select().from(runWorkspaceMetadata).where(eq(runWorkspaceMetadata.runId, run.id)).get()?.workspaceHandle !== pr.branch)) return null;
+      if (pr && this.#legacyBusy(pr.id)) return null;
+      if (bound && !this.#matchesPr(tx, run, pr, bound, input.observedPr)) return null;
       if (cause.kind === 'local') {
         if (pr && !bound) return null;
         const closed = { ...origin, endedAt: now, checkpointResult: input.checkpoint ?? null };
@@ -289,6 +317,10 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
         if (repo.provider !== pr?.provider || setting.provider !== repo.provider || setting.credentialRef === undefined ||
             `${repo.owner}/${repo.name}`.toLowerCase() !== bound.repository.toLowerCase() ||
             JSON.stringify(names) !== JSON.stringify(input.checkNames ?? null)) return null;
+        if (input.publishedReadGeneration !== undefined) {
+          const stored = current.step.checkpointResultJson && JSON.parse(current.step.checkpointResultJson);
+          if (stored?.publishedCiGeneration !== input.publishedReadGeneration) return null;
+        }
         if (bound.draft) {
           const stored = current.step.checkpointResultJson && JSON.parse(current.step.checkpointResultJson);
           const review = draftReviewSchema.safeParse(stored?.draftReview);
@@ -302,23 +334,16 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
               !cause.checks.every(check => review.data.requiredCheckNames.includes(check.name) &&
                 (!names || names.includes(check.name)))) return null;
         }
-        if (this.#sql.prepare('SELECT 1 FROM repair_pr_observations WHERE pull_request_id=? AND head_sha=? AND cause=? AND target_key=?')
-            .get(bound.id,bound.headSha,cause.kind,target)) return { code: 'repair_deduplicated' as const };
         if (cause.kind === 'ci_failure') {
-          if (this.#sql.prepare('SELECT 1 FROM pr_ci_repair_heads WHERE pull_request_id=? AND head_sha=?').get(bound.id,bound.headSha)) {
-            return { code: 'repair_deduplicated' as const };
-          }
-          const count = this.#sql.prepare(`SELECT count(*) AS used, coalesce(max(ordinal),0) AS latest FROM (
-            SELECT ordinal FROM pr_ci_repair_heads WHERE pull_request_id=? AND ordinal IS NOT NULL UNION ALL
-            SELECT ci_lifetime_ordinal FROM repair_pr_observations WHERE pull_request_id=? AND ci_lifetime_ordinal IS NOT NULL
-          )`).get(bound.id,bound.id) as { used: number; latest: number };
-          used = count.used;
           const limit = input.ciLimit;
           if (limit === undefined || !Number.isSafeInteger(limit) || limit < 0) return null;
-          if (limit === 0) code = 'repair_disabled';
-          else if (used >= limit) code = 'repair_budget_exhausted';
-          else ordinal = count.latest + 1;
-        }
+          const decision = this.#ciDecision(bound.id, bound.headSha, limit);
+          used = decision.used;
+          if (decision.code === 'repair_deduplicated') return { code: decision.code };
+          if (decision.code === 'eligible') ordinal = decision.ordinal;
+          else code = decision.code;
+        } else if (this.#sql.prepare('SELECT 1 FROM repair_pr_observations WHERE pull_request_id=? AND head_sha=? AND cause=? AND target_key=?')
+            .get(bound.id,bound.headSha,cause.kind,target)) return { code: 'repair_deduplicated' as const };
       }
       if (cause.kind === 'human_feedback') {
         if (input.createFeedback) {
@@ -357,7 +382,9 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
         VALUES (?,?,?,?,?,?,?,?,?,?)`).run(bound.id,bound.headSha,cause.kind,target,lane,origin.id,
         code,now,ordinal,JSON.stringify({ ...evidence,
           cause: cause.kind === 'ci_failure' ? { kind: cause.kind, checks: cause.checks } : cause,
-          limit: input.ciLimit, used }));
+          ...(lane && cause.kind === 'ci_failure' && input.ciSettleTimeout ? {
+            ciSettleTimeout: ciSettleTimeoutSchema.parse(input.ciSettleTimeout)
+          } : {}), limit: input.ciLimit, used }));
       if (!lane) return { code };
       const candidate = cause.kind === 'local' ? (cause.handoff.trigger === 'verification_failed'
         ? cause.handoff.candidateSha : cause.handoff.sourceSha) : bound?.headSha;

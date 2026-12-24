@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { requiredCheckEvidenceSchema, verificationShaSchema, type JsonValue, type PullRequest, type Run, type RunStep } from '@autocatalyst/api-contract';
+import { ciSettleTimeoutSchema, requiredCheckEvidenceSchema, verificationShaSchema, type CreateFeedbackInput, type Feedback, type JsonValue, type NonModelPrincipal, type PullRequest, type Run, type RunStep } from '@autocatalyst/api-contract';
 import { repairLastCheckSchema, repairHandoffSchema, repairOccurrenceSchema, repairPositionSchema, type VerificationRepairHandoff } from './run-verification.js';
 import type { OrchestratedRunResult } from './orchestrator.js';
 import { CI_LANE_EXCERPT_BYTES, ciJobDiagnosticSchema } from './ci-job-diagnostics.js';
@@ -104,16 +104,24 @@ export interface RepairAdmission {
   readonly checkNames?: readonly string[];
   readonly ciLimit?: number;
   readonly draftReadGeneration?: number;
+  readonly publishedReadGeneration?: number;
+  readonly ciSettleTimeout?: z.infer<typeof ciSettleTimeoutSchema>;
   readonly deadlineMs?: number;
-  readonly createFeedback?: { id: string; input: import('@autocatalyst/api-contract').CreateFeedbackInput };
-  readonly reopenFeedback?: { id: string; actor: import('@autocatalyst/api-contract').NonModelPrincipal; body: string };
+  readonly createFeedback?: { id: string; input: CreateFeedbackInput };
+  readonly reopenFeedback?: { id: string; actor: NonModelPrincipal; body: string };
 }
 
+export type CiRepairAvailability = 'eligible' | 'repair_disabled' | 'repair_budget_exhausted' | 'repair_deduplicated' | 'unavailable';
+
 export interface RepairLaneStore {
+  /** A preflight hint only. Admission rechecks all guards in its transaction. */
+  ciAvailability(input: {
+    readonly run: Run; readonly origin: RunStep; readonly pr: NonNullable<RepairEvidence['pr']>; readonly limit: number;
+  }): Promise<CiRepairAvailability>;
   saveComment(input: {
     readonly run: Run; readonly gate: RunStep; readonly pr: NonNullable<RepairEvidence['pr']>;
-    readonly comment: import('@autocatalyst/api-contract').CreateFeedbackInput;
-  }): Promise<import('@autocatalyst/api-contract').Feedback | null>;
+    readonly comment: CreateFeedbackInput;
+  }): Promise<Feedback | null>;
   admit(input: RepairAdmission): Promise<{
     readonly code: 'repair_queued' | 'repair_disabled' | 'repair_budget_exhausted' | 'repair_deduplicated';
     readonly transition?: OrchestratedRunResult;

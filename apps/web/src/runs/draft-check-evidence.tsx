@@ -1,4 +1,5 @@
-import type { DraftReview, PrCiCoverage } from '@autocatalyst/api-contract';
+import { CiDeadline } from './pr-system-activity.js';
+import type { DraftReview, PrCiCoverage, RunStep, RunSystemActivity } from '@autocatalyst/api-contract';
 
 const failureRecovery = {
   disabled: 'Automatic repair is off. Rerun the check in GitHub if it can pass without a source change; otherwise cancel.',
@@ -10,10 +11,25 @@ const failureRecovery = {
   ineligible: 'No failing result qualifies for repair. Rerun the check if it can pass without a source change; otherwise cancel.'
 } as const;
 
-export function DraftCheckEvidence({ review, historical, invalidated, coverage }: {
-  review: DraftReview; historical?: boolean; invalidated?: boolean; coverage?: PrCiCoverage | undefined
+type CiWait = Extract<RunSystemActivity, { kind: 'repair_ci_settling' }>;
+
+export function draftCiWait(gate: RunStep): CiWait | undefined {
+  const draft = gate.draftReview;
+  if (gate.step !== 'implementation.human_review' || gate.endedAt !== null || draft?.ci?.state !== 'failed' ||
+      draft.ci.repair !== 'not_requested' || draft.ci.checkedSha !== draft.candidateSha) return;
+  return gate.systemActivity?.find((entry): entry is CiWait => entry.kind === 'repair_ci_settling' && entry.headSha === draft.candidateSha);
+}
+
+export function draftRepairUnavailable(gate: RunStep): boolean {
+  return gate.systemActivity?.some(entry => entry.kind === 'repair_observation_health' && entry.status === 'unavailable') ?? false;
+}
+
+export function DraftCheckEvidence({ review, historical, invalidated, coverage, ciWait, repairUnavailable }: {
+  review: DraftReview; historical?: boolean; invalidated?: boolean; coverage?: PrCiCoverage | undefined; ciWait?: CiWait | undefined; repairUnavailable?: boolean
 }) {
   const ci = invalidated || review.ci?.checkedSha !== review.candidateSha ? undefined : review.ci;
+  const wait = !historical && !repairUnavailable && ci?.state === 'failed' && ci.repair === 'not_requested' && ciWait?.headSha === review.candidateSha
+    ? ciWait : undefined;
   const state = invalidated || ci?.state === 'unavailable' ? 'Cannot verify checks' :
     ci?.state === 'passed' ? 'Required checks passed' : ci?.state === 'failed' ? 'Required checks did not pass' : 'Waiting for required checks';
   return (
@@ -27,10 +43,12 @@ export function DraftCheckEvidence({ review, historical, invalidated, coverage }
       })}</ul>
       {!historical && ci?.state !== 'passed' && coverage && coverage !== 'enabled' ? <p>
         {coverage === 'ticker_disabled' ? 'Periodic CI watching is off.' : 'Periodic CI watching does not cover this tenant.'}
-        {' '}Check now reads CI; an authorized operator can request batch reconciliation for eligible failures.
+        {!wait ? ' Check now reads CI; an authorized operator can request batch reconciliation for eligible failures.' : null}
       </p> : null}
-      {historical ? null : ci?.state === 'passed' ? null : invalidated || ci?.state === 'unavailable'
+      {historical ? null : ci?.state === 'passed' ? null : invalidated || ci?.state === 'unavailable' ||
+        (repairUnavailable && ci?.repair === 'not_requested')
         ? <p>Restore read access, then use Check now. For a changed binding or a held write, see Activity.</p>
+        : wait ? <p>Automatic repair is waiting for checks to finish. Reconciliation will not queue repair while checks are still pending before <CiDeadline deadlineAt={wait.deadlineAt} />.</p>
         : ci?.state === 'failed' && ci.repair ? <p>{failureRecovery[ci.repair]}</p>
         : <p>The named checks must report on this commit. Restore missing checks in GitHub, then use Check now. If they cannot report on this commit, cancel.</p>}
     </div>

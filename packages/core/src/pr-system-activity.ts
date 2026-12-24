@@ -1,3 +1,5 @@
+import { ciSettleRecord } from './ci-repair-settle.js';
+import { draftReview } from './early-draft.js';
 import { runSystemActivitySchema, type PrCiCoverage, type Run, type RunStep, type RunSystemActivity } from '@autocatalyst/api-contract';
 import type { PullRequestRepository } from './domain-repositories.js';
 import type { RepairActivityReader, RepairRepository } from './pr-ci-repair.js';
@@ -88,7 +90,25 @@ export function createPrActivityReader(input: {
     }
     for (const { stepId, entry } of await input.laneActivity?.(run, steps) ?? []) add(stepId, entry);
     const gateStep = pr?.publicationStage === 'draft' ? 'implementation.human_review' : 'pr.human_review';
-    const openGate = pr?.state === 'open' && !run.terminal && run.currentStep === gateStep;
+    const openGate = pr?.tenant === run.tenant && pr.state === 'open' && !run.terminal && run.currentStep === gateStep;
+    const currentGate = openGate ? steps.filter(step => step.step === gateStep && step.endedAt === null)
+      .sort((a, b) => b.occurrence.index - a.occurrence.index)[0] : undefined;
+    const settle = ciSettleRecord(currentGate);
+    if (currentGate && pr && settle?.waiting && settle.pullRequestId === pr.id) {
+      // A decision can commit after listRunSteps read the occurrence but before
+      // the Activity reader loads the decisions.
+      const decided = (entries.get(currentGate.id) ?? []).some(entry =>
+        (entry.kind === 'repair_trigger' || entry.kind === 'ci_decision') && entry.headSha === settle.headSha);
+      const draft = draftReview(currentGate);
+      const draftCurrent = draft?.ci?.state === 'failed' && draft.ci.checkedSha === draft.candidateSha &&
+        draft.ci.repair === 'not_requested' && pr.draft?.headSha === draft.candidateSha;
+      const currentHead = pr.publicationStage === 'draft' ? (draftCurrent ? draft.candidateSha : undefined)
+        : await input.pullRequests.readPublishedHead?.({ tenant: run.tenant, runId: run.id, pullRequestId: pr.id });
+      if (!decided && settle.headSha === currentHead) add(currentGate.id, {
+        kind: 'repair_ci_settling', key: currentGate.id + ':ci-settling', headSha: settle.headSha,
+        timestamp: settle.firstObservedAt, deadlineAt: settle.deadlineAt
+      });
+    }
     const coverage = openGate ? await input.coverage(run.tenant) : undefined;
     return steps.map(step => {
       const integration = integrationEntry(step);
@@ -96,7 +116,7 @@ export function createPrActivityReader(input: {
       const healthEntry = runSystemActivitySchema.safeParse({
         ...health, kind: 'repair_observation_health', key: step.id + ':observation-health'
       });
-      const activity = [...(entries.get(step.id) ?? []), ...(healthEntry.success ? [healthEntry.data] : []), ...(integration === undefined ? [] : [integration])];
+      const activity = [...(entries.get(step.id) ?? []), ...(healthEntry.success && (step.step !== 'implementation.human_review' || step.id === currentGate?.id) ? [healthEntry.data] : []), ...(integration === undefined ? [] : [integration])];
       return {
         ...step, ...(activity.length > 0 ? { systemActivity: activity } : {}),
         ...(coverage !== undefined && step.step === gateStep && step.endedAt === null ? { prCiCoverage: coverage } : {})

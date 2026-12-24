@@ -321,7 +321,7 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
               {...(() => {
                 const gate = run.currentStep === 'implementation.human_review' && !run.terminal
                   ? detail.activity.steps.value?.find(step => step.step === run.currentStep && step.endedAt === null) : undefined;
-                return gate?.draftReview ? { draftReview: gate.draftReview, draftCoverage: gate.prCiCoverage } : {};
+                return gate?.draftReview ? { draftGate: gate } : {};
               })()}
               pullRequest={detail.pullRequest}
               pullRequestCheck={detail.pullRequestCheck}
@@ -357,7 +357,8 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
             <RunDocsPane run={run} detail={detail} onActivity={() => setKeptTabId('activity')} />
           </TabPanel>
           <TabPanel value="activity" className={panelClass} keepMounted>
-            <RunActivity run={run} activity={detail.activity} sessions={detail.sessions} readLog={detail.readVerificationLog} active={visibleTab === 'activity'} />
+            <RunActivity run={run} activity={detail.activity} sessions={detail.sessions} readLog={detail.readVerificationLog} active={visibleTab === 'activity'}
+              draftInvalidated={!!detail.pullRequestCheck.error || detail.pullRequestCheck.pending === true} />
           </TabPanel>
         </Tabs>
       </div>

@@ -46,16 +46,22 @@ export type DocsActivity = z.infer<typeof docsActivitySchema>;
 
 export const repairCauseCodeSchema = z.enum(['verification_failed','merge_conflict','ci_failure','pr_conflict','human_feedback']);
 const repairScope = { laneId: z.string().uuid(), attempt: z.number().int().positive(), cap: z.number().int().positive() };
+export const ciSettleTimeoutSchema = z.object({
+  deadlineAt: z.string().datetime(), checksStillPending: z.literal(true)
+}).strict();
+
 export const runSystemActivitySchema = z.union([
   docsActivitySchema,
   z.object({ ...metadata, kind: z.literal('repair_observation_health'),
     status: z.enum(['unavailable','external_head']) }).strict(),
+  z.object({ ...metadata, kind: z.literal('repair_ci_settling'), headSha: sha, deadlineAt: z.string().datetime() }).strict(),
   z.object({ ...metadata, kind: z.literal('repair_trigger'), cause: repairCauseCodeSchema,
     code: z.enum(['repair_queued','repair_disabled','repair_budget_exhausted']),
     laneId: z.string().uuid().optional(), headSha: sha.optional(), targetSha: sha.optional(),
     checks: z.array(requiredCheckEvidenceSchema).max(20).optional(),
-    limit: z.number().int().nonnegative().optional(), used: z.number().int().nonnegative().optional()
-  }).strict(),
+    limit: z.number().int().nonnegative().optional(), used: z.number().int().nonnegative().optional(),
+    ciSettleTimeout: ciSettleTimeoutSchema.optional()
+  }).strict().refine(entry => !entry.ciSettleTimeout || (entry.cause === 'ci_failure' && entry.code === 'repair_queued' && !!entry.headSha)),
   z.object({ ...metadata, kind: z.literal('repair_attempt'), ...repairScope,
     state: z.enum(['queued','claimed','awaiting_human','publishing','failed','succeeded','stopped','superseded']),
     reason: label.optional(), lastReason: label.optional(), candidateSha: sha.optional(), workspaceHold: z.boolean(),

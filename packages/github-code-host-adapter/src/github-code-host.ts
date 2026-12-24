@@ -154,10 +154,11 @@ class GitHubCodeHostAdapter implements CodeHostPort {
     const unchanged = last.state === 'open' && first.headSha === last.headSha && first.branch === last.branch &&
       first.headRepository === last.headRepository && first.baseBranch === last.baseBranch && first.draft === last.draft;
     if (!unchanged || Date.now() >= input.deadlineMs || checks === null) return { facts: last, failures: null };
-    const { failures, requiredPending, lookups, draftChecks } = checks;
+    const { failures, requiredPending, repairPending, lookups, draftChecks } = checks;
     const token = input.credential.token;
     const head = first.headSha;
-    return { facts: last, failures, requiredPending, ...(draftChecks ? { draftChecks } : {}),
+    return { facts: last, failures, requiredPending, ...(repairPending !== undefined ? { repairPending } : {}),
+      ...(draftChecks ? { draftChecks } : {}),
       ...(lookups && !last.conflictingTargetSha && !repo.split('/').some(part => part === '.' || part === '..') ? {
         collectJobDiagnostics: deadlineMs => collectGitHubJobLogs({
           repo, head, token, checks: failures, deadlineMs: Math.min(deadlineMs, input.deadlineMs),
