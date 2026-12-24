@@ -10,6 +10,20 @@ import {
 } from './index.js';
 
 describe('OpenAPI generation', () => {
+  it('documents native concurrency and exact attempt log selection', () => {
+    const document = generateOpenApiDocument();
+    const components = document['components'] as { schemas?: Record<string, unknown> } | undefined;
+    for (const name of ['Project', 'CreateProjectRequest', 'UpdateProjectRequest']) {
+      expect(components?.schemas?.[name]).toMatchObject({ properties: {
+        nativeVerificationConcurrency: { type: 'integer', minimum: 1, maximum: 20 }
+      } });
+    }
+    expect(document.paths['/v1/runs/{id}/steps/{stepId}/verification-logs/{commandIndex}']?.['get']).toMatchObject({
+      parameters: expect.arrayContaining([expect.objectContaining({ name: 'attempt', in: 'query', required: false,
+        schema: expect.objectContaining({ type: 'string', default: '1' }) })])
+    });
+  });
+
   it('documents the optional fresh-build promise on the shared reply response', () => {
     const document = generateOpenApiDocument();
     const components = document['components'] as { schemas?: Record<string, unknown> } | undefined;

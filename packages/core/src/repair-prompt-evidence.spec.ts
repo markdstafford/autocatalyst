@@ -47,6 +47,30 @@ describe('repair prompt evidence custody', () => {
     expect(readLog).toHaveBeenCalledExactlyOnceWith(first.handoff.failedPhase.logKey);
   });
 
+  it('includes both attempts of the terminal command and ignores an earlier recovered command', async () => {
+    const key = (n: number) => `00000000-0000-4000-8000-00000000000${n}`;
+    const declaration = pinDeclaration([
+      { name: 'Earlier', command: 'earlier', timeoutSeconds: 10 },
+      { name: 'Tests', command: 'test', timeoutSeconds: 10 }
+    ]);
+    const earlier = { commandIndex: 0, name: 'Earlier', phase: 'check' as const, status: 'failed' as const, logKey: key(1) };
+    const initial = { commandIndex: 1, name: 'Tests', phase: 'check' as const, status: 'failed' as const, exitCode: 2, logKey: key(3) };
+    const primary = { ...initial, attempt: 2, exitCode: 3, logKey: key(4) };
+    const firstStep = first.step.checkpointResult as { activity: object };
+    const handoff: VerificationRepairHandoff = { ...first.handoff, failedPhase: primary, initialFailedCheck: initial };
+    const source = { ...first.step, checkpointResult: {
+      kind: 'verification_slot', activity: { ...firstStep.activity, declarationDigest: declaration.digest,
+        phases: [earlier, { ...earlier, attempt: 2, status: 'passed', logKey: key(2) }, initial, primary] },
+      pin: declaration, repairHandoff: handoff
+    } };
+    const readLog = vi.fn(async (id: string) => Buffer.from(id));
+    const result = await loadRepairPromptEvidence({ run, step: edit, history: [source, edit], legacyRepairs: [],
+      workspace, baseline, original: handoff, latest: handoff, readLog });
+    expect(result.localLogs.map(log => [log.phase.commandIndex, log.phase.attempt ?? 1, log.phase.exitCode]))
+      .toEqual([[1, 1, 2], [1, 2, 3]]);
+    expect(readLog.mock.calls).toEqual([[key(3)], [key(4)]]);
+  });
+
   it('rejects forged run, candidate, phase and scratch-key references', async () => {
     const readLog = vi.fn();
     for (const original of [

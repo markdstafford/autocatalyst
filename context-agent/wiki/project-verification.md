@@ -229,3 +229,43 @@ retries the command on the unchanged candidate nor queues automatic repair.
 If that rework build itself stops, Resume continues the build with the same
 original diagnostics. Leave the worktree on its owned branch: Resume accepts
 interrupted edits and host-recorded build commits, not unrelated HEAD movement.
+
+## Native project concurrency and stopped checks
+
+Set `nativeVerificationConcurrency` with the existing authorized Project PATCH (1–20, default 1).
+The next admission reads that value. A decrease does not stop current work; occupied higher-numbered
+places still count. Each project has its own limit, so heavy projects can still contend for machine
+resources. The separate service-wide `--run-concurrency` also caps dispatch. Waiting uses no dispatch
+slot or command budget. Cancel the waiting run normally without canceling its holders.
+
+Before upgrading, stop every older native-capable service and prove its verifier processes, including
+orphans, have stopped. Do not run old and new native executors together. Sharing a project limit
+requires the same stored project ID, effective service account, local home, machine and host process
+namespace. The root is in that account's home (not `HOME`); it needs no administrator setup.
+An unsafe root blocks native execution only. Correct the path before using Resume.
+
+Activity distinguishes **Waiting to verify**, **Timed out**, **Interrupted** and **Passed after rerun**.
+A timeout stops without repair; inspect the partial output and use **Resume** to verify without an AI
+edit. PR Resume can integrate a newer target; check the actual candidate in Activity. Fix recurring
+timeouts through the authorized host or codebase process rather than repeatedly resuming. A build
+pause shows the result alongside the pending question. Attempt logs can expire independently of the
+phase summary and tail.
+
+## Inspect and clear a native verification place
+
+1. Find the project and numbered place under
+   `<account home>/.autocatalyst-native-verification/<project ID>/<place number>/`.
+   Stop **all** native-capable services that could use that place.
+2. Examine that place's `active/owner.json`, the bound checkout lease and service logs. Identify
+   processes using the recorded boot and start identities before signaling. Prove the verifier and
+   any escaped workers stopped. A deadline, missing PID leader, or a recycled PID is not proof.
+   If stop cannot be established, confirm a reboot and keep native execution off until inspection.
+3. Confirm the checkout is clean and idle at the expected commit before clearing its hold.
+   If that cannot be proved, leave the checkout held. Archive only the inspected `active` directory
+   with services stopped; preserve its evidence. Do not delete another place or the project directory.
+4. Restart services. Open waiters return to admission. A stopped gate still needs **Resume**.
+
+Keep nonempty `retired-<generation>` directories as rename fences. Prune them only with **all**
+services that could have observed them stopped, so no stale retirement operation can resume.
+An unreadable record or an uncleared inspection hold consumes one place. There is no remote force
+unlock.

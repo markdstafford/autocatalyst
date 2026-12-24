@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { RunStep, VerificationActivity } from '@autocatalyst/api-contract';
 import { ControlPlaneClientError } from '@autocatalyst/sdk';
 
-export type ReadVerificationLog = (stepId: string, commandIndex: number, phase: 'setup' | 'check') => Promise<Blob>;
+export type ReadVerificationLog = (stepId: string, commandIndex: number, phase: 'setup' | 'check', attempt?: number) => Promise<Blob>;
 export const verificationStepLabels: Readonly<Record<string, string>> = {
   'implementation.draft_open': 'Open draft pull request',
   'implementation.integrate_before_build': 'Integrate target · Before build',
@@ -33,6 +33,8 @@ const prerequisites: Record<string, string> = {
   verification_candidate_unbound: 'No host-owned starting commit or completed build receipt was available.',
   verification_declaration_pin_unavailable: 'The run’s pinned declaration is missing or invalid.',
   verification_interrupted: 'Verification was interrupted. No current result was recorded.',
+  verification_timeout: 'A command reached its time limit. Inspect the partial output below.',
+  verification_host_lock_unavailable: 'The host verification lock directory is unavailable. Ask a host operator to inspect it before resuming.',
   verification_platform_mismatch: 'Run verification on the declared platform.',
   verification_executor_unavailable: 'No eligible verification executor is available for this deployment and declaration.',
   verification_candidate_changed: 'Restore the expected clean run branch before resuming.',
@@ -90,11 +92,26 @@ export function VerificationEvidence({ step, readLog }: { step: RunStep; readLog
   const scheduled = step.systemActivity?.some(item => item.kind === 'repair_trigger' && item.code === 'repair_queued');
   const placement = evidence.placement === 'build_pause' ? 'Build pause verification' : evidence.repairPosition === 'before' ? 'Pre-repair integration' :
     evidence.repairPosition === 'after' ? 'Post-repair integration' : evidence.repairPosition === 'verify' ? 'Repair verification' : undefined;
+  const reranSuccessfully = evidence.outcome === 'passed' && evidence.phases?.some(phase =>
+    phase.phase === 'check' && phase.status === 'passed' && (phase.attempt ?? 1) > 1);
+  const mayRecheck = evidence.placement !== 'build_pause' && evidence.executor?.kind !== 'local_ubuntu_vm' &&
+    ['verification_timeout', 'verification_interrupted', 'verification_host_lock_unavailable'].includes(evidence.reason ?? '');
+  const waiting = evidence.waiting;
   return <section className="space-y-1 border-l border-border pl-3 text-sm break-words" aria-label="Verification evidence">
     {placement ? <p className="text-subtext">{placement}</p> : null}
-    <p className="font-medium">{evidence.reason === 'verification_no_workspace_backend' ? 'Not run — no repository workspace configured' :
+    <p className="font-medium">{waiting ? 'Waiting to verify' : reranSuccessfully ? 'Passed after rerun' :
+      evidence.reason === 'verification_timeout' ? 'Timed out' : evidence.reason === 'verification_interrupted' ? 'Interrupted' : evidence.reason === 'verification_no_workspace_backend' ? 'Not run — no repository workspace configured' :
       (evidence.placement === 'build_pause' || step.candidateActivity) && evidence.outcome === 'blocked' ? 'Unavailable' :
         step.candidateActivity && evidence.outcome === 'skipped' ? 'Not run — no applicable checks' : outcomes[evidence.outcome]}</p>
+    {waiting ? <div>
+      <p>The project has no available verification place. Waiting since <time dateTime={waiting.since}>{waiting.since}</time>.</p>
+      {waiting.runIds.length ? <ul>{waiting.runIds.map(id => <li key={id}>
+        <a className="text-primary underline" href={'/runs/' + encodeURIComponent(id)}>Run {id}</a>
+      </li>)}</ul> : null}
+      {waiting.state === 'inspection_required' ? <p>A verification place needs host inspection.{' '}
+        <a className="text-primary underline" href={hostProcedure + '#inspect-and-clear-a-native-verification-place'}>Host procedure</a>
+      </p> : null}
+    </div> : null}
     {evidence.outcome !== 'reused' ? <time dateTime={evidence.timestamp}>{evidence.timestamp}</time> : null}
     {evidence.executionMode === 'native_unsandboxed' ? <p>Native host execution (unsandboxed)</p> :
       evidence.executor?.kind === 'native' ? <p>Selected: Native host execution (unsandboxed)</p> : null}
@@ -128,9 +145,15 @@ export function VerificationEvidence({ step, readLog }: { step: RunStep; readLog
         ? ' You can still answer the build question.' : null}
       {evidence.cleanup === 'inspection_required' || evidence.reason === 'verification_workspace_held' ?
         <> <a className="text-primary underline" href={hostProcedure + '#release-a-held-workspace'}>Host inspection procedure</a></> : null}
+      {evidence.executor?.kind === 'native' && evidence.cleanup === 'inspection_required' ?
+        <> <a className="text-primary underline" href={hostProcedure + '#inspect-and-clear-a-native-verification-place'}>Inspect the project place</a></> : null}
     </p> : null}
-    {evidence.phases?.map(phase => <details key={phase.commandIndex + ':' + phase.phase}>
-      <summary>{phase.name} · {phase.phase} · {phase.status === 'not_run' ? 'Not run' : phase.status}</summary>
+    {mayRecheck ? <p>Use Resume to verify the retained run branch without an AI edit. Review the candidate shown by the new
+      verification; PR integration can change it if the target moved.</p> : null}
+    {evidence.phases?.map(phase => <details key={phase.commandIndex + ':' + phase.phase + ':' + (phase.attempt ?? 1)}>
+      <summary>{phase.name} · {phase.phase} · Attempt {phase.attempt ?? 1} · {
+        phase.termination === 'timeout' ? 'Timed out' : phase.status === 'interrupted' ? 'Interrupted' :
+          phase.status === 'not_run' ? 'Not run' : phase.status}</summary>
       {phase.command ? <pre className="whitespace-pre-wrap">{phase.command}</pre> : null}
       {phase.platform ? <p>{[
         phase.platform,
@@ -138,11 +161,11 @@ export function VerificationEvidence({ step, readLog }: { step: RunStep; readLog
         phase.termination ?? phase.signal ?? (phase.exitCode == null ? undefined : 'Exit ' + phase.exitCode)
       ].filter(Boolean).join(' · ')}</p> : null}
       {phase.tail ? <pre className="whitespace-pre-wrap">{phase.tail}</pre> : null}
-      {phase.partial ? <p>Output limit reached; retained log is partial.</p> : null}
+      {phase.partial ? <p>Retained output is partial.</p> : null}
       {phase.logKey && readLog ? <button type="button" className="text-primary underline" onClick={async () => {
         setDownloadError('');
         try {
-          const url = URL.createObjectURL(await readLog(step.id, phase.commandIndex, phase.phase));
+          const url = URL.createObjectURL(await readLog(step.id, phase.commandIndex, phase.phase, phase.attempt ?? 1));
           const link = document.createElement('a');
           link.href = url;
           link.download = 'verification.log';

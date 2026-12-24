@@ -1,3 +1,4 @@
+import type { NativeProcessIdentity, VerificationPlaces } from './verification-place.js';
 import { admitNativeVerification, unstartedPhases, type VerificationAdmission, type VerificationExecutionPort } from '@autocatalyst/core';
 import type { VerificationNoLaunch } from '@autocatalyst/api-contract';
 import type { VerificationDeploymentConfig } from './config.js';
@@ -10,8 +11,8 @@ function unavailable(code: Exclude<VerificationNoLaunch, { name: string }>['code
 }
 
 export function createDeploymentVerification(config: VerificationDeploymentConfig, toolchainPath: string, roots: readonly string[],
-  warn?: Parameters<typeof createNativeVerification>[1]) {
-  const native = createNativeVerification(toolchainPath, warn);
+  warn?: Parameters<typeof createNativeVerification>[1], places?: VerificationPlaces, identity?: NativeProcessIdentity) {
+  const native = createNativeVerification(toolchainPath, warn, places, identity);
   const policy = config.sandbox === 'local_ubuntu_vm' ? new VmQualificationPolicy(config.qualificationFile, roots) : undefined;
   const admit: NonNullable<VerificationExecutionPort['admit']> = async input => {
     if (config.sandbox === 'disabled') return unavailable('sandbox_disabled');

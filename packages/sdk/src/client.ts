@@ -75,7 +75,7 @@ import {
   runSpecResponseSchema,
   runStepListResponseSchema,
   runStepsPath,
-  verificationLogPath,
+  verificationAttemptSchema, verificationLogPath,
   secretCollectionPath,
   createProjectRequestSchema,
   createProjectSuccessStatusCode,
@@ -179,7 +179,7 @@ export interface ControlPlaneClient {
   getRun(id: string): Promise<Run>;
   getRunWorkflow(id: string): Promise<RunWorkflowResponse>;
   listRunSteps(id: string): Promise<RunStepListResponse>;
-  readVerificationLog(id: string, stepId: string, commandIndex: number, phase?: 'setup' | 'check'): Promise<Blob>;
+  readVerificationLog(id: string, stepId: string, commandIndex: number, phase?: 'setup' | 'check', attempt?: number): Promise<Blob>;
   refreshRunPullRequest(id: string): Promise<RunPullRequestRefreshResponse>;
   getRunPullRequest(id: string): Promise<RunPullRequestResponse>;
   /** Cost is in integer nano-dollars at API list price. Use usage, not compatibility
@@ -550,11 +550,12 @@ export function createControlPlaneClient(options: ControlPlaneClientOptions): Co
       return runStepListResponseSchema.parse(await parseJson(response));
     },
 
-    async readVerificationLog(id, stepId, commandIndex, phase = 'check') {
+    async readVerificationLog(id, stepId, commandIndex, phase = 'check', attempt) {
+      const attemptQuery = attempt === undefined ? '' : '&attempt=' + verificationAttemptSchema.parse(attempt);
       const path = verificationLogPath.replace(':id', () => encodeURIComponent(id))
         .replace(':stepId', () => encodeURIComponent(stepId))
         .replace(':commandIndex', () => encodeURIComponent(String(commandIndex)));
-      const response = await fetchImplementation(urlFor(baseUrl, path + '?phase=' + encodeURIComponent(phase)), {
+      const response = await fetchImplementation(urlFor(baseUrl, path + '?phase=' + encodeURIComponent(phase) + attemptQuery), {
         method: 'GET', headers: protectedHeaders(bearerToken)
       });
       await throwForError(response);

@@ -836,3 +836,19 @@ Use the established initial tags as examples:
 - Provider dependencies belong to their adapter packages; real dispatch wires safe metadata loggers. Runtime skill preparation reports requested/resolved refs and delivery mode; log output never proves model compliance by itself.
 
 - Routing dispatch bridge: `apps/control-plane/src/server.ts` `createRoutingProfileResolver` revalidates a table-required distinct role group when the per-session factory encounters the single-role guard. Regression coverage in `model-routing.integration.spec.ts` checks both roles and rejects same-model collisions.
+
+### Native verification admission and attempts
+
+- `apps/control-plane/src/verification-place.ts` manages OS-account roots, numbered project places,
+  bounded owner observations, generation retirement and probe-only status. The live limit read and
+  exclusive directory claim use `DrizzleProjectRepository.withNativeVerificationLimit`; no processes
+  or durable record writes run inside that SQLite transaction.
+- `native-verification.ts` gates Git preparation and commands through `verification-lease.ts`; native
+  grants record group identity and a boot-relative deadline in both leases before execution.
+  The initial failure and a private reservation precede a fresh checkout for the same check.
+- `packages/core/src/orchestrator.ts` parks native waits on their open verification/build occurrence
+  and probes outside dispatch. `run-verification.ts` validates attempt tuples and selects effective
+  results. `build-pause-verification.ts` retains attempts as diagnostic evidence, not approval.
+- See [project verification](project-verification.md) for host cutover, recovery, and offline place
+  retirement. Focused tests use `native-verification.spec.ts`, `verification-place.spec.ts` and
+  `verification-activity.spec.ts`.

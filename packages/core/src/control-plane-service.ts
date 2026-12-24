@@ -1,5 +1,6 @@
+import type { VerificationActivity } from '@autocatalyst/api-contract';
 import { withoutCiSettleMetadata } from './ci-repair-settle.js';
-import { CandidateRefusal, projectCandidateActivity, publicCandidateCheckpoint } from './exact-candidate.js';
+import { CandidateRefusal, exactCandidate, projectCandidateActivity, publicCandidateCheckpoint } from './exact-candidate.js';
 import { buildPauseReference, readBuildPause } from './build-pause-verification.js';
 import { projectTestEditEvidence, withoutTestEditEvidence } from './repair-test-edit-checkpoint.js';
 import { publicBuildCheckpoint } from './implementation-summary.js';
@@ -84,7 +85,7 @@ import type { WorkspaceFileSystemPort } from './spec-authoring-service.js';
 import { getRunStepDefinition } from './run-step-catalog.js';
 import { docsPublicationSchema } from './docs-review.js';
 import { repairOccurrence } from './repair-lane.js';
-import { repairHandoff, verificationCheckpoint, verificationRecovery, verificationReference, verificationSlot, type VerificationExecutionPort } from './run-verification.js';
+import { isNativeRecheckReason, repairHandoff, verificationCheckpoint, verificationRecovery, verificationReference, verificationSlot, type VerificationExecutionPort } from './run-verification.js';
 import { buildEntryRunStep } from './run-lifecycle.js';
 
 // --- Error types ---
@@ -313,7 +314,7 @@ export interface ControlPlaneService {
   getRun(input: ServiceGetRunInput): Promise<ServiceGetRunResult>;
   getRunWorkflow(input: ServiceGetRunWorkflowInput): Promise<RunWorkflowResponse>;
   listRunSteps(input: ServiceListRunStepsInput): Promise<ServiceListRunStepsResult>;
-  readVerificationLog?(input: ServiceListRunStepsInput & { stepId: string; commandIndex: number; phase: 'setup' | 'check' }): Promise<Buffer>;
+  readVerificationLog?(input: ServiceListRunStepsInput & { stepId: string; commandIndex: number; phase: 'setup' | 'check'; attempt?: number }): Promise<Buffer>;
   subscribeRunEvents(input: ServiceSubscribeRunEventsInput): Promise<RunEventSubscription>;
   replayRunEvents(input: ServiceReplayRunEventsInput): Promise<RunEventReplayResult>;
   tick(input: ServiceTickInput): Promise<ServiceTickResult>;
@@ -811,7 +812,16 @@ export class DefaultControlPlaneService implements ControlPlaneService {
     const candidateSurface = candidateOffer?.candidateAction || candidateOffer?.candidateUnavailable
       ? [...persisted].sort((a, b) => b.occurrence.index - a.occurrence.index)
         .find(row => row.step === run.currentStep && row.endedAt === null) : undefined;
-    return { steps: steps.map(step => {
+    const visibleWaiting = async (activity: VerificationActivity, open: boolean) => {
+      const { waiting, ...rest } = activity;
+      if (!waiting || !open || activity.outcome !== 'running') return rest;
+      const readable = await Promise.all(waiting.runIds.map(async id => {
+        try { await this.getRun({ ...input, runId: id }); return id; }
+        catch { return undefined; }
+      }));
+      return { ...rest, waiting: { ...waiting, runIds: readable.filter(id => id !== undefined) } };
+    };
+    return { steps: await Promise.all(steps.map(async step => {
       const proof = projectCandidateActivity(step, run);
       const exact = { ...(proof ? { candidateActivity: proof } : {}),
         ...(step.id === candidateSurface?.id ? candidateOffer : {}) };
@@ -823,14 +833,14 @@ export class DefaultControlPlaneService implements ControlPlaneService {
           kind: slot.integrate ? 'target_integration' as const : 'project_verification' as const,
           key: step.id, placement: slot.placement, timestamp: step.startedAt, outcome: 'running' as const
         };
-        const activity = { ...baseActivity, ...(position === 'before' || position === 'after' || position === 'verify'
+        const activity = { ...await visibleWaiting(baseActivity, step.endedAt === null), ...(position === 'before' || position === 'after' || position === 'verify'
           ? { repairPosition: position } : {}) };
         const canceled = activity.outcome === 'running' && step.endedAt !== null &&
           steps.some(next => next.occurrence.index === step.occurrence.index + 1 && next.step === 'canceled');
         return { ...step, ...exact, checkpointResult: null, systemActivity: [...step.systemActivity ?? [],
           canceled ? { ...activity, outcome: 'canceled' as const, ...(activity.phases ? {
             phases: activity.phases.map(phase => phase.status === 'running'
-              ? { ...phase, status: 'canceled' as const, termination: 'canceled' as const } : phase)
+              ? { ...phase, status: 'canceled' as const, termination: 'canceled' as const, partial: true } : phase)
           } : {}) } : activity] };
       }
       const journal = readBuildPause(step, run);
@@ -838,9 +848,9 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       const canceled = journal && journal.phase !== 'settled' && step.endedAt !== null &&
         steps.some(next => next.occurrence.index === step.occurrence.index + 1 && next.step === 'canceled');
       const pauseEvidence = journal && (step.endedAt === null || journal.phase === 'settled' || canceled)
-        ? canceled ? { ...journal.activity, outcome: 'canceled' as const, phases: journal.activity.phases?.map(phase =>
-          phase.status === 'running' ? { ...phase, status: 'canceled' as const, termination: 'canceled' as const } : phase) }
-          : journal.activity : undefined;
+        ? canceled ? { ...await visibleWaiting(journal.activity, false), outcome: 'canceled' as const, phases: journal.activity.phases?.map(phase =>
+          phase.status === 'running' ? { ...phase, status: 'canceled' as const, termination: 'canceled' as const, partial: true } : phase) }
+          : await visibleWaiting(journal.activity, step.endedAt === null) : undefined;
       const draft = draftReview(step);
       const activity = draftActivity(step);
       const ref = verificationReference(step);
@@ -850,14 +860,14 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       return { ...step, ...exact, ...(reviewNotes ? { reviewNotes } : {}), ...(testEditEvidence ? { testEditEvidence } : {}), ...(pauseRef ? { buildPauseVerificationStepId: pauseRef } : {}),
         ...(pauseEvidence ? { systemActivity: [...step.systemActivity ?? [], pauseEvidence] } : {}),
         ...(draft ? { draftReview: draft } : {}), ...(activity ? { draftActivity: activity } : {}), ...(confirmedHead.success ? { confirmedHeadSha: confirmedHead.data } : {}), checkpointResult: publicCandidateCheckpoint(publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(withoutCiSettleMetadata(withoutTestEditEvidence(step.checkpointResult)))))), ...(ref ? { verificationStepId: ref } : {}) };
-    }) };
+    })) };
   }
 
-  async readVerificationLog(input: ServiceListRunStepsInput & { stepId: string; commandIndex: number; phase: 'setup' | 'check' }) {
+  async readVerificationLog(input: ServiceListRunStepsInput & { stepId: string; commandIndex: number; phase: 'setup' | 'check'; attempt?: number }) {
     const { steps } = await this.listRunSteps(input);
     const step = steps.find(row => row.id === input.stepId);
     const activity = step?.systemActivity?.find(entry => entry.kind === 'project_verification');
-    const key = activity && 'phases' in activity ? activity.phases?.find(phase => phase.commandIndex === input.commandIndex && phase.phase === input.phase)?.logKey : undefined;
+    const key = activity && 'phases' in activity ? activity.phases?.find(phase => phase.commandIndex === input.commandIndex && phase.phase === input.phase && (phase.attempt ?? 1) === (input.attempt ?? 1))?.logKey : undefined;
     if (!key) throw new ControlPlaneServiceError('not_found', 'Verification log not found.');
     const workspace = await this.#runWorkspaceMetadata.findByRunId(input.runId);
     const log = workspace ? await this.#verificationLogs?.readLog(workspace.workspaceRepoRoot, key) : null;
@@ -1839,6 +1849,17 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       throw new ControlPlaneServiceError('forbidden', 'Only a human operator may resume a stopped draft.');
     }
     const stoppedVerification = verificationCheckpoint(stoppedStep);
+    const nativeRecheck = stoppedVerification?.activity.executor?.kind !== 'local_ubuntu_vm' &&
+      isNativeRecheckReason(stoppedVerification?.activity.reason);
+    if (nativeRecheck && exactCandidate(stoppedStep, run)) {
+      if (input.request.mode === 'start_over') throw new ControlPlaneServiceError('conflict', 'Use Resume to preserve the exact reviewed candidate.');
+      if (input.principal.kind !== 'human') throw new ControlPlaneServiceError('forbidden', 'Only a human operator may resume an exact reviewed candidate.');
+    }
+    if (nativeRecheck && input.request.mode !== 'start_over' &&
+        (!stoppedVerification?.activity.candidateSha ||
+          !await recovery.validateVerificationSource?.(run, stoppedVerification.activity.candidateSha))) {
+      throw new ControlPlaneServiceError('conflict', 'Resume requires a clean, idle run branch at the recorded candidate.');
+    }
     const rework = input.request.mode !== 'start_over' ? verificationRecovery(steps, stoppedStep) : undefined;
     const continuing = rework?.recovery;
     if (stoppedVerification?.workspaceHold) {

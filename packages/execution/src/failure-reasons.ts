@@ -114,6 +114,8 @@ export const knownFailureReasonCodes = [
   'verification_scratch_unavailable',
   'verification_process_state_unknown',
   'verification_interrupted',
+  'verification_timeout',
+  'verification_host_lock_unavailable',
   'verification_log_unavailable',
   'verification_checkout_or_log_unavailable',
   'verification_progress_failed',

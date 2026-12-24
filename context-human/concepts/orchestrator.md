@@ -70,6 +70,8 @@ The orchestrator bounds how many runs are in flight at once, per host. Over-capa
 rather than exhausting the host. A global or per-tenant fairness bound is a direction for multi-instance
 operation; the per-host bound is what the single-host scheduler needs.
 
+Each project sets how many of its native verifications can run at once on a machine. The default is one. Other runs in that project wait. A waiting run doesn't use a dispatch slot or lock its workspace.
+
 ## Intent-upgrade at the gate
 
 When an inbound message escalates a topic's objective, the gate **reclassifies** it rather than dropping
@@ -92,6 +94,8 @@ On load, the orchestrator preserves each non-terminal run, re-registers its conv
 the step where it stopped (`run`). Resuming a run is re-materializing its workspace and re-dispatching
 from that stopped step: admitting a stopped run back for dispatch is the orchestrator's part, and
 driving the re-created session is the execution plane's (`execution-runtime`).
+
+If a run was waiting to verify when the service stopped, it goes back to waiting when the service starts. The service doesn't restart a verification that had already begun.
 
 ## Relationships
 

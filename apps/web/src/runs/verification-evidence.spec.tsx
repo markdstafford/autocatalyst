@@ -32,7 +32,7 @@ it('distinguishes unavailable pause verification from a failed phase and a valid
   const show = (evidence: VerificationActivity) => <VerificationEvidence step={{ ...step, systemActivity: [evidence] }} />;
   const view = render(show(activity('blocked', { reason: 'verification_interrupted' })));
   expect(screen.getByText('Build pause verification')).toBeDefined();
-  expect(screen.getByText('Unavailable')).toBeDefined();
+  expect(screen.getByText('Interrupted')).toBeDefined();
   expect(screen.getByText('Verification was interrupted. No current result was recorded.')).toBeDefined();
   view.rerender(show(activity('blocked', { reason: 'verification_executor_unavailable' })));
   expect(screen.getByText('No eligible verification executor was available on this deployment. You can still answer the build question.')).toBeDefined();
@@ -43,7 +43,7 @@ it('distinguishes unavailable pause verification from a failed phase and a valid
   ] })));
   expect(screen.getByText('Failed')).toBeDefined();
   expect(screen.getByText('setup diagnostic')).toBeDefined();
-  expect(screen.getByText('Fixture · check · Not run')).toBeDefined();
+  expect(screen.getByText('Fixture · check · Attempt 1 · Not run')).toBeDefined();
   view.rerender(show(activity('skipped')));
   expect(screen.getByText('Not run — no project verification declared')).toBeDefined();
 });
@@ -60,8 +60,8 @@ it('names native cleanup failure separately from passing commands', () => {
   }] }} />);
   expect(screen.getByText('Blocked')).toBeDefined();
   expect(screen.getByText(/Native verification cleanup failed/u)).toBeDefined();
-  expect(screen.getByText('Fixture · setup · passed')).toBeDefined();
-  expect(screen.getByText('Fixture · check · passed')).toBeDefined();
+  expect(screen.getByText('Fixture · setup · Attempt 1 · passed')).toBeDefined();
+  expect(screen.getByText('Fixture · check · Attempt 1 · passed')).toBeDefined();
   expect(screen.queryByText(/could not be prepared/u)).toBeNull();
 });
 
@@ -107,4 +107,28 @@ it('keeps executor selection, guest execution, and historical reuse distinct', (
   view.rerender(show({ ...history, executionMode: 'reused', outcome: 'reused', reusedFromStepId: 'previous' }));
   expect(screen.getByRole('link', { name: 'Original verification in Activity' }).getAttribute('href')).toBe('#verification-previous');
   expect(screen.queryByText(/Ubuntu VM/u)).toBeNull();
+});
+
+
+it('shows authorized holders and labels attempt history without relabeling a reused pass', () => {
+  const step = attempt('implementation.verify', 0, 0, null);
+  const evidence: VerificationActivity = { kind: 'project_verification', key: step.id, placement: 'after_build',
+    timestamp: at(1), outcome: 'running', waiting: { since: at(1), state: 'inspection_required', runIds: ['holder'] } };
+  const show = (activity: VerificationActivity) => <VerificationEvidence step={{ ...step, systemActivity: [activity] }} />;
+  const view = render(show(evidence));
+  expect(screen.getByText('Waiting to verify')).toBeDefined();
+  expect(screen.getByRole('link', { name: 'Run holder' }).getAttribute('href')).toBe('/runs/holder');
+  expect(screen.getByRole('link', { name: 'Host procedure' }).getAttribute('href')).toMatch(/#inspect-and-clear-a-native-verification-place$/u);
+  const { waiting: _wait, ...running } = evidence;
+  const phases: VerificationActivity['phases'] = [
+    { commandIndex: 0, phase: 'check', name: 'API', status: 'failed', tail: 'first failed' },
+    { commandIndex: 0, phase: 'check', name: 'API', attempt: 2, status: 'passed' }
+  ];
+  view.rerender(show({ ...running, outcome: 'passed', phases }));
+  expect(screen.getByText('Passed after rerun')).toBeDefined();
+  expect(screen.getByText('API · check · Attempt 1 · failed')).toBeDefined();
+  expect(screen.getByText('API · check · Attempt 2 · passed')).toBeDefined();
+  view.rerender(show({ ...running, outcome: 'reused', phases, reusedFromStepId: 'previous' }));
+  expect(screen.queryByText('Passed after rerun')).toBeNull();
+  expect(screen.getByText('Reused passing verification')).toBeDefined();
 });

@@ -207,6 +207,7 @@ export async function createProject(
     ...(request.earlyDraftPullRequest !== undefined ? { earlyDraftPullRequest: request.earlyDraftPullRequest } : {}),
     ...(request.repairCheckNames !== undefined ? { repairCheckNames: request.repairCheckNames } : {}),
     ...(request.verification !== undefined ? { verification: request.verification } : {}),
+    ...(request.nativeVerificationConcurrency !== undefined ? { nativeVerificationConcurrency: request.nativeVerificationConcurrency } : {}),
     ...(request.allowUnsandboxedHostVerification !== undefined ? { allowUnsandboxedHostVerification: request.allowUnsandboxedHostVerification } : {}),
     ...(request.agentSandbox !== undefined ? { agentSandbox: request.agentSandbox } : {})
   });
@@ -272,6 +273,7 @@ export async function updateProject(
     ...(request.earlyDraftPullRequest !== undefined ? { earlyDraftPullRequest: request.earlyDraftPullRequest } : {}),
     ...(request.repairCheckNames !== undefined ? { repairCheckNames: request.repairCheckNames } : {}),
     ...(request.verification !== undefined ? { verification: request.verification === null ? null : projectVerificationSchema.parse(request.verification) } : {}),
+    ...(request.nativeVerificationConcurrency !== undefined ? { nativeVerificationConcurrency: request.nativeVerificationConcurrency } : {}),
     ...(request.allowUnsandboxedHostVerification !== undefined ? { allowUnsandboxedHostVerification: request.allowUnsandboxedHostVerification } : {}),
     ...(request.displayName !== undefined ? { displayName: request.displayName } : {}),
     ...(request.issueTrackerSetting !== undefined ? { issueTrackerSetting: request.issueTrackerSetting } : {}),

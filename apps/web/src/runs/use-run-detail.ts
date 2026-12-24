@@ -976,8 +976,8 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
       : {}),
     sessions,
     activity: runId === undefined || activity.buffer !== cache.get(runId)?.buffer ? emptyActivity : activity,
-    ...(runId && authorized ? { readVerificationLog: (stepId: string, commandIndex: number, phase: 'setup' | 'check') =>
-      client.readVerificationLog(runId, stepId, commandIndex, phase) } : {}),
+    ...(runId && authorized ? { readVerificationLog: (stepId: string, commandIndex: number, phase: 'setup' | 'check', attempt?: number) =>
+      client.readVerificationLog(runId, stepId, commandIndex, phase, attempt) } : {}),
     spec,
     runGone,
     createSpecComment,

@@ -96,6 +96,8 @@ export const projectSettingReferenceRequestSchema = z.object({
   credentialRef: secretBackedCredentialReferenceSchema.optional()
 }).strict();
 
+const nativeVerificationConcurrencySchema = z.number().int().min(1).max(20);
+
 export const projectAgentSandboxSchema = z.object({
   network: z.enum(['off', 'registries', 'full']),
   allowLocalBinding: z.boolean()
@@ -120,6 +122,7 @@ export const projectSchema = z.object({
   repairCheckNames: repairCheckNamesSchema.optional(),
   earlyDraftPullRequest: earlyDraftPullRequestPolicySchema.optional(),
   allowUnsandboxedHostVerification: z.boolean().default(false),
+  nativeVerificationConcurrency: nativeVerificationConcurrencySchema.default(1),
   agentSandbox: projectAgentSandboxSchema.optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime()
@@ -144,6 +147,7 @@ export const createProjectInputSchema = z.object({
   repairCheckNames: repairCheckNamesSchema.optional(),
   earlyDraftPullRequest: earlyDraftPullRequestPolicySchema.optional(),
   allowUnsandboxedHostVerification: z.boolean().optional(),
+  nativeVerificationConcurrency: nativeVerificationConcurrencySchema.optional(),
   agentSandbox: projectAgentSandboxSchema.optional()
 }).strict().superRefine(requireTenantMatchesOwner);
 
@@ -167,6 +171,7 @@ export const createProjectRequestSchema = z.object({
   repairCheckNames: repairCheckNamesSchema.optional(),
   earlyDraftPullRequest: earlyDraftPullRequestPolicySchema.optional(),
   allowUnsandboxedHostVerification: z.boolean().optional(),
+  nativeVerificationConcurrency: nativeVerificationConcurrencySchema.optional(),
   agentSandbox: projectAgentSandboxSchema.optional()
 }).strict();
 
@@ -185,6 +190,7 @@ export const updateProjectRequestSchema = z.object({
   repairCheckNames: repairCheckNamesSchema.nullable().optional(),
   earlyDraftPullRequest: earlyDraftPullRequestPolicySchema.nullable().optional(),
   allowUnsandboxedHostVerification: z.boolean().optional(),
+  nativeVerificationConcurrency: nativeVerificationConcurrencySchema.optional(),
   agentSandbox: projectAgentSandboxSchema.optional()
 }).strict().refine(
   (value) =>
@@ -192,8 +198,9 @@ export const updateProjectRequestSchema = z.object({
     value.issueTrackerSetting !== undefined ||
     value.codeHostSetting !== undefined ||
     value.credentialRefs !== undefined ||
-    value.agentSandbox !== undefined || value.verification !== undefined || value.repairCheckNames !== undefined || value.earlyDraftPullRequest !== undefined || value.allowUnsandboxedHostVerification !== undefined,
-  { message: 'Update must include at least one of displayName, issueTrackerSetting, codeHostSetting, credentialRefs, agentSandbox, verification, repairCheckNames, earlyDraftPullRequest, allowUnsandboxedHostVerification.' }
+    value.agentSandbox !== undefined || value.verification !== undefined || value.repairCheckNames !== undefined || value.earlyDraftPullRequest !== undefined || value.allowUnsandboxedHostVerification !== undefined ||
+    value.nativeVerificationConcurrency !== undefined,
+  { message: 'Update must include at least one of displayName, issueTrackerSetting, codeHostSetting, credentialRefs, agentSandbox, verification, repairCheckNames, earlyDraftPullRequest, allowUnsandboxedHostVerification, nativeVerificationConcurrency.' }
 );
 
 // ---------------------------------------------------------------------------

@@ -5,8 +5,8 @@ import {
   type JsonValue, type ProjectVerification, type Run, type RunStep, type VerificationActivity, type VerificationPhaseEvidence
 } from '@autocatalyst/api-contract';
 import { type PublicationWorkspace } from './pr-publication.js';
-import { admitVerification, declarationPinSchema, pinDeclaration, recordVerificationExecution, unstartedPhases,
-  verificationExecutorMatches, verificationSlot, type VerificationExecutionPort } from './run-verification.js';
+import { admitVerification, declarationPinSchema, pinDeclaration, recordVerificationExecution, unstartedPhases, interruptedPhases, phaseAttempt, verificationPhaseResults,
+  verificationExecutorMatches, verificationSlot, type VerificationExecutionPort, type NativePlaceWaiting, type NativeVerificationOwner } from './run-verification.js';
 
 export type BuildPauseJournal = ReturnType<typeof buildPauseJournalSchema.parse>;
 export type BuildPauseBasis = ReturnType<typeof buildPauseBasisSchema.parse>;
@@ -99,22 +99,22 @@ export function sanitizeVerificationOutput(output: string): string {
 }
 
 function safePhases(declaration: ProjectVerification, phases: readonly VerificationPhaseEvidence[]) {
-  return unstartedPhases(declaration).map(base => {
-    const matches = phases.filter(phase => phase.phase === base.phase && phase.commandIndex === base.commandIndex);
-    const parsed = phaseEvidenceSchema.safeParse(matches[0]);
-    if (matches.length !== 1 || !parsed.success || parsed.data.status === 'not_run') return base;
-    const { tail, command: _command, ...evidence } = parsed.data;
-    const entry = declaration[base.commandIndex]!;
-    const pinnedCommand = base.phase === 'setup' ? entry.setup!.command : entry.command;
-    return { ...evidence, name: base.name, command: sanitizeVerificationOutput(pinnedCommand).slice(0, 4096),
+  if (!verificationPhaseResults(declaration, phases)) return undefined;
+  return phases.map(row => {
+    const parsed = phaseEvidenceSchema.parse(row);
+    const { tail, command: _command, ...evidence } = parsed;
+    const entry = declaration[row.commandIndex]!;
+    const pinnedCommand = row.phase === 'setup' ? entry.setup!.command : entry.command;
+    return { ...evidence, ...(row.status === 'not_run' ? {} : { command: sanitizeVerificationOutput(pinnedCommand).slice(0, 4096) }),
       ...(tail === undefined ? {} : { tail: sanitizeVerificationOutput(tail).slice(-8192) }) };
-  });
+  }).sort((a, b) => a.commandIndex - b.commandIndex || phaseAttempt(a) - phaseAttempt(b) ||
+    Number(a.phase === 'check') - Number(b.phase === 'check'));
 }
 
 const executorReasons = new Set(['verification_executor_unavailable', 'verification_platform_mismatch',
   'verification_scratch_unavailable', 'verification_workspace_unavailable', 'verification_process_state_unknown',
   'verification_log_unavailable', 'verification_checkout_or_log_unavailable', 'verification_progress_failed', 'verification_cleanup_failed', 'verification_checkout_submodule',
-  'verification_checkout_transformed']);
+  'verification_checkout_transformed', 'verification_timeout', 'verification_host_lock_unavailable']);
 
 export async function verifyBuildPause(input: {
   readonly activity: VerificationActivity;
@@ -125,17 +125,26 @@ export async function verifyBuildPause(input: {
   readonly inspect: (insideLease: boolean) => Promise<{ repoRoot?: string; projectId?: string; reason?: string; hold?: boolean }>;
   readonly authorize: () => Promise<boolean>;
   readonly allowHostExecution?: () => Promise<boolean>;
+  readonly runId?: string;
+  readonly wait?: (projectId: string, wait: NativePlaceWaiting) => Promise<never>;
+  readonly beginNative?: (projectId: string, owner: NativeVerificationOwner) => Promise<void>;
+  readonly reserveRerun?: (activity: VerificationActivity, commandIndex: number) => Promise<void>;
   readonly report: (activity: VerificationActivity) => Promise<void>;
 }): Promise<VerificationActivity> {
   const { activity, pin, executor } = input;
-  const block = (reason: string, hold = false): VerificationActivity => ({
-    ...activity, outcome: 'blocked', reason, ...(hold ? { cleanup: 'inspection_required' } : {})
-  });
+  const block = (reason: string, hold = false): VerificationActivity => {
+    const { waiting: _wait, ...settled } = activity;
+    return { ...settled, outcome: 'blocked', reason, ...(hold ? { cleanup: 'inspection_required' } : {}) };
+  };
+  const interruptRows = () => {
+    if (!activity.phases) return;
+    activity.phases = activity.executor?.kind === 'local_ubuntu_vm' ? activity.phases.map(phase =>
+      phase.status === 'running' ? { ...phase, status: 'not_run' } : phase) : interruptedPhases(activity.phases);
+  };
   const initial = await input.inspect(false);
   if (pin) activity.declarationDigest = pin.digest;
   if (input.interrupted) {
-    if (activity.phases) activity.phases = activity.phases.map(phase => phase.status === 'running'
-      ? { ...phase, status: 'not_run' } : phase);
+    interruptRows();
     return block('verification_interrupted', initial.hold === true);
   }
   if (initial.reason || !initial.repoRoot || !activity.candidateSha) {
@@ -167,15 +176,29 @@ export async function verifyBuildPause(input: {
     const live = await admitVerification(executor, await admissionInput());
     return live.kind === 'eligible' && verificationExecutorMatches(live.executor, selected.executor);
   };
-  await input.report(activity);
+  if (selected.executor.kind !== 'native' || !executor.probeNativePlaces) await input.report(activity);
   const authorize = async () => !input.signal.aborted && await input.authorize() &&
     !(await input.inspect(true)).reason && await policyCurrent();
   const result = await executor.execute({
     repoRoot, candidateSha, occurrenceId: activity.key, declaration, signal: input.signal, authorize,
+    ...(input.runId ? { runId: input.runId } : {}),
+    ...(input.beginNative && executor.probeNativePlaces && initial.projectId ? { beginNative: async owner => {
+      delete activity.waiting;
+      await input.beginNative!(initial.projectId!, owner);
+    } } : {}),
+    reserveRerun: async (index, phases) => {
+      if (!await authorize()) throw new Error('verification_progress_stale');
+      const safe = safePhases(declaration, phases);
+      if (!safe) throw new Error('verification_evidence_unavailable');
+      activity.phases = safe;
+      await input.reserveRerun?.(activity, index);
+    },
     admission: { ...start, executor: selected.executor },
     reportProgress: async phases => {
-      if (!await authorize()) return;
-      activity.phases = safePhases(declaration, phases);
+      if (!await authorize()) throw new Error('verification_progress_stale');
+      const safe = safePhases(declaration, phases);
+      if (!safe) throw new Error('verification_evidence_unavailable');
+      activity.phases = safe;
       recordVerificationExecution(activity, activity.phases);
       if (activity.phases.some(phase => phase.status === 'passed' || phase.status === 'failed')) {
         activity.testedSha = candidateSha;
@@ -183,8 +206,15 @@ export async function verifyBuildPause(input: {
       await input.report({ ...activity });
     }
   }).catch(() => undefined);
+  if (result?.outcome === 'waiting') {
+    if (!input.wait || !initial.projectId) return block('verification_host_lock_unavailable');
+    return input.wait(initial.projectId, result.waiting);
+  }
+  delete activity.waiting;
   if (result) {
-    activity.phases = safePhases(declaration, result.phases);
+    const safe = safePhases(declaration, result.phases);
+    if (!safe) return block('verification_evidence_unavailable', result.hold);
+    activity.phases = safe;
     recordVerificationExecution(activity, activity.phases);
     if (result.bootDurationsMs) activity.bootDurationsMs = result.bootDurationsMs;
     if (result.executorCleanup) activity.executorCleanup = result.executorCleanup;
@@ -194,12 +224,15 @@ export async function verifyBuildPause(input: {
     }
   }
   const settled = await input.inspect(false);
+  if (selected.executor.kind === 'native' && (result?.outcome === 'blocked' && result.reason === 'verification_timeout' ||
+      result?.phases.some(phase => phase.termination === 'timeout'))) {
+    return block('verification_timeout', result.hold || settled.hold);
+  }
   if (result?.hold || settled.hold || activity.phases?.some(phase => phase.termination === 'cleanup_unproved')) {
     return block(result?.outcome === 'blocked' && result.reason === 'verification_cleanup_failed'
       ? result.reason : 'verification_process_state_unknown', true);
   }
-  if (activity.phases) activity.phases = activity.phases.map(phase => phase.status === 'running'
-    ? { ...phase, status: 'not_run' } : phase);
+  interruptRows();
   if (settled.reason) return block(settled.reason);
   if (!result || result.outcome === 'canceled') return block('verification_interrupted');
   if (!await input.authorize()) return block('verification_executor_unavailable');
@@ -208,8 +241,8 @@ export async function verifyBuildPause(input: {
     activity.noLaunch = { code: 'stale_policy' };
     return block('verification_executor_unavailable');
   }
-  if (result.outcome === 'passed' && activity.phases?.every(phase => phase.status === 'passed')) return { ...activity, outcome: 'passed' };
-  if (result.outcome === 'failed' && activity.phases?.some(phase => phase.status === 'failed')) return { ...activity, outcome: 'failed', reason: 'verification_failed' };
+  if (result.outcome === 'passed' && verificationPhaseResults(declaration, activity.phases ?? [])?.passed) return { ...activity, outcome: 'passed' };
+  if (result.outcome === 'failed' && verificationPhaseResults(declaration, activity.phases ?? [])?.failedPhase) return { ...activity, outcome: 'failed', reason: 'verification_failed' };
   return block('verification_evidence_unavailable');
 }
 
@@ -223,8 +256,14 @@ export function buildPauseDiagnostics(journal: BuildPauseJournal | undefined, bi
     JSON.stringify({
       outcome: outcome === 'blocked' ? 'unavailable' : outcome,
       reason, noLaunch, candidateSha, testedSha,
-      failedPhases: phases?.filter(phase => phase.status === 'failed').slice(0, 3).map(phase => ({
-        name: phase.name, phase: phase.phase, command: phase.command, exitCode: phase.exitCode,
+      diagnosticPhases: phases?.filter(phase => phase.status === 'failed' || phase.status === 'interrupted' ||
+        phase.phase === 'check' && phaseAttempt(phase) > 1 && phase.status === 'passed').sort((a, b) =>
+        Number(b.termination === 'timeout') - Number(a.termination === 'timeout') || b.commandIndex - a.commandIndex ||
+        phaseAttempt(b) - phaseAttempt(a)).slice(0, 4).map(phase => ({
+        name: phase.name, phase: phase.phase, attempt: phaseAttempt(phase),
+        status: phase.status, partial: phase.partial, historical: phases.some(other =>
+          other.commandIndex === phase.commandIndex && phaseAttempt(other) > phaseAttempt(phase)),
+        command: phase.command, exitCode: phase.exitCode,
         termination: phase.termination, signal: phase.signal, durationMs: phase.durationMs,
         tail: phase.tail === undefined ? undefined : sanitizeVerificationOutput(phase.tail).slice(-2048)
       }))

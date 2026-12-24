@@ -13,7 +13,8 @@ import { VerificationLease, verificationLeaseName } from './verification-lease.j
 
 const exec = promisify(execFile);
 const nativeTest = it.runIf(process.platform === 'darwin' || process.platform === 'linux');
-const executor = createNativeVerification(process.env['PATH'] ?? '/usr/bin:/bin');
+const identity = { boot: () => 'test-boot', start: (pid: number) => 'test-' + pid };
+const executor = createNativeVerification(process.env['PATH'] ?? '/usr/bin:/bin', undefined, undefined, identity);
 
 async function fixture(root: string, name: string) {
   const run = join(root, name);
@@ -78,7 +79,7 @@ nativeTest.each(['once', 'persistent', 'failed check', 'replaced'] as const)(
     try {
       const input = await fixture(root, 'run');
       const warn = vi.fn();
-      const native = createNativeVerification('/usr/bin:/bin', warn);
+      const native = createNativeVerification('/usr/bin:/bin', warn, undefined, identity);
       const result = await native.execute({ ...input, signal: new AbortController().signal, authorize: async () => true,
         declaration: projectVerificationSchema.parse([{ name: 'Fixture',
           setup: { command: 'mkdir late-output && test "$NX_DAEMON" = false' },
@@ -98,7 +99,8 @@ nativeTest.each(['once', 'persistent', 'failed check', 'replaced'] as const)(
           expect(await readFile(join(input.scratch, residue[0]!, 'checkout', 'late-output', 'sentinel'), 'utf8')).toBe('replacement');
         }
       } else {
-        expect(attempts).toBe(2);
+        expect(attempts).toBe(failed ? 3 : 2);
+        if (failed) expect(result.phases[3]).toMatchObject({ attempt: 2, status: 'failed', exitCode: 1 });
         expect(result.outcome).toBe(failed ? 'failed' : 'passed');
         expect(residue).toEqual([]);
         expect(warn).not.toHaveBeenCalled();
@@ -112,7 +114,7 @@ nativeTest('distinguishes final progress failure without disclosing exception da
   try {
     const input = await fixture(root, 'run');
     const warn = vi.fn();
-    const native = createNativeVerification('/usr/bin:/bin', warn);
+    const native = createNativeVerification('/usr/bin:/bin', warn, undefined, identity);
     const result = await native.execute({ ...input, signal: new AbortController().signal, authorize: async () => true,
       declaration: projectVerificationSchema.parse([{ name: 'Fixture', command: 'printf checked' }]),
       reportProgress: async phases => {
@@ -323,7 +325,7 @@ nativeTest('times out a phase with an attached grandchild and never certifies a 
       declaration: projectVerificationSchema.parse([{ name: 'timeout', timeoutSeconds: 1,
         command: "/bin/sh -c '" + worker + "' heartbeat " + JSON.stringify(root) + ' ' + JSON.stringify(heartbeat) + ' & wait' }])
     });
-    expect(result).toMatchObject({ outcome: 'failed', phases: [{ status: 'failed', termination: 'timeout' }] });
+    expect(result).toMatchObject({ outcome: 'blocked', reason: 'verification_timeout', phases: [{ status: 'failed', termination: 'timeout', partial: true }] });
     const stoppedAt = await readFile(heartbeat, 'utf8');
     expect(stoppedAt.split('alive').length).toBeGreaterThan(2);
     await delay(300);
@@ -419,10 +421,53 @@ nativeTest('rechecks host permission before starting a later phase', async () =>
     const input = await fixture(root, 'run');
     let reads = 0;
     const result = await executor.execute({
-      ...input, signal: new AbortController().signal, authorize: async () => ++reads <= 3,
+      ...input, signal: new AbortController().signal, authorize: async () => ++reads <= 4,
       declaration: projectVerificationSchema.parse([{ name: 'revoked', setup: { command: 'true' }, command: 'exit 88' }])
     });
     expect(result).toMatchObject({ outcome: 'blocked', reason: 'verification_executor_unavailable',
       phases: [{ phase: 'setup', status: 'passed' }, { phase: 'check', status: 'not_run' }] });
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+
+nativeTest.each(['passes', 'times out'])('retains the initial result when the rerun %s', async outcome => {
+  const root = await mkdtemp(join(tmpdir(), 'verification-rerun-'));
+  try {
+    const input = await fixture(root, 'rerun');
+    const ready = join(root, 'rerun-ready');
+    const reserveRerun = vi.fn(async () => { await writeFile(ready, 'reserved'); });
+    const result = await executor.execute({ ...input, signal: new AbortController().signal, authorize: async () => true,
+      declaration: projectVerificationSchema.parse([{ name: 'Check', setup: { command: 'touch fresh' }, timeoutSeconds: 1,
+        command: 'test -f fresh && test ! -f "$HOME/state" && test ! -f generated || exit 31; ' +
+          'if test -f ' + JSON.stringify(ready) + '; then printf rerun; ' +
+          (outcome === 'passes' ? 'exit 0' : 'while :; do :; done') +
+          '; fi; touch "$HOME/state" generated; printf "failed test: initial"; exit 7'
+      }]), reserveRerun });
+    expect(reserveRerun).toHaveBeenCalledTimes(1);
+    expect(result.phases.map(phase => [phase.phase, phase.attempt ?? 1, phase.status])).toEqual([
+      ['setup', 1, 'passed'], ['check', 1, 'failed'], ['setup', 2, 'passed'],
+      ['check', 2, outcome === 'passes' ? 'passed' : 'failed']
+    ]);
+    expect(result.outcome).toBe(outcome === 'passes' ? 'passed' : 'blocked');
+    if (outcome === 'times out') {
+      expect(result).toMatchObject({ reason: 'verification_timeout' });
+      expect(result.phases[3]).toMatchObject({ termination: 'timeout', partial: true });
+    }
+    const logs = await Promise.all([1, 3].map(i => executor.readLog(input.repoRoot, result.phases[i]!.logKey!)));
+    expect(logs.map(log => log?.toString())).toEqual(['failed test: initial', 'rerun']);
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 15_000);
+
+nativeTest('never reruns a first timeout even when its output looks like a test failure', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'verification-timeout-'));
+  try {
+    const input = await fixture(root, 'timeout');
+    const reserveRerun = vi.fn();
+    const result = await executor.execute({ ...input, signal: new AbortController().signal, authorize: async () => true,
+      declaration: projectVerificationSchema.parse([{ name: 'Check', timeoutSeconds: 1,
+        command: 'printf "failed test"; while :; do :; done' }]), reserveRerun });
+    expect(result).toMatchObject({ outcome: 'blocked', reason: 'verification_timeout',
+      phases: [{ status: 'failed', tail: 'failed test', partial: true }] });
+    expect(reserveRerun).not.toHaveBeenCalled();
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 15_000);

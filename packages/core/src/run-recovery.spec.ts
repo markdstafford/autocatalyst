@@ -109,10 +109,12 @@ describe('verification handoff recovery', () => {
       const sha = 'a'.repeat(40);
       const binding = { repository: 'fixtures/repo', base: 'main', branch: 'feature/run',
         sourceSha: sha, targetSha: sha, candidateSha: sha };
+      const failedPhase = { name: 'check', commandIndex: 0, phase: 'check', status: 'failed',
+        logKey: 'a1234567-aaaa-4aaa-aaaa-a123456789ab' };
       const input = { hasCommittedCheckpoints: false, stoppedStep: { ...stopped, checkpointResult: {
-        kind: 'verification_slot', activity: { kind: 'project_verification', key: stopped.id, timestamp: ts, placement, outcome: 'failed', ...binding },
+        kind: 'verification_slot', activity: { kind: 'project_verification', key: stopped.id, timestamp: ts, placement, outcome: 'failed', testedSha: sha, phases: [failedPhase], ...binding },
         repairHandoff: { runId: stopped.runId, occurrenceId: stopped.id, placement, trigger: 'verification_failed',
-          failedPhase: { name: 'check', commandIndex: 0, phase: 'check', status: 'failed', logKey: 'a1234567-aaaa-4aaa-aaaa-a123456789ab' },
+          failedPhase,
           returnSlot, ...binding }
       } } };
       expect(resolveRecoveryPlan(input)).toMatchObject({ mode: 'resume', reDispatchStep: 'implementation.integrate_before_build', baseKind: 'run_branch' });

@@ -7,11 +7,13 @@ export const verificationShaSchema = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]
 export const verificationPhaseSchema = z.enum(['setup', 'check']);
 export const conflictPathSchema = z.string().min(1).refine(path =>
   !/[\0\\]/u.test(path) && path.split('/').every(part => part !== '' && part !== '.' && part !== '..'));
+export const verificationAttemptSchema = z.number().int().positive().safe();
 export const phaseEvidenceSchema = z.object({
   commandIndex: z.number().int().min(0).max(19),
   name: z.string().min(1).max(80),
+  attempt: verificationAttemptSchema.optional(),
   phase: verificationPhaseSchema,
-  status: z.enum(['not_run', 'running', 'passed', 'failed', 'canceled']),
+  status: z.enum(['not_run', 'running', 'passed', 'failed', 'canceled', 'interrupted']),
   command: z.string().max(4096).optional(),
   platform: verificationPlatformSchema.optional(),
   exitCode: z.number().int().nullable().optional(),
@@ -69,7 +71,10 @@ export const verificationActivitySchema = z.object({
   paths: z.array(conflictPathSchema).optional(),
   pathsTruncated: z.boolean().optional(),
   cleanup: z.enum(['restored', 'inspection_required']).optional(),
-  phases: z.array(phaseEvidenceSchema).max(40).optional(),
+  waiting: z.object({ since: z.string().datetime(), state: z.enum(['busy', 'inspection_required']),
+    runIds: z.array(z.string().min(1)).max(20) }).strict().optional(),
+  phases: z.array(phaseEvidenceSchema).max(80).refine(rows => new Set(rows.map(row =>
+    [row.commandIndex, row.phase, row.attempt ?? 1].join(':'))).size === rows.length, 'Duplicate verification phase attempt.').optional(),
   reusedFromStepId: z.string().optional()
 }).strict();
 
@@ -79,7 +84,9 @@ export const verificationLogParamsSchema = z.object({
   stepId: z.string().min(1),
   commandIndex: z.string().regex(/^(?:[0-9]|1[0-9])$/u)
 }).strict();
-export const verificationLogQuerySchema = z.object({ phase: verificationPhaseSchema.default('check') }).strict();
+export const verificationLogQuerySchema = z.object({ phase: verificationPhaseSchema.default('check'),
+  attempt: z.string().regex(/^[0-9]+$/u).refine(value => verificationAttemptSchema.safeParse(Number(value)).success)
+    .default('1').describe('Positive safe decimal integer identifying the phase attempt.') }).strict();
 
 export type VerificationActivity = z.infer<typeof verificationActivitySchema>;
 export type VerificationPhaseEvidence = z.infer<typeof phaseEvidenceSchema>;

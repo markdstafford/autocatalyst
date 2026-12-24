@@ -1591,7 +1591,7 @@ export async function registerControlPlaneRoutes(
         const { id, stepId, commandIndex } = params.data;
         const bytes = await dependencies.controlPlane.readVerificationLog({
           principal, tenant: principal.tenantId, runId: id, stepId,
-          commandIndex: Number(commandIndex), phase: query.data.phase
+          commandIndex: Number(commandIndex), phase: query.data.phase, attempt: Number(query.data.attempt)
         });
         await reply.type('text/plain; charset=utf-8').header('content-disposition', 'attachment; filename="verification.log"')
           .header('x-content-type-options', 'nosniff').header('cache-control', 'no-store').send(bytes);

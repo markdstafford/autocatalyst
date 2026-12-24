@@ -170,8 +170,7 @@ than dropped.
 A run survives a missing workspace — the workspace is re-creatable (ADR-010) — and the step at which
 a run stopped is recorded, so the run can be resumed by re-materializing its workspace and
 re-dispatching from that step. Driving the re-materialization and the agent session belongs to
-`execution-runtime`; admitting a stopped run back for dispatch belongs to `orchestrator`. Nothing
-re-dispatches on its own: recovery is an explicit operator action (`hitl`).
+`execution-runtime`; admitting a stopped run back for dispatch belongs to `orchestrator`. Only an operator can recover a failed run (`hitl`). A run that was waiting to verify hasn't failed, so it goes back to waiting on load.
 
 Recovery is **per-state**: where a run stopped decides whether it resumes from its step or starts over,
 and which base its workspace re-materializes from. The base is the run's branch when committed work is
@@ -187,8 +186,7 @@ workspace, orchestrator, and `hitl` cite (ADR-015, ADR-021):
 | `done` | Terminal | — | — | — |
 
 A spec-phase failure starts over because little durable work precedes it; an implementation, docs, or
-pr failure resumes from the failed step over the committed branch. Every recovery is operator-initiated;
-there is no automatic re-dispatch.
+pr failure resumes from the failed step over the committed branch. An operator starts every recovery. If native verification timed out or was interrupted, Resume verifies the run again without an AI edit. The usual integration and workspace checks still apply.
 
 This table is the **default** the operator confirmation applies when no mode is given. The operator can
 override it at the point of recovery by choosing a mode: `resume` continues from the failed step on the

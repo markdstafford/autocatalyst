@@ -1,7 +1,7 @@
 import { docsProducerSchema } from './docs-review.js';
 import type { Run, RunStep } from '@autocatalyst/api-contract';
 
-import { repairHandoff, verificationCheckpoint, verificationSlot, type VerificationRepairHandoff } from './run-verification.js';
+import { repairHandoff, isNativeRecheckReason, verificationCheckpoint, verificationSlot, type VerificationRepairHandoff } from './run-verification.js';
 import { publicationRecoveryStep } from './pr-publication.js';
 import { getRunStepDefinition, type RunPhase } from './run-step-catalog.js';
 
@@ -126,6 +126,11 @@ export function resolveRecoveryPlan(input: ResolveRecoveryPlanInput): RecoveryPl
     );
   }
 
+  const verification = verificationCheckpoint(input.stoppedStep)?.activity;
+  if (input.explicitMode !== 'start_over' && verification?.executor?.kind !== 'local_ubuntu_vm' &&
+      isNativeRecheckReason(verification?.reason)) {
+    return RESUME_PLAN(input.stoppedStep.step === 'pr.verify' ? 'pr.integrate' : input.stoppedStep.step);
+  }
   const handoff = repairHandoff(input.stoppedStep);
   if (input.explicitMode !== 'start_over' && input.continuingVerificationRecovery &&
       input.stoppedStep.step === 'implementation.build') return RESUME_PLAN('implementation.build');

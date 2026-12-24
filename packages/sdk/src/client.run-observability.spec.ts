@@ -17,6 +17,17 @@ const sessionResponse = { sessions: [{
 }] };
 
 describe('ControlPlaneClient run observability methods', () => {
+  it('selects the exact verification attempt without changing legacy log URLs', async () => {
+    const fetch = vi.fn(async (_url: URL | RequestInfo) => new Response('log'));
+    const client = createControlPlaneClient({ baseUrl: 'https://api.test', fetch });
+    await expect(client.readVerificationLog('run', 'step', 0, 'setup')).resolves.toBeInstanceOf(Blob);
+    await expect(client.readVerificationLog('run', 'step', 0, 'setup', 2)).resolves.toBeInstanceOf(Blob);
+    await expect(client.readVerificationLog('run', 'step', 0, 'setup', 2.5)).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(String(fetch.mock.calls[0]?.[0])).toBe('https://api.test/v1/runs/run/steps/step/verification-logs/0?phase=setup');
+    expect(String(fetch.mock.calls[1]?.[0])).toBe('https://api.test/v1/runs/run/steps/step/verification-logs/0?phase=setup&attempt=2');
+  });
+
   it('gets a run pull request with bearer auth', async () => {
     const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(pullRequestResponse), { status: 200 }));
     const client = createControlPlaneClient({ baseUrl: 'https://api.test', bearerToken: 'token_1', fetch });

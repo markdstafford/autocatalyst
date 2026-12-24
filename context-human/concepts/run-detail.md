@@ -56,6 +56,13 @@ the queued CI repair trigger if checks were still pending at admission. Draft CI
 current repair wait instead of suggesting batch reconciliation can queue repair while the window is
 still open. This does not change the CI result or approval requirements.
 
+If a command runs more than once, Activity shows the output of each attempt. It uses these labels for native verification:
+
+- **Waiting to verify:** the project is at its limit. Activity links to the runs that are verifying, if the viewer can open them, and says when someone needs to inspect the machine.
+- **Timed out:** a command reached its time limit.
+- **Interrupted:** the service stopped while a command was running.
+- **Passed after rerun:** verification passed, but at least one command needed more than one attempt.
+
 ## Spec
 
 The Spec tab renders the spec as a document, with comments beside it. A comment is anchored to a range of

@@ -91,6 +91,8 @@ the current spec — moved quotes come back with repaired offsets, a vanished qu
 response-only `stale: true` that a client never sends back (`feedback`). A run's testing guide and the
 results of a test pass, per item and general, are read and written through the run (`acceptance-testing`).
 
+If native verification timed out or was interrupted, Resume can verify the run again without an AI edit. The usual integration and workspace checks still apply.
+
 ## Reads and streaming
 
 Reads are ordinary REST:
@@ -109,6 +111,7 @@ Reads are ordinary REST:
   `ciSettleTimeout: { deadlineAt, checksStillPending: true }` when the admission observation still
   reported pending checks at or after the deadline. Omit this field from other triggers. No route,
   authorization, or SSE event type changes.
+  Native verification reports when a run is `waiting`. Its result lists every attempt at each command, numbered from 1, so a command that failed and then passed shows both. A command that was running when the service stopped is `interrupted`. Each attempt has its own log.
 - `GET /v1/runs/{id}/sessions` returns ordered sessions, normalized usage where present, and
   API list-price amounts, selected revision IDs, typed gaps, and logical step and run totals
   ([ADR-034](../adrs/adr-034-cache-aware-session-pricing.md)). Amounts are integer nano-dollars. With no sessions, the run subtotal

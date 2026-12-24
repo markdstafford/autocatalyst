@@ -14,6 +14,10 @@ export const verificationSlots = {
   'pr.verify': { placement: 'pr_finalization', integrate: false }
 } as const;
 
+export function isNativeRecheckReason(reason?: string | null) {
+  return reason === 'verification_timeout' || reason === 'verification_interrupted' || reason === 'verification_host_lock_unavailable';
+}
+
 export function verificationSlot(step: string) {
   return Object.hasOwn(verificationSlots, step) ? verificationSlots[step as keyof typeof verificationSlots] : undefined;
 }
@@ -28,24 +32,36 @@ export interface VerificationAdmissionInput {
 export type VerificationAdmission =
   | { readonly kind: 'eligible'; readonly executor: VerificationExecutorIdentity }
   | { readonly kind: 'blocked'; readonly reason: string; readonly noLaunch?: VerificationNoLaunch };
+export const nativeOwnerSchema = z.object({ pid: z.number().int().positive(), start: z.string().min(1), boot: z.string().min(1) }).strict();
+export type NativeVerificationOwner = z.infer<typeof nativeOwnerSchema>;
+
 export interface VerificationExecutionInput {
   readonly repoRoot: string;
   readonly candidateSha: string;
   readonly occurrenceId: string;
+  readonly runId?: string;
+  readonly beginNative?: (owner: NativeVerificationOwner) => Promise<void>;
   readonly declaration: ProjectVerification;
   readonly signal: AbortSignal;
   readonly authorize: () => Promise<boolean>;
   readonly admission?: (VerificationAdmissionInput & { readonly executor: VerificationExecutorIdentity }) | undefined;
+  readonly reserveRerun?: (commandIndex: number, phases: readonly VerificationPhaseEvidence[]) => Promise<void>;
   readonly reportProgress?: (phases: readonly VerificationPhaseEvidence[]) => Promise<void>;
 }
 export interface VerificationExecutionPort {
   readonly platform: string;
   /** Production deployment policy. Embedded native ports use the compatibility admission below. */
   admit?(input: VerificationAdmissionInput): Promise<VerificationAdmission>;
+  nativeOwnerLive?(owner: NativeVerificationOwner): boolean;
+  probeNativePlaces?(projectId: string): NativePlaceStatus;
   execute(input: VerificationExecutionInput): Promise<VerificationExecutionResult>;
   readLog(repoRoot: string, logKey: string): Promise<Buffer | null>;
   workspaceHeld?(repoRoot: string, occurrenceId?: string): Promise<boolean>;
 }
+export type NativePlaceWaiting = { readonly state: 'busy' | 'inspection_required'; readonly runIds: string[] };
+export type NativePlaceStatus = { readonly kind: 'available' | 'unavailable' } |
+  ({ readonly kind: 'waiting' } & NativePlaceWaiting);
+
 export type VerificationExecutionResult = {
   readonly phases: VerificationPhaseEvidence[];
   readonly hold?: boolean;
@@ -53,6 +69,7 @@ export type VerificationExecutionResult = {
   readonly executorCleanup?: VerificationActivity['executorCleanup'];
 } & (
   | { readonly outcome: 'passed' | 'failed' | 'canceled' }
+  | { readonly outcome: 'waiting'; readonly waiting: NativePlaceWaiting }
   | { readonly outcome: 'blocked'; readonly reason: string; readonly noLaunch?: VerificationNoLaunch }
 );
 
@@ -95,6 +112,37 @@ export function unstartedPhases(declaration: ProjectVerification): VerificationP
   });
 }
 
+export function phaseAttempt(phase: VerificationPhaseEvidence) { return phase.attempt ?? 1; }
+
+export function samePhaseAttempt(a: VerificationPhaseEvidence, b: VerificationPhaseEvidence) {
+  return a.commandIndex === b.commandIndex && a.phase === b.phase && phaseAttempt(a) === phaseAttempt(b);
+}
+
+/** Validate evidence against the pinned declaration before selecting effective outcomes. */
+export function verificationPhaseResults(declaration: ProjectVerification, phases: readonly VerificationPhaseEvidence[]) {
+  if (phases.length > 80) return undefined;
+  const expected = unstartedPhases(declaration);
+  const seen = new Set<string>();
+  const highest = new Map<number, number>();
+  for (const value of phases) {
+    const parsed = phaseEvidenceSchema.safeParse(value);
+    const key = [value.commandIndex, value.phase, phaseAttempt(value)].join(':');
+    const base = expected.find(row => row.commandIndex === value.commandIndex && row.phase === value.phase);
+    if (!parsed.success || !base || base.name !== value.name || seen.has(key)) return undefined;
+    seen.add(key);
+    highest.set(value.commandIndex, Math.max(highest.get(value.commandIndex) ?? 1, phaseAttempt(value)));
+  }
+  const effective = expected.map(row => phases.find(value => value.commandIndex === row.commandIndex &&
+    value.phase === row.phase && phaseAttempt(value) === highest.get(row.commandIndex)));
+  return { passed: effective.every(row => row?.status === 'passed'),
+    failedPhase: effective.find(row => row?.status === 'failed') };
+}
+
+export function interruptedPhases(phases: VerificationActivity['phases']) {
+  return phases?.map(phase => phase.status === 'running'
+    ? { ...phase, status: 'interrupted' as const, partial: true } : phase);
+}
+
 export const declarationPinSchema = z.object({
   declaration: projectVerificationSchema.nullable(),
   digest: z.string().regex(/^[a-f0-9]{64}$/u)
@@ -118,7 +166,7 @@ export const repairHandoffSchema = z.discriminatedUnion('trigger', [
   z.object({ ...handoffBase, trigger: z.literal('merge_conflict'), paths: z.array(conflictPathSchema),
     cleanup: z.enum(['restored', 'inspection_required']) }).strict(),
   z.object({ ...handoffBase, trigger: z.literal('verification_failed'), candidateSha: verificationShaSchema,
-    failedPhase: phaseEvidenceSchema }).strict()
+    failedPhase: phaseEvidenceSchema, initialFailedCheck: phaseEvidenceSchema.optional() }).strict()
 ]);
 export type VerificationRepairHandoff = z.infer<typeof repairHandoffSchema>;
 
@@ -154,7 +202,11 @@ export const verificationCheckpointSchema = z.object({
   publicationInput: z.unknown().optional(),
   draftSource: verificationShaSchema.optional(),
   draftEpochReset: z.literal(true).optional(),
-  workspaceHold: z.boolean().optional()
+  workspaceHold: z.boolean().optional(),
+  forceNativeRecheck: z.literal(true).optional(),
+  rerunReservations: z.array(z.number().int().min(0).max(19)).max(20).optional(),
+  nativeIntent: z.object({ projectId: z.string().min(1), phase: z.enum(['waiting', 'executing']),
+    binding: z.string().regex(/^[0-9a-f]{64}$/u), integrationStepId: z.string().min(1), owner: nativeOwnerSchema.optional() }).strict().optional()
 }).strict();
 export type VerificationCheckpoint = z.infer<typeof verificationCheckpointSchema>;
 
@@ -165,13 +217,13 @@ export function verificationCheckpoint(step: RunStep | undefined | null): Verifi
   return parsed.data;
 }
 
-/** The selected VM is the durable execution intent, written before execute,
- * after candidate custody checks and the decision not to reuse a prior result. */
-export function pendingVmVerification(step: RunStep | undefined | null): VerificationCheckpoint | undefined {
+/** VM writes the intent before execute; native writes it after place admission.
+ * Neither execution is replayed once its durable intent is written. */
+export function pendingVerificationExecution(step: RunStep | undefined | null): VerificationCheckpoint | undefined {
   if (!step || step.endedAt !== null || verificationSlot(step.step)?.integrate !== false) return undefined;
   const checkpoint = verificationCheckpoint(step);
   return checkpoint?.activity.kind === 'project_verification' && checkpoint.activity.outcome === 'running' &&
-    checkpoint.activity.executor?.kind === 'local_ubuntu_vm'
+    (checkpoint.activity.executor?.kind === 'local_ubuntu_vm' || checkpoint.nativeIntent?.phase === 'executing')
     ? checkpoint : undefined;
 }
 
@@ -183,12 +235,23 @@ export function repairHandoff(step: RunStep): VerificationRepairHandoff | undefi
       handoff.branch !== checkpoint.activity.branch || handoff.base !== checkpoint.activity.base ||
       handoff.sourceSha !== checkpoint.activity.sourceSha || handoff.targetSha !== checkpoint.activity.targetSha) return undefined;
   if (handoff.trigger === 'merge_conflict') return checkpoint.activity.outcome === 'conflict' ? handoff : undefined;
-  return checkpoint.activity.outcome === 'failed' && handoff.candidateSha === checkpoint.activity.candidateSha &&
-    handoff.failedPhase.status === 'failed' && (handoff.failedPhase.logKey !== undefined ||
-      (checkpoint.activity.testedSha === handoff.candidateSha &&
-        checkpoint.activity.phases?.some(phase => phase.status === 'failed' && phase.commandIndex === handoff.failedPhase.commandIndex &&
-          phase.phase === handoff.failedPhase.phase && phase.name === handoff.failedPhase.name)))
-    ? handoff : undefined;
+  const { activity, pin } = checkpoint;
+  const primary = handoff.failedPhase;
+  const initial = handoff.initialFailedCheck;
+  const recorded = (phase: VerificationPhaseEvidence) => activity.phases?.some(row =>
+    row.status === 'failed' && row.name === phase.name && samePhaseAttempt(row, phase) && row.logKey === phase.logKey);
+  if (activity.outcome !== 'failed' || handoff.candidateSha !== activity.candidateSha ||
+      primary.status !== 'failed' || primary.termination === 'timeout' || activity.testedSha !== handoff.candidateSha ||
+      !recorded(primary)) return undefined;
+  if (pin?.declaration) {
+    const effective = verificationPhaseResults(pin.declaration, activity.phases ?? [])?.failedPhase;
+    if (!effective || !samePhaseAttempt(effective, primary)) return undefined;
+  }
+  if (phaseAttempt(primary) > 1 && (!initial || initial.phase !== 'check' || phaseAttempt(initial) !== 1 ||
+      initial.commandIndex !== primary.commandIndex || initial.status !== 'failed' || initial.termination ||
+      initial.signal || typeof initial.exitCode !== 'number' || initial.exitCode === 0 || !recorded(initial))) return undefined;
+  if (phaseAttempt(primary) === 1 && initial) return undefined;
+  return handoff;
 }
 
 /** Follow only the current rework lane; a fresh plan or subsequent integration consumes it. */
