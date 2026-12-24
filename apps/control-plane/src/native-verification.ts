@@ -347,6 +347,7 @@ export function createNativeVerification(toolchainPath: string, warn?: (fields: 
               if (termination === 'timeout') return blocked('verification_timeout', hold);
               if (!recorded) return blocked('verification_progress_failed', hold);
               if (result.writeFailed || !logPersisted) return blocked('verification_log_unavailable', hold);
+              if (termination === 'cleanup_unproved') return blocked('verification_process_state_unknown', hold);
               if (!passed) {
                 if (attempt === 1 && evidence.phase === 'check' && !termination && !hold &&
                     unchanged && result.exitCode !== null && result.exitCode !== 0 && result.signal === null) return 'rerun';

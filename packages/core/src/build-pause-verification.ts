@@ -179,12 +179,15 @@ export async function verifyBuildPause(input: {
   if (selected.executor.kind !== 'native' || !executor.probeNativePlaces) await input.report(activity);
   const authorize = async () => !input.signal.aborted && await input.authorize() &&
     !(await input.inspect(true)).reason && await policyCurrent();
+  const waking = activity.waiting !== undefined;
+  let beginFailure: { error: unknown } | undefined;
   const result = await executor.execute({
     repoRoot, candidateSha, occurrenceId: activity.key, declaration, signal: input.signal, authorize,
     ...(input.runId ? { runId: input.runId } : {}),
     ...(input.beginNative && executor.probeNativePlaces && initial.projectId ? { beginNative: async owner => {
       delete activity.waiting;
-      await input.beginNative!(initial.projectId!, owner);
+      try { await input.beginNative!(initial.projectId!, owner); }
+      catch (error) { beginFailure = { error }; throw error; }
     } } : {}),
     reserveRerun: async (index, phases) => {
       if (!await authorize()) throw new Error('verification_progress_stale');
@@ -205,7 +208,11 @@ export async function verifyBuildPause(input: {
       }
       await input.report({ ...activity });
     }
-  }).catch(() => undefined);
+  }).catch(error => {
+    if (waking) throw error;
+    return undefined;
+  });
+  if (waking && beginFailure) throw beginFailure.error;
   if (result?.outcome === 'waiting') {
     if (!input.wait || !initial.projectId) return block('verification_host_lock_unavailable');
     return input.wait(initial.projectId, result.waiting);

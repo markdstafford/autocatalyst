@@ -7,7 +7,7 @@ import type { FastifyInstance } from 'fastify';
 import type { Principal } from '@autocatalyst/api-contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { asInternalSqliteDatabase, createDrizzleDomainRepositories, createSqliteDatabase, DrizzleArtifactRepository, DrizzlePullRequestRepository, DrizzleRunRepository } from '@autocatalyst/persistence';
+import { asInternalSqliteDatabase, createDrizzleDomainRepositories, createSqliteDatabase, DrizzleArtifactRepository, DrizzlePullRequestRepository, DrizzleRunRepository, DrizzleRunStepRepository } from '@autocatalyst/persistence';
 
 import { createDeploymentVerification } from '../verification-deployment.js';
 import { createNativeVerification } from '../native-verification.js';
@@ -226,7 +226,7 @@ describe('fake mode end-to-end (in-process)', () => {
     } finally { db.close(); }
   }, 45_000);
 
-  it.each(['pass', 'failed setup', 'timeout', 'absent', 'revoked', 'platform', 'guest omission', 'guest darwin', 'dirty', 'held', 'unrelated', 'moved', 'corrupt', 'cancel', 'restart'] as const)(
+  it.each(['pass', 'failed setup', 'timeout', 'absent', 'revoked', 'platform', 'guest omission', 'guest darwin', 'dirty', 'held', 'unrelated', 'moved', 'corrupt', 'cancel', 'restart', 'waiting restart'] as const)(
     'settles build pause verification independently of guidance: %s', async scenario => {
       const original = [
         ...(scenario === 'guest omission' ? [{ name: 'Compatible Linux entry', command: 'must not launch', platform: 'linux' as const }] : []),
@@ -239,6 +239,8 @@ describe('fake mode end-to-end (in-process)', () => {
       let tenant: string = FAKE_TENANT;
       let allowConvergence = false;
       let pauseCount = 0;
+      let pauseBusy = scenario === 'waiting restart';
+      let waitingBuildId: string | undefined;
       let runId = '';
       let workspace: Awaited<ReturnType<typeof docsWorkspace>>;
       const prompts: string[] = [];
@@ -249,6 +251,11 @@ describe('fake mode end-to-end (in-process)', () => {
         expect(input.declaration).toMatchObject(original);
         pauseCount++;
         const phases = unstartedPhases(input.declaration);
+        if (scenario === 'waiting restart') {
+          if (pauseBusy) return { outcome: 'waiting', phases, waiting: { state: 'busy', runIds: [] } };
+          await input.beginNative?.({ pid: process.pid, start: 'fixture', boot: 'fixture' });
+          return { outcome: 'passed', phases: phases.map(phase => ({ ...phase, status: 'passed', exitCode: 0 })) };
+        }
         if (scenario === 'cancel' || scenario === 'restart') {
           phases[0] = { ...phases[0]!, status: 'running' };
           await input.reportProgress?.(phases);
@@ -271,6 +278,9 @@ describe('fake mode end-to-end (in-process)', () => {
       let enrollGuestAtPause = false;
       const verificationExecutor: VerificationExecutionPort = {
         platform: 'darwin', execute, workspaceHeld: async () => held,
+        ...(scenario === 'waiting restart' ? { probeNativePlaces: () => pauseBusy
+          ? { kind: 'waiting' as const, state: 'busy' as const, runIds: [] }
+          : { kind: 'available' as const } } : {}),
         ...(guestScenario ? { admit: (input: Parameters<NonNullable<VerificationExecutionPort['admit']>>[0]) => enrollGuestAtPause
           ? guest.admit!(input) : Promise.resolve(admitNativeVerification(scenario === 'guest omission' ? 'linux' : 'darwin', input)) } : {}),
         readLog: async (_root, key) => key === logKey && !expired ? Buffer.from('scoped retained diagnostic') : null
@@ -334,6 +344,23 @@ describe('fake mode end-to-end (in-process)', () => {
         workspace = await docsWorkspace(stateDir, runId);
         await approve(app, runId);
         let activeApp = app;
+        let buildsBeforeRestart: number | undefined;
+        if (scenario === 'waiting restart') {
+          const waitingBuild = async (service: ReturnType<typeof sdkFor>) => {
+            const build = (await service.listRunSteps(runId)).steps.find(row => row.step === 'implementation.build');
+            expect(build).toMatchObject({ endedAt: null, systemActivity: [
+              expect.objectContaining({ placement: 'build_pause', outcome: 'running', waiting: { state: 'busy', runIds: [], since: expect.any(String) } })
+            ] });
+            return build!.id;
+          };
+          waitingBuildId = await vi.waitFor(() => waitingBuild(client), { timeout: 20_000 });
+          buildsBeforeRestart = builds;
+          await app.close();
+          activeApp = (await startFakeServer(extra, stateDir)).app;
+          expect(await waitingBuild(sdkFor(activeApp))).toBe(waitingBuildId);
+          expect(pauseCount).toBe(1);
+          pauseBusy = false;
+        }
         if (scenario === 'cancel' || scenario === 'restart') {
           await vi.waitFor(() => expect(pauseCount).toBe(1), { timeout: 20_000 });
           expect((await getRun(app, runId)).currentStep).toBe('implementation.build');
@@ -362,17 +389,21 @@ describe('fake mode end-to-end (in-process)', () => {
           revoked: 'verification_executor_unavailable', platform: 'verification_platform_mismatch',
           'guest omission': 'verification_platform_mismatch', 'guest darwin': 'verification_platform_mismatch',
           dirty: 'verification_workspace_unavailable', held: 'verification_workspace_held', unrelated: 'verification_candidate_changed', moved: 'verification_candidate_changed',
-          corrupt: 'verification_declaration_pin_unavailable', cancel: '', restart: 'verification_interrupted'
+          corrupt: 'verification_declaration_pin_unavailable', cancel: '', restart: 'verification_interrupted', 'waiting restart': undefined
         }[scenario];
         const failed = scenario === 'failed setup' || scenario === 'timeout';
-        expect(evidence).toMatchObject({ key: source.id, outcome: scenario === 'failed setup' ? 'failed' : scenario === 'absent' ? 'skipped' : scenario === 'pass' ? 'passed' : 'blocked',
+        expect(evidence).toMatchObject({ key: source.id, outcome: scenario === 'failed setup' ? 'failed' : scenario === 'absent' ? 'skipped' : scenario === 'pass' || scenario === 'waiting restart' ? 'passed' : 'blocked',
           ...(reason ? { reason } : {}) });
         if (guestScenario) expect(evidence).toMatchObject({ noLaunch: {
           code: scenario === 'guest omission' ? 'guest_platform_not_explicit' : 'guest_platform_incompatible',
           commandIndex: scenario === 'guest omission' ? 1 : 0, name: 'Pinned project check'
         } });
         expect(rows.some(step => step.step === 'implementation.verify')).toBe(false);
-        expect(execute).toHaveBeenCalledTimes(failed || ['moved', 'restart', 'pass'].includes(scenario) ? 1 : 0);
+        if (scenario === 'waiting restart') {
+          expect(source.id).toBe(waitingBuildId);
+          expect(builds).toBe(buildsBeforeRestart);
+          expect(execute).toHaveBeenCalledTimes(2);
+        } else expect(execute).toHaveBeenCalledTimes(failed || ['moved', 'restart', 'pass'].includes(scenario) ? 1 : 0);
         if (scenario === 'dirty') expect(await readFile(join(workspace.root, 'uncommitted.txt'), 'utf8')).toMatch(/^leave this intact/);
         if (scenario === 'moved') expect(evidence).toMatchObject({ testedSha: execute.mock.calls[0]![0].candidateSha });
         if (scenario === 'pass') {
@@ -801,12 +832,13 @@ describe('fake mode end-to-end (in-process)', () => {
     } finally { database.close(); }
   }, 45_000);
 
-  it.each(['restart', 'cancel'])('parks a native wait outside the single dispatch slot (%s)', async action => {
+  it.each(['restart', 'cancel', 'wakeup failure'])('parks a native wait outside the single dispatch slot (%s)', async action => {
     let busy = true;
     const execute = vi.fn<VerificationExecutionPort['execute']>(async input => {
       const phases = unstartedPhases(input.declaration);
       if (busy) return { outcome: 'waiting', phases, waiting: { state: 'inspection_required', runIds: ['inaccessible'] } };
-      await input.beginNative?.({ pid: process.pid, start: 'fixture', boot: 'fixture' });
+      try { await input.beginNative?.({ pid: process.pid, start: 'fixture', boot: 'fixture' }); }
+      catch { return { outcome: 'blocked', reason: 'verification_scratch_unavailable', phases }; }
       return { outcome: 'passed', phases: phases.map(phase => ({ ...phase, status: 'passed' })) };
     });
     const verificationExecutor: VerificationExecutionPort = {
@@ -848,6 +880,19 @@ describe('fake mode end-to-end (in-process)', () => {
       expect(execute).toHaveBeenCalledTimes(1);
       return;
     }
+    if (action === 'wakeup failure') {
+      const fault = vi.spyOn(DrizzleRunStepRepository.prototype, 'updateCheckpoint')
+        .mockRejectedValueOnce(new Error('Injected beginNative checkpoint failure'));
+      try {
+        busy = false;
+        await waitForStep(app, runId, 'implementation.human_review', 12_000);
+        const visits = (await client.listRunSteps(runId)).steps.filter(row => row.step === 'implementation.verify');
+        expect(visits.map(row => row.id)).toEqual([occurrence]);
+        expect(visits[0]?.systemActivity?.[0]).toMatchObject({ outcome: 'passed' });
+        expect(execute).toHaveBeenCalledTimes(3); // Initial wait, rejected wakeup, successful wakeup.
+      } finally { fault.mockRestore(); }
+      return;
+    }
     await app.close();
     const restarted = await startFakeServer(options, stateDir);
     const restored = sdkFor(restarted.app);
@@ -859,6 +904,74 @@ describe('fake mode end-to-end (in-process)', () => {
     expect(visits[0]?.systemActivity?.[0]).toMatchObject({ outcome: 'passed' });
     expect(visits[0]?.systemActivity?.[0]).not.toHaveProperty('waiting');
   }, 45_000);
+
+  it.runIf(process.platform === 'darwin' || process.platform === 'linux').each([1, 2])(
+    'blocks a gate without repair when attempt %s leaves a lingering child', async attempt => {
+      const { app, stateDir } = await startFakeServer();
+      const client = sdkFor(app);
+      const project = await createSecretAndProject(app);
+      const marker = JSON.stringify(join(stateDir, 'first-attempt'));
+      const first = attempt === 2 ? 'if test ! -f ' + marker + '; then touch ' + marker + '; exit 17; fi; ' : '';
+      await client.updateProject(project, { allowUnsandboxedHostVerification: true,
+        verification: [{ name: 'Check', command: first + 'sleep 20 & printf "lingering child"; exit 1' }] });
+      const runId = await startRunFromIssue(app, project, 1);
+      await waitForStep(app, runId, 'spec.human_review');
+      await approve(app, runId);
+      await waitForStep(app, runId, 'failed');
+      expect((await getRun(app, runId)).failureReason).toBe('verification_process_state_unknown');
+      const { steps } = await client.listRunSteps(runId);
+      const verify = steps.find(row => row.step === 'implementation.verify')!;
+      const activity = verify.systemActivity?.[0];
+      expect(activity).toMatchObject({ outcome: 'blocked', phases: [
+        ...(attempt === 2 ? [{ status: 'failed', exitCode: 17 }] : []),
+        { status: 'failed', termination: 'cleanup_unproved', tail: 'lingering child' }
+      ] });
+      if (process.platform === 'darwin') expect(activity).not.toHaveProperty('cleanup');
+      expect(steps.some(row => row.step === 'repair')).toBe(false);
+      const db = createSqliteDatabase({ path: resolveFakeStatePaths(stateDir).databasePath });
+      try {
+        expect((await createDrizzleDomainRepositories(db).runSteps.findById(verify.id))?.checkpointResult)
+          .not.toHaveProperty('repairHandoff');
+      } finally { db.close(); }
+    }, 45_000
+  );
+
+  it.runIf(process.platform === 'darwin' || process.platform === 'linux')(
+    'runs two real native verifications in turn at the default project limit', async () => {
+      const { app, stateDir } = await startFakeServer({ runConcurrency: 2 });
+      const client = sdkFor(app);
+      const project = await createSecretAndProject(app);
+      const firstStarted = join(stateDir, 'first-started');
+      const release = join(stateDir, 'release');
+      const secondStarted = join(stateDir, 'second-started');
+      await client.updateProject(project, { allowUnsandboxedHostVerification: true, verification: [{
+        name: 'Check', timeoutSeconds: 30,
+        command: `if mkdir "${firstStarted}"; then while test ! -f "${release}"; do sleep 0.05; done; else touch "${secondStarted}"; fi`
+      }] });
+      const first = await startRunFromIssue(app, project, 1);
+      const second = await startRunFromIssue(app, project, 2);
+      await waitForStep(app, first, 'spec.human_review');
+      await waitForStep(app, second, 'spec.human_review');
+      try {
+        await approve(app, first);
+        await vi.waitFor(() => access(firstStarted), { timeout: 15_000 });
+        await approve(app, second);
+        const waiting = await vi.waitFor(async () => {
+          const row = (await client.listRunSteps(second)).steps.find(step => step.step === 'implementation.verify');
+          expect(row?.systemActivity?.[0]).toMatchObject({ outcome: 'running', waiting: { state: 'busy', runIds: [first] } });
+          return row!.id;
+        }, { timeout: 15_000 });
+        await expect(access(secondStarted)).rejects.toMatchObject({ code: 'ENOENT' });
+        await writeFile(release, '');
+        await waitForStep(app, first, 'implementation.human_review');
+        await waitForStep(app, second, 'implementation.human_review');
+        await access(secondStarted);
+        const checks = (await client.listRunSteps(second)).steps.filter(row => row.step === 'implementation.verify');
+        expect(checks.map(row => row.id)).toEqual([waiting]);
+        expect(checks[0]?.systemActivity?.[0]).toMatchObject({ outcome: 'passed', phases: [{ status: 'passed' }] });
+      } finally { await writeFile(release, ''); }
+    }, 45_000
+  );
 
   it('stops a timeout with partial failure output and resumes without another build', async () => {
     const { app, stateDir } = await startFakeServer();

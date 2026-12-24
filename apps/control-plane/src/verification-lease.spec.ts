@@ -39,6 +39,27 @@ it('reclaims a stale lease only when both the recorded owner and group are gone'
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+it.each(['reused owner PID', 'previous boot'])('reclaims a native record after a %s is proved', async scenario => {
+  const root = await mkdtemp(join(tmpdir(), 'verification-native-lease-'));
+  const path = join(root, 'lease');
+  const identity = { boot: () => 'first-boot', start: () => 'owner-start' };
+  const restarted = scenario === 'previous boot' ? { ...identity, boot: () => 'new-boot' }
+    : { ...identity, start: () => 'new-start' };
+  try {
+    expect(VerificationLease.acquire(path, 'verification-step', identity)).toBeDefined();
+    const owner = JSON.parse(await readFile(join(path, 'owner.json'), 'utf8'));
+    expect(owner).toMatchObject({ ownerPid: process.pid, native: {
+      occurrence: 'verification-step', boot: 'first-boot', start: 'owner-start', generation: expect.any(String)
+    } });
+    expect(verificationLeaseHeld(path, 'verification-step', identity)).toBe(true);
+    expect(verificationLeaseHeld(path, 'verification-step', { ...identity, start: () => undefined })).toBe(true);
+    expect(verificationLeaseHeld(path, 'verification-step', { ...identity, boot: () => undefined })).toBe(true);
+    expect(verificationLeaseHeld(path, 'other-step', restarted)).toBe(true);
+    expect(verificationLeaseHeld(path, 'verification-step', restarted)).toBe(false);
+    expect(JSON.parse(await readFile(join(path + '.retired-' + owner.native.generation, 'owner.json'), 'utf8'))).toEqual(owner);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 it('retains an interrupted VM until the exact launcher stop receipt and dead ownership are established', async () => {
   const root = await mkdtemp(join(tmpdir(), 'verification-vm-lease-'));
   const path = join(root, 'lease');

@@ -138,7 +138,7 @@ export interface RepairLaneStore {
     readonly attestation: NonNullable<ReturnType<typeof import('./pr-publication.js').publicationAttestation>>;
   }, now: string): Promise<boolean>;
   publishing(attempt: RepairAttempt, receipt: import('./pr-publication.js').PublicationPushReceipt, now: string, checkpoint?: JsonValue): Promise<boolean>;
-  parkVerification?(attempt: RepairAttempt, checkpoint: JsonValue, now: string): Promise<boolean>;
+  parkVerification?(attempt: RepairAttempt, checkpoint: JsonValue, now: string, expectedCheckpoint?: JsonValue): Promise<boolean>;
   claim(attempt: RepairAttempt, epoch: string, now: string): Promise<RepairAttempt | null>;
   recordEdit(attempt: RepairAttempt, checkpoint: JsonValue): Promise<boolean>;
   move(input: {

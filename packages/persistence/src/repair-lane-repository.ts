@@ -443,11 +443,12 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
     }, { behavior: 'immediate' });
   }
 
-  async parkVerification(expected: RepairAttempt, checkpoint: JsonValue, now: string) {
+  async parkVerification(expected: RepairAttempt, checkpoint: JsonValue, now: string, expectedCheckpoint?: JsonValue) {
     return this.#db.transaction(tx => {
       const source = open(tx, expected.runId, expected.stepId);
       if (!source || !['implementation.verify', 'pr.verify'].includes(source.step.step) ||
-          (checkpoint as { nativeIntent?: { phase?: string } })?.nativeIntent?.phase !== 'waiting') return false;
+          (checkpoint as { nativeIntent?: { phase?: string } })?.nativeIntent?.phase !== 'waiting' ||
+          (expectedCheckpoint !== undefined && source.step.checkpointResultJson !== JSON.stringify(expectedCheckpoint))) return false;
       const changed = this.#sql.prepare(`UPDATE repair_attempts SET state='queued',owner_epoch=NULL,updated_at=?
         WHERE lane_id=? AND ordinal=? AND current_step_id=? AND state='claimed' AND owner_epoch=? AND workspace_hold=0`)
         .run(now, expected.laneId, expected.ordinal, expected.stepId, expected.ownerEpoch).changes;

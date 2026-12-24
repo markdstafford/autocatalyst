@@ -7,6 +7,7 @@ import {
   resolveRecoveryPlan,
   RecoveryPlanError
 } from './run-recovery.js';
+import { repairHandoff } from './run-verification.js';
 
 const ts = '2026-10-28T00:00:00.000Z';
 
@@ -121,6 +122,17 @@ describe('verification handoff recovery', () => {
       expect(resolveRecoveryPlan({ ...input, explicitMode: 'resume' })).toEqual(resolveRecoveryPlan(input));
       expect(resolveRecoveryPlan({ ...input, explicitMode: 'start_over' })).toMatchObject({ mode: 'start_over', reDispatchStep: startOver,
         baseKind: 'current_default_branch' });
+      // An older writer may have emitted a handoff for a phase whose worker
+      // lingered. Even a handoff missing that termination cannot hide the recorded stop.
+      expect(repairHandoff(input.stoppedStep)).toBeDefined();
+      const checkpoint = input.stoppedStep.checkpointResult;
+      const uncertain = { ...failedPhase, termination: 'cleanup_unproved' };
+      for (const primary of [failedPhase, uncertain]) {
+        expect(repairHandoff({ ...stopped, checkpointResult: { ...checkpoint,
+          activity: { ...checkpoint.activity, phases: [uncertain] },
+          repairHandoff: { ...checkpoint.repairHandoff, failedPhase: primary }
+        } })).toBeUndefined();
+      }
     }
   );
 

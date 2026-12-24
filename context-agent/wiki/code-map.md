@@ -847,8 +847,13 @@ Use the established initial tags as examples:
   grants record group identity and a boot-relative deadline in both leases before execution.
   The initial failure and a private reservation precede a fresh checkout for the same check.
 - `packages/core/src/orchestrator.ts` parks native waits on their open verification/build occurrence
-  and probes outside dispatch. `run-verification.ts` validates attempt tuples and selects effective
-  results. `build-pause-verification.ts` retains attempts as diagnostic evidence, not approval.
+  and probes outside dispatch. Probe settlement rearms only the same still-waiting occurrence;
+  failed wakeups do not turn a wait into a run failure. An exact proof claim or repair lane claim
+  can be relinquished under checkpoint CAS while the intent is still waiting. Executing intent
+  still forbids replay. `build-pause-verification.ts` retains attempts as diagnostic evidence, not approval.
+- `run-verification.ts` validates attempt tuples and selects effective results. A timeout or
+  `cleanup_unproved` phase cannot admit repair, even if its group later drains and releases custody.
 - See [project verification](project-verification.md) for host cutover, recovery, and offline place
-  retirement. Focused tests use `native-verification.spec.ts`, `verification-place.spec.ts` and
-  `verification-activity.spec.ts`.
+  retirement. Focused coverage includes `verification-place.spec.ts` and `verification-lease.spec.ts`
+  for host custody, `fake/fake-mode.integration.spec.ts` for real contention, gate stops and build
+  pauses, and `publication-git.spec.ts` for waiting exact and repair claims at restart.

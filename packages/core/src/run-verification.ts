@@ -241,7 +241,9 @@ export function repairHandoff(step: RunStep): VerificationRepairHandoff | undefi
   const recorded = (phase: VerificationPhaseEvidence) => activity.phases?.some(row =>
     row.status === 'failed' && row.name === phase.name && samePhaseAttempt(row, phase) && row.logKey === phase.logKey);
   if (activity.outcome !== 'failed' || handoff.candidateSha !== activity.candidateSha ||
-      primary.status !== 'failed' || primary.termination === 'timeout' || activity.testedSha !== handoff.candidateSha ||
+      primary.status !== 'failed' || primary.termination === 'timeout' || primary.termination === 'cleanup_unproved' ||
+      activity.phases?.some(row => row.termination === 'timeout' || row.termination === 'cleanup_unproved') ||
+      activity.testedSha !== handoff.candidateSha ||
       !recorded(primary)) return undefined;
   if (pin?.declaration) {
     const effective = verificationPhaseResults(pin.declaration, activity.phases ?? [])?.failedPhase;

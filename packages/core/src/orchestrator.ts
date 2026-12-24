@@ -1379,37 +1379,49 @@ export class DefaultOrchestrator implements Orchestrator {
     if (!executor?.probeNativePlaces || !step || !repo || this.#shuttingDown || this.#verificationWaits.has(step.id)) return;
     const { run } = source;
     const scope = { runId: run.id, tenant: run.tenant };
+    const isWaiting = (current: RunStep | null) => {
+      if (current?.id !== step.id) return false;
+      const intent = verificationCheckpoint(current)?.nativeIntent;
+      const pause = readBuildPause(current, run);
+      return (intent?.phase === 'waiting' && intent.projectId === projectId) ||
+        (pause?.phase === 'waiting' && pause.projectId === projectId);
+    };
+    const stillWaiting = async () => !this.#shuttingDown && await this.#dispatchSourceMatches(source) &&
+      isWaiting(await this.#openRunStep(run));
     const timer = setTimeout(() => {
       this.#verificationWaits.delete(step.id);
       void (async () => {
-        if (this.#shuttingDown || !await this.#dispatchSourceMatches(source)) return;
+        if (!await stillWaiting()) return;
         const status = executor.probeNativePlaces!(projectId);
         if (status.kind !== 'waiting') {
           const reservation = await this.#withRunMutation(scope, async () => {
             if (this.#shuttingDown || !await this.#dispatchSourceMatches(source) ||
                 this.#dispatchReservations.has(this.#mutationKey(scope))) return undefined;
             const current = await this.#openRunStep(run);
-            if (current?.id !== step.id) return undefined;
-            const intent = verificationCheckpoint(current)?.nativeIntent;
-            const pause = readBuildPause(current, run);
-            if (intent?.phase !== 'waiting' && pause?.phase !== 'waiting') return undefined;
+            if (!isWaiting(current)) return undefined;
             return this.#reserveDispatch(run, current, false);
           });
-          if (reservation) this.#launchDispatch(reservation);
-          else this.#waitToVerify(source, projectId);
+          if (reservation) {
+            this.#launchDispatch(reservation);
+            await reservation.result.catch(error => {
+              this.#logger?.warn('Native verification wakeup dispatch failed.', {
+                event: 'native_verification_wakeup_failed', runId: run.id, projectId, runStepId: step.id, ...this.#safeCause(error)
+              });
+            });
+          }
           return;
         }
-        const waiting = await this.#withRunMutation(scope, async () => {
+        await this.#withRunMutation(scope, async () => {
           const current = await this.#openRunStep(run);
           if (current?.id !== step.id || this.#shuttingDown ||
-              this.#dispatchReservations.has(this.#mutationKey(scope))) return false;
+              this.#dispatchReservations.has(this.#mutationKey(scope))) return;
           const checkpoint = verificationCheckpoint(current);
           const journal = readBuildPause(current, run);
           const activity = checkpoint?.nativeIntent?.phase === 'waiting' && checkpoint.nativeIntent.projectId === projectId
             ? checkpoint.activity : journal?.phase === 'waiting' && journal.projectId === projectId ? journal.activity : undefined;
-          if (!activity?.waiting) return false;
+          if (!activity?.waiting) return;
           const { state, runIds } = status;
-          if (activity.waiting.state === state && activity.waiting.runIds.join(',') === runIds.join(',')) return true;
+          if (activity.waiting.state === state && activity.waiting.runIds.join(',') === runIds.join(',')) return;
           if (state === 'inspection_required' && activity.waiting.state !== state) this.#logger?.warn('Native verification needs host inspection.', {
             event: 'native_verification_inspection_required', runId: run.id, projectId, runStepId: step.id
           });
@@ -1418,12 +1430,13 @@ export class DefaultOrchestrator implements Orchestrator {
           const written = await repo.updateCheckpoint({ ...scope, runStepId: step.id, expectedOpen: true,
             expectedCheckpoint: current.checkpointResult, checkpointResult: value });
           if (written) await this.#verificationCheckpointEvent(run, step);
-          return !!written;
         });
-        if (waiting) this.#waitToVerify(source, projectId);
       })().catch(error => {
         this.#logger?.warn('Could not probe native verification places.', { runId: run.id, projectId, ...this.#safeCause(error) });
-        this.#waitToVerify(source, projectId);
+      }).finally(async () => {
+        // This also covers a probe that encountered another dispatch reservation.
+        // If the read fails transiently, probe again; only the guarded read can dispatch.
+        if (await stillWaiting().catch(() => true)) this.#waitToVerify(source, projectId);
       });
     }, 1000);
     timer.unref();
@@ -1571,6 +1584,18 @@ export class DefaultOrchestrator implements Orchestrator {
       if (wait?.phase === 'waiting' || pause?.phase === 'waiting' && pause.projectId) {
         const projectId = wait?.projectId ?? pause?.projectId;
         if (projectId && this.#verification?.executor.probeNativePlaces) {
+          const proof = exactCandidate(step, run);
+          if (step && wait?.phase === 'waiting' && proof?.claim && !exactClaimIsLive(proof.claim)) {
+            const { claim: _claim, ...unstarted } = proof;
+            await this.#withRunMutation({ runId: run.id, tenant: run.tenant }, async () => {
+              if (!await this.#dispatchSourceMatches({ run, runStep: step })) return;
+              await this.#runSteps?.updateCheckpoint({ runId: run.id, tenant: run.tenant, runStepId: step.id,
+                expectedOpen: true, expectedCheckpoint: step.checkpointResult,
+                checkpointResult: { ...candidateFields(step.checkpointResult), exactCandidate: unstarted } });
+            }).catch(error => this.#logger?.warn('Could not release an unstarted exact verification claim.', {
+              runId: run.id, runStepId: step.id, ...this.#safeCause(error)
+            }));
+          }
           this.#waitToVerify({ run, runStep: step }, projectId);
           continue;
         }
@@ -1592,10 +1617,12 @@ export class DefaultOrchestrator implements Orchestrator {
       // Verification recovery already knows how to settle an interrupted intent and its lease.
       if (pendingVerificationExecution(runStep)) return this.#dispatchReserved(input, source, apply, commit, commitTransition, signal);
       // Keep the interrupted occurrence's receipts and effect markers. A new decision
-      // must resolve them; a restarted dispatcher never repeats the claimed effect.
-      return apply({ ...input, expectedStepId: runStep.id, origin: 'system', directive: 'fail',
-        reason: runStep.step === 'pr.open' && !candidateFields(runStep.checkpointResult)['publicationReadOnly']
-          ? 'publication_unproved' : 'candidate_unproved' });
+      // must resolve them unless the native waiting intent proves nothing started.
+      if (verificationCheckpoint(runStep)?.nativeIntent?.phase !== 'waiting') {
+        return apply({ ...input, expectedStepId: runStep.id, origin: 'system', directive: 'fail',
+          reason: runStep.step === 'pr.open' && !candidateFields(runStep.checkpointResult)['publicationReadOnly']
+            ? 'publication_unproved' : 'candidate_unproved' });
+      }
     }
     const token = randomUUID();
     liveExactClaims.add(token);
@@ -1670,15 +1697,38 @@ export class DefaultOrchestrator implements Orchestrator {
     }
 
     const laneWiring = this.#pullRequestOpenDependencies?.repairLane;
-    const lane = await laneWiring?.store.active(run.id);
+    let lane = await laneWiring?.store.active(run.id);
     let claimed: RepairAttempt | undefined;
+    const wakingLane = verificationCheckpoint(source.runStep)?.nativeIntent?.phase === 'waiting';
     if (lane && laneWiring) {
       if (lane.stepId !== source.runStep?.id) throw new StaleDispatchError();
-      claimed = lane.state === 'publishing' && run.currentStep === 'pr.open' ? lane
-        : await commit(() => laneWiring.store.claim(lane, this.#laneEpoch, this.#repairClock())) ?? undefined;
+      if (wakingLane && lane.state === 'claimed' && lane.ownerEpoch !== this.#laneEpoch &&
+          !laneOwnerAlive(lane.ownerEpoch)) {
+        const abandoned = lane;
+        const step = source.runStep!;
+        if (!await commit(() => this.#releaseWaitingLane(abandoned, step))) throw new StaleDispatchError();
+        lane = await laneWiring.store.active(run.id);
+        if (!lane || lane.stepId !== step.id) throw new StaleDispatchError();
+      }
+      const attempt = lane;
+      claimed = (attempt.state === 'publishing' && run.currentStep === 'pr.open') ||
+          (wakingLane && attempt.state === 'claimed' && attempt.ownerEpoch === this.#laneEpoch) ? attempt
+        : await commit(() => laneWiring.store.claim(attempt, this.#laneEpoch, this.#repairClock())) ?? undefined;
       if (!claimed) throw new StaleDispatchError();
     }
-    if (verificationSlot(run.currentStep)) return this.#dispatchVerification(source, apply, commit, signal, claimed);
+    if (verificationSlot(run.currentStep)) {
+      try {
+        return await this.#dispatchVerification(source, apply, commit, signal, claimed);
+      } catch (error) {
+        if (wakingLane && claimed && source.runStep) {
+          // The CAS cannot turn an executing intent back into a wait.
+          const attempt = claimed;
+          const step = source.runStep;
+          await commit(() => this.#releaseWaitingLane(attempt, step)).catch(() => undefined);
+        }
+        throw error;
+      }
+    }
     if (run.currentStep === 'repair') {
       if (!claimed || !laneWiring) throw new StaleDispatchError();
       return this.#dispatchLaneEdit(source, claimed, laneWiring, commit, commitTransition, signal);
@@ -3148,6 +3198,7 @@ export class DefaultOrchestrator implements Orchestrator {
     // An executor must finish teardown even when the progress CAS lost ownership.
     // Discard its result in that case rather than settling a stale occurrence.
     let staleProgress = false;
+    let beginFailure: { error: unknown } | undefined;
     const result = await executor.execute({ repoRoot: workspace.workspaceRepoRoot, occurrenceId: step.id, candidateSha,
       declaration, signal, runId: run.id, admission: { ...start, executor: selected.executor },
       ...(selected.executor.kind === 'native' && executor.probeNativePlaces ? { beginNative: async owner => {
@@ -3155,7 +3206,7 @@ export class DefaultOrchestrator implements Orchestrator {
         state.nativeIntent = { projectId: project.id, phase: 'executing', owner,
           binding: buildPauseBinding(project.id, workspace), integrationStepId: priorIntegration!.id };
         try { await recordRunning(); }
-        catch (error) { staleProgress = true; throw error; }
+        catch (error) { beginFailure = { error }; throw error; }
       } } : {}),
       reserveRerun: async (index, phases) => {
         if (state.rerunReservations?.includes(index)) throw new StaleDispatchError();
@@ -3180,7 +3231,8 @@ export class DefaultOrchestrator implements Orchestrator {
           throw error;
         }
       } });
-    if (staleProgress || signal.aborted) throw new StaleDispatchError();
+    if (beginFailure && existing?.nativeIntent?.phase === 'waiting') throw beginFailure.error;
+    if (beginFailure || staleProgress || signal.aborted) throw new StaleDispatchError();
     if (result.outcome === 'waiting') {
       activity.waiting = { ...result.waiting, since: existing?.activity.waiting?.since ?? this.#repairClock() };
       state.nativeIntent = { projectId: project.id, phase: 'waiting',
@@ -3190,7 +3242,8 @@ export class DefaultOrchestrator implements Orchestrator {
         state.exactCandidate = unstarted;
       }
       if (lane) {
-        const parked = await commit(async () => deps.repairLane?.store.parkVerification?.(lane, state as JsonValue, this.#repairClock()));
+        const parked = await commit(async () =>
+          deps.repairLane?.store.parkVerification?.(lane, state as JsonValue, this.#repairClock(), expectedCheckpoint));
         if (!parked) throw new StaleDispatchError();
       } else await recordRunning();
       if (existing?.activity.waiting?.state !== activity.waiting.state) this.#logger?.info?.('Native verification is waiting for a project place.', {
@@ -3225,6 +3278,9 @@ export class DefaultOrchestrator implements Orchestrator {
     if (result.outcome === 'blocked') {
       if (result.noLaunch) activity.noLaunch = result.noLaunch;
       return block(result.reason);
+    }
+    if (result.phases.some(phase => phase.termination === 'cleanup_unproved')) {
+      return block('verification_process_state_unknown');
     }
     if (await corrupt()) return block('verification_declaration_corrupt');
     if (!await policyCurrent()) return admissionBlock({
@@ -4212,6 +4268,13 @@ export class DefaultOrchestrator implements Orchestrator {
     })().catch(() => undefined);
   }
 
+  async #releaseWaitingLane(attempt: RepairAttempt, step: RunStep): Promise<boolean> {
+    const checkpoint = step.checkpointResult;
+    if (checkpoint === null || verificationCheckpoint(step)?.nativeIntent?.phase !== 'waiting') return false;
+    return await this.#pullRequestOpenDependencies?.repairLane?.store.parkVerification?.(
+      attempt, checkpoint, this.#repairClock(), checkpoint) ?? false;
+  }
+
   async restoreRepairs(): Promise<void> {
     const lanes = this.#pullRequestOpenDependencies?.repairLane?.store;
     for (const attempt of await lanes?.recoverable() ?? []) {
@@ -4226,7 +4289,9 @@ export class DefaultOrchestrator implements Orchestrator {
         const receipt = (step.checkpointResult as { kind?: string; receipt?: import('./pr-publication.js').PublicationPushReceipt } | null);
         const intent = pendingVerificationExecution(step);
         const waiting = verificationCheckpoint(step)?.nativeIntent;
-        if (attempt.state === 'queued' && waiting?.phase === 'waiting' && this.#verification?.executor.probeNativePlaces) {
+        if (waiting?.phase === 'waiting' && this.#verification?.executor.probeNativePlaces &&
+            (attempt.state === 'queued' || attempt.state === 'claimed')) {
+          if (attempt.state === 'claimed' && !await this.#releaseWaitingLane(attempt, step)) return;
           this.#waitToVerify({ run, runStep: step }, waiting.projectId);
           return;
         }

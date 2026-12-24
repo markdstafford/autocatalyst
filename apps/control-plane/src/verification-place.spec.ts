@@ -1,5 +1,6 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
@@ -53,6 +54,68 @@ nativeTest('holds unreadable records and refuses a symlink root', () => {
     symlinkSync(fixture.account().homedir, fixture.root);
     expect(places.probe(projectId)).toEqual({ kind: 'unavailable' });
   } finally { fixture.cleanup(); }
+});
+
+nativeTest('keeps a live orphan until its group exits, even at the deadline', async () => {
+  const fixture = testRoot();
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+  const exited = once(child, 'exit');
+  let now = 1;
+  try {
+    await once(child, 'spawn');
+    const dead = 2_000_000_000;
+    const places = () => new VerificationPlaces((_, claim) => claim(1), () => undefined, {
+      ...fixture, uptime: () => now,
+      identity: { ...fixture.identity, start: pid => pid === dead ? undefined : fixture.identity.start(pid) }
+    });
+    const place = granted(places().claim(binding('orphan')));
+    const id = child.pid!;
+    place.recordGroup({ id, start: fixture.identity.start(id), deadline: 10 });
+    const record = join(fixture.root, projectId, '1', 'active', 'owner.json');
+    const live = JSON.parse(readFileSync(record, 'utf8'));
+    now = 16; // Live holders have normal termination grace; they do not free the place.
+    expect(places().probe(projectId)).toEqual({ kind: 'waiting', state: 'inspection_required', runIds: ['orphan'] });
+
+    writeFileSync(record, JSON.stringify({ ...live, pid: dead }));
+    now = 9;
+    expect(places().claim(binding('waiter'))).toEqual({ kind: 'waiting', state: 'busy', runIds: ['orphan'] });
+    now = 10;
+    expect(places().claim(binding('waiter'))).toEqual({ kind: 'waiting', state: 'inspection_required', runIds: ['orphan'] });
+
+    child.kill();
+    await exited;
+    granted(places().claim(binding('waiter'))).release(false);
+  } finally { child.kill(); await exited; fixture.cleanup(); }
+});
+
+nativeTest('retains an explicit inspection hold across a boot change', () => {
+  const fixture = testRoot();
+  try {
+    const before = new VerificationPlaces((_, claim) => claim(1), () => undefined, fixture);
+    granted(before.claim(binding('held'))).release(true);
+    const after = new VerificationPlaces((_, claim) => claim(1), () => undefined, {
+      ...fixture, identity: { ...fixture.identity, boot: () => 'next-boot' }
+    });
+    expect(after.claim(binding('waiter'))).toEqual({ kind: 'waiting', state: 'inspection_required', runIds: ['held'] });
+  } finally { fixture.cleanup(); }
+});
+
+nativeTest('distinguishes a reused owner PID from an unknown owner identity', async () => {
+  const fixture = testRoot();
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const exited = once(child, 'exit');
+  try {
+    await once(child, 'spawn');
+    const before = new VerificationPlaces((_, claim) => claim(1), () => undefined, fixture);
+    granted(before.claim(binding('original')));
+    const record = join(fixture.root, projectId, '1', 'active', 'owner.json');
+    writeFileSync(record, JSON.stringify({ ...JSON.parse(readFileSync(record, 'utf8')), pid: child.pid }));
+    const unknown = new VerificationPlaces((_, claim) => claim(1), () => undefined, {
+      ...fixture, identity: { ...fixture.identity, start: pid => pid === child.pid ? undefined : fixture.identity.start(pid) }
+    });
+    expect(unknown.claim(binding('waiter'))).toEqual({ kind: 'waiting', state: 'inspection_required', runIds: ['original'] });
+    granted(before.claim(binding('waiter'))).release(false);
+  } finally { child.kill(); await exited; fixture.cleanup(); }
 });
 
 nativeTest.each(['release', 'reclaim'])('does not move a successor after a stale %s rename', scenario => {
