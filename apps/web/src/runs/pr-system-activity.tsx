@@ -1,10 +1,10 @@
 import type { RunStep, RunSystemActivity } from '@autocatalyst/api-contract';
 
-type RepairActivity = Extract<RunSystemActivity, { kind: 'repair_trigger' | 'repair_attempt' | 'repair_round' | 'repair_observation_health' }>;
+type RepairActivity = Extract<RunSystemActivity, { kind: 'repair_trigger' | 'repair_attempt' | 'repair_round' | 'repair_observation_health' | 'repair_ci_settling' }>;
 function isLaneActivity(entry: RunSystemActivity): entry is RepairActivity {
-  return entry.kind === 'repair_observation_health' || entry.kind === 'repair_trigger' || entry.kind === 'repair_attempt' || entry.kind === 'repair_round';
+  return entry.kind === 'repair_ci_settling' || entry.kind === 'repair_observation_health' || entry.kind === 'repair_trigger' || entry.kind === 'repair_attempt' || entry.kind === 'repair_round';
 }
-type PrActivity = Exclude<RunSystemActivity, { kind: 'docs' } | { kind: 'target_integration' | 'project_verification' }>;
+type PrActivity = Extract<RunSystemActivity, { kind: 'integration' | 'ci_decision' | 'ci_guidance' | 'ci_outcome' }>;
 const short = (sha: string) => sha.slice(0, 12);
 const integrationReasons = {
   binding_unavailable: 'The project repository or credential could not be resolved.',
@@ -57,8 +57,9 @@ function label(entry: PrActivity) {
   }
 }
 
-export function PrSystemActivity({ step }: { step: RunStep }) {
-  const repair = step.systemActivity?.filter(isLaneActivity) ?? [];
+export function PrSystemActivity({ step, hideCiWait = false }: { step: RunStep; hideCiWait?: boolean }) {
+  const repair = step.systemActivity?.filter(isLaneActivity)
+    .filter(entry => entry.kind !== 'repair_ci_settling' || (!hideCiWait && step.endedAt === null)) ?? [];
   const entries = step.systemActivity?.filter((entry): entry is PrActivity =>
     !isLaneActivity(entry) && entry.kind !== 'docs' && entry.kind !== 'target_integration' && entry.kind !== 'project_verification');
   const note = step.prCiCoverage === 'ticker_disabled' || step.prCiCoverage === 'tenant_not_covered';
@@ -106,6 +107,8 @@ function RepairEntry({ entry }: { entry: RepairActivity }) {
   if (entry.kind === 'repair_observation_health') return <p>{entry.status === 'external_head'
     ? 'The observed PR head is not a verified run-owned publication. No repair write was authorized.'
     : 'Check or target observation unavailable; this is not a passing result.'}</p>;
+  if (entry.kind === 'repair_ci_settling') return <p>CI repair is waiting for checks on {short(entry.headSha)} to finish.
+    {' '}A later reconciliation can queue repair with the known failures at or after <CiDeadline deadlineAt={entry.deadlineAt} />.</p>;
   if (entry.kind === 'repair_trigger') {
     const cause = { verification_failed: 'Project verification failed', merge_conflict: 'Local integration conflict',
       ci_failure: 'PR checks failed', pr_conflict: 'PR conflicts with the target', human_feedback: 'Changes requested at PR review' }[entry.cause];
@@ -113,6 +116,8 @@ function RepairEntry({ entry }: { entry: RepairActivity }) {
       : entry.code === 'repair_budget_exhausted' ? 'CI repair limit reached for this PR' : 'Repair queued';
     return <div><p>{cause} · {description}</p>
       {entry.headSha ? <p className="text-subtext">Head {short(entry.headSha)}</p> : null}
+      {entry.ciSettleTimeout ? <p>Repair queued with known failures; some checks were still pending when the settle deadline expired.
+        {' '}Settle deadline: <CiDeadline deadlineAt={entry.ciSettleTimeout.deadlineAt} />.</p> : null}
       {entry.checks?.length ? <ul className="list-inside list-disc">
         {entry.checks.map(check => <li key={check.id}>{check.name} · {check.conclusion}</li>)}
       </ul> : null}
@@ -132,4 +137,8 @@ function RepairEntry({ entry }: { entry: RepairActivity }) {
     </ul> : null}
     {entry.workspaceHold ? <p>Workspace held for host inspection.</p> : null}
   </div>;
+}
+
+export function CiDeadline({ deadlineAt }: { deadlineAt: string }) {
+  return <time dateTime={deadlineAt}>{new Date(deadlineAt).toLocaleString()}</time>;
 }

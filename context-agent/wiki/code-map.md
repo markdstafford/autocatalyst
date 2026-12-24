@@ -381,6 +381,14 @@ Last updated: 2026-12-19 (Satisfied review notes, #275).
   malformed structured reviewer through real Git/SQLite and the production result boundary).
 - See [repair configuration and recovery](repair-workflow.md). The control-plane `integration.spec.ts` Codex wire fixture (filter: `recovers from a refused preflight`) exercises repair through the composed server with ordinary auto-dispatch disabled. Other focused proofs: `publication-git.spec.ts` (including independent SQLite connections and restart custody), `config.spec.ts`, persistence `project-repository.spec.ts`, GitHub adapter `github-required-checks.spec.ts`.
 
+## CI repair settle window (#274)
+
+- `github-required-checks.ts` derives `repairPending` from the same effective selection as failures, before the cap. Selected draft names can be missing; published filters do not imply expected names. Legacy `requiredPending` is unchanged.
+- `core/src/ci-repair-settle.ts` owns the private checkpoint shape and deadline. `pr-lifecycle.ts` and `orchestrator.ts` accept current observations before enriching, then fence admission by occurrence, head, generation, and filter. Draft approval preserves the anchor on the source gate.
+- `repair-lane-repository.ts` shares budget and decision reads between preflight and transactional admission. It attaches timeout metadata only to queued CI observations. No migration or scheduler.
+- `pr-system-activity.ts` projects the wait on the open, matching review; Steps, SSE, and orchestrator results strip the raw settle metadata. Web Summary and Activity share `draft-check-evidence.tsx`; historical draft evidence has no current repair guidance.
+- Focused coverage: `github-required-checks.spec.ts`, `pr-lifecycle.spec.ts`, control-plane `publication-git.spec.ts` (early draft publication and settle cases), and web `run-detail-pull-request.spec.tsx` and `run-activity.spec.tsx`.
+
 ## Draft PR at build convergence (#244)
 
 - `api-contract/src/project.ts` declares the independently named draft-gate checks. The orchestrator pins the setting on both run ingress paths; absence remains off even if a project later enables it.

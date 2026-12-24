@@ -116,6 +116,8 @@ export type CodeHostCiObservation = {
   /** null means the current head could not be verified, not a passing observation. */
   readonly failures: readonly RequiredCheckEvidence[] | null;
   readonly requiredPending?: boolean;
+  /** Pending in the failure selection before the evidence cap; omitted when unknown. */
+  readonly repairPending?: boolean;
   readonly draftChecks?: readonly DraftCheck[];
   /** Optional read bound to this exact observation. Never persisted or invoked by a runner. */
   readonly collectJobDiagnostics?: (deadlineMs: number) => Promise<readonly CiJobDiagnostic[]>;

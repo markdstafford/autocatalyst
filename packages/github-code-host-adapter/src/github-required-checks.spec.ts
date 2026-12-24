@@ -308,6 +308,64 @@ const page = (nodes: unknown[], totalCount: number, hasNextPage = false) => JSON
   } } } } }
 });
 
+describe('repair-scoped pending observations', () => {
+  const read = (nodes: unknown[], options: { checkNames?: string[]; draftCheckNames?: string[] } = {}) =>
+    readGitHubRequiredChecks({ owner: 'test', name: 'repo', oid, number: 7, allChecks: true,
+      ...options, read: async () => page(nodes, nodes.length) });
+  const failed = check('failure', 'shard1', 'COMPLETED', now, false);
+  const pending = check('running', 'shard2', 'IN_PROGRESS', now, false);
+
+  it('selects optional pending results without changing requiredPending', async () => {
+    expect(await read([failed, { ...pending, name: 'Lint' }])).toMatchObject({ repairPending: true, requiredPending: false });
+    expect(await read([failed, { ...pending, name: 'Lint', isRequired: true }], { checkNames: ['Tests', 'lint', 'Unreported'] }))
+      .toMatchObject({ repairPending: false, requiredPending: true, failures: [expect.objectContaining({ id: 'failure' })] });
+    for (const state of ['PENDING', 'EXPECTED']) {
+      expect(await read([failed, { ...legacy('status', state, now), isRequired: false }]))
+        .toMatchObject({ repairPending: true, requiredPending: false });
+    }
+  });
+
+  it('counts only selected missing draft names, and checks all shards under each name', async () => {
+    const draftCheckNames = ['Tests', 'Lint'];
+    expect(await read([failed], { draftCheckNames })).toMatchObject({ repairPending: true });
+    expect(await read([failed, { ...pending, name: 'Other' }], { draftCheckNames, checkNames: ['Tests'] }))
+      .toMatchObject({ repairPending: false });
+    expect(await read([failed, { ...pending, name: 'Lint' }], { draftCheckNames, checkNames: ['Tests'] }))
+      .toMatchObject({ repairPending: false });
+    expect(await read([failed, pending], { draftCheckNames, checkNames: ['Tests'] }))
+      .toMatchObject({ repairPending: true, draftChecks: [expect.objectContaining({ state: 'non_success' }), expect.objectContaining({ state: 'missing' })] });
+  });
+
+  it('uses effective reruns before applying the failure cap', async () => {
+    const failures = Array.from({ length: 23 }, (_, i) => check(`check_${i}`, `app_${i}`, 'COMPLETED', now));
+    const old = legacy('old', 'EXPECTED', then);
+    const newer = legacy('newer', 'SUCCESS', now);
+    expect(await read([...failures, old, newer])).toMatchObject({ repairPending: false });
+    const result = await read([...failures, old, newer, pending]);
+    expect(result.repairPending).toBe(true);
+    expect(result.failures).toHaveLength(20);
+  });
+
+  it('distinguishes a valid empty rollup from incomplete data at the port', async () => {
+    let rollup = JSON.stringify({ data: { repository: { object: { oid, statusCheckRollup: null } } } });
+    const adapter = createGitHubCodeHostAdapter({ git: { pushBranch: vi.fn() }, executeGh: async ({ args }) => ({
+      truncated: false, stdout: args[0] === 'api' ? rollup : JSON.stringify({
+        number: 7, url: 'https://github.com/test/repo/pull/7', state: 'OPEN', isDraft: true,
+        headRefName: 'feature/run', headRefOid: oid, baseRefName: 'main',
+        headRepository: { name: 'repo' }, headRepositoryOwner: { login: 'test' }
+      })
+    }) });
+    const input = { target: { provider: 'github', owner: 'test', name: 'repo' },
+      credential: { token: 'fixture' }, number: 7, deadlineMs: Date.now() + 10000, allChecks: true as const };
+    expect(await adapter.observeCi!(input)).toMatchObject({ repairPending: false, failures: [] });
+    expect(await adapter.observeCi!({ ...input, draftCheckNames: ['Tests'] })).toMatchObject({ repairPending: true, failures: [] });
+    rollup = page([failed], 2);
+    const partial = await adapter.observeCi!(input);
+    expect(partial.failures).toBeNull();
+    expect(partial).not.toHaveProperty('repairPending');
+  });
+});
+
 describe('exact-head required check observations', () => {
   it('paginates both result kinds and distinguishes shared names, optional results, and reruns', async () => {
     const read = vi.fn().mockResolvedValueOnce(page([
@@ -374,7 +432,7 @@ describe('repair check observations', () => {
       result('skip', 'Tests', 'SKIPPED'), result('cancel', 'Tests', 'CANCELLED'), result('neutral', 'Tests', 'NEUTRAL')
     ], 5));
     await expect(readGitHubRequiredChecks({ owner: 'test', name: 'repo', oid, number: 7, read, allChecks: true, checkNames: ['Tests'] }))
-      .resolves.toEqual({ requiredPending: false, failures: [{ kind: 'check_run', id: 'startup', name: 'Tests', conclusion: 'startup_failure' }] });
+      .resolves.toEqual({ repairPending: false, requiredPending: false, failures: [{ kind: 'check_run', id: 'startup', name: 'Tests', conclusion: 'startup_failure' }] });
   });
   it.each(['CONFLICTING', 'UNKNOWN', 'MERGEABLE'])('pins a target only for affirmative conflicts (%s)', async mergeable => {
     const target = 'b'.repeat(40);

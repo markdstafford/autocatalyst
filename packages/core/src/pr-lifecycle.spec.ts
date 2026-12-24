@@ -45,11 +45,15 @@ describe('CI diagnostics enrichment budget', () => {
     const observeCi = vi.fn<NonNullable<CodeHostPort['observeCi']>>(async ({ number }) => {
       time += input.observationMs ?? 0;
       const pr = prs[number - 1]!;
-      return { facts: { ...pr, state: input.terminal ? 'merged' : 'open', headSha: head,
+      return { facts: { number: pr.number, provider: pr.provider, url: pr.url, branch: pr.branch, state: input.terminal ? 'merged' : 'open', headSha: head,
           baseBranch: 'main', headRepository: 'example/demo', ...(input.conflict ? { conflictingTargetSha: 'c'.repeat(40) } : {}) },
-        failures: checks, collectJobDiagnostics };
+        failures: checks, repairPending: false, collectJobDiagnostics };
     });
     const admit = vi.fn<NonNullable<PullRequestLifecycleDependencies['repairLane']>['admit']>(async () => {});
+    const accept = vi.fn<NonNullable<PullRequestLifecycleDependencies['repairLane']>['accept']>(
+      async (_run, _pr, _gate, observation) => observation.kind === 'observed' && !input.external &&
+        !observation.repairPending ? { enrich: !input.conflict } : undefined
+    );
     return {
       collectJobDiagnostics, admit, time: () => time,
       reconcile: (admitCiRepair = true) => detectPullRequestMerges({ tenant, timeoutMs: 30_000, maxCount: 50, admitCiRepair }, {
@@ -57,7 +61,7 @@ describe('CI diagnostics enrichment budget', () => {
         pullRequests: { ...deps.pullRequests, readPublishedHead: vi.fn().mockResolvedValue(input.external ? 'b'.repeat(40) : head) },
         runs: { ...deps.runs, findLatestOpenRunStep: vi.fn().mockResolvedValue({ id: 'gate' }) },
         codeHosts: { get: provider => ({ ...deps.codeHosts.get(provider), observeCi }) },
-        repairLane: { admit, health: vi.fn(), terminal: vi.fn().mockResolvedValue(false), wakePublication: vi.fn() }
+        repairLane: { admit, accept, nextReadGeneration: () => 1, terminal: vi.fn().mockResolvedValue(false), wakePublication: vi.fn() }
       })
     };
   }

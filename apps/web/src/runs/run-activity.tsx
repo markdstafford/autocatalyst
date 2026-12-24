@@ -1,6 +1,6 @@
 import { VerificationEvidence, verificationStepLabels, type ReadVerificationLog } from './verification-evidence.js';
 import { formatRunFailureReason } from './run-failure-reason.js';
-import { DraftCheckEvidence } from './draft-check-evidence.js';
+import { draftCiWait, DraftCheckEvidence, draftRepairUnavailable } from './draft-check-evidence.js';
 import { PrSystemActivity } from './pr-system-activity.js';
 import type { Run, Session } from '@autocatalyst/api-contract';
 import { CheckCircle2, ChevronRight, Circle, Hand, Loader2, MinusCircle, Square, XCircle } from 'lucide-react';
@@ -25,8 +25,8 @@ const markers = {
   refreshing: [Square, 'text-overlay', 'Refreshing']
 } as const satisfies Record<ActivityState, readonly [typeof Square, string, string]>;
 
-export function RunActivity({ run, activity, sessions, active, readLog }: {
-  run: Run; activity: ActivityFacts; sessions: SessionsFact; active: boolean; readLog?: ReadVerificationLog | undefined;
+export function RunActivity({ run, activity, sessions, active, readLog, draftInvalidated }: {
+  draftInvalidated?: boolean | undefined; run: Run; activity: ActivityFacts; sessions: SessionsFact; active: boolean; readLog?: ReadVerificationLog | undefined;
 }) {
   const { workflow, steps, buffer } = activity;
   const projection = projectActivity(run, steps.value, workflow.value);
@@ -69,7 +69,7 @@ export function RunActivity({ run, activity, sessions, active, readLog }: {
           <ul className="space-y-1">
             {group.rows.map(row => <AttemptRow key={row.key} row={row} now={now}
               current={row.attempt !== undefined && row.attempt === projection.current}
-              readLog={readLog} buffer={buffer} recordedSessions={placed.get(row.attempt?.id ?? '') ?? []}
+              draftInvalidated={draftInvalidated} readLog={readLog} buffer={buffer} recordedSessions={placed.get(row.attempt?.id ?? '') ?? []}
               sessionsStatus={sessions.status}
               open={disclosures.get(row.key) ?? row.state === 'running'}
               onToggle={open => setDisclosures(previous => new Map(previous).set(row.key, open))} />)}
@@ -80,14 +80,16 @@ export function RunActivity({ run, activity, sessions, active, readLog }: {
   );
 }
 
-function AttemptRow({ row, now, current, buffer, recordedSessions, sessionsStatus, open, onToggle, readLog }: {
+function AttemptRow({ row, now, current, buffer, recordedSessions, sessionsStatus, open, onToggle, readLog, draftInvalidated }: {
   row: ActivityRow; now: number; current: boolean; buffer: RunActivityBuffer;
   recordedSessions: readonly Session[]; sessionsStatus: SessionsFact['status'];
-  open: boolean; onToggle(open: boolean): void; readLog?: ReadVerificationLog | undefined;
+  draftInvalidated?: boolean | undefined; open: boolean; onToggle(open: boolean): void; readLog?: ReadVerificationLog | undefined;
 }) {
   const [Icon, color, label] = markers[row.state];
   const timeId = useId();
   const attempt = row.attempt;
+  const repairUnavailable = attempt?.draftReview ? draftRepairUnavailable(attempt) : false;
+  const ciWait = attempt?.draftReview && !repairUnavailable ? draftCiWait(attempt) : undefined;
   const muted = row.state === 'skipped' || row.state === 'unreached';
   const elapsed = current && attempt ? now - Date.parse(attempt.startedAt) : attempt?.durationMs;
   const lines = attempt ? buffer.forAttempt(attempt.id) : [];
@@ -142,7 +144,7 @@ function AttemptRow({ row, now, current, buffer, recordedSessions, sessionsStatu
           ) : null}
         </>
       ) : <div className={lineClass}>{header}</div>}
-      {attempt ? <div id={'verification-' + attempt.id}><VerificationEvidence step={attempt} readLog={readLog} /><PrSystemActivity step={attempt} /></div> : null}
+      {attempt ? <div id={'verification-' + attempt.id}><VerificationEvidence step={attempt} readLog={readLog} /><PrSystemActivity step={attempt} hideCiWait={!current || (!!attempt.draftReview && (draftInvalidated === true || !ciWait))} /></div> : null}
       {attempt?.candidateActivity ? <div className="ml-3 border-l border-border py-1 pl-3 text-sm">
         <p>{attempt.candidateActivity.attached ? 'Attached existing pull request' :
           attempt.candidateActivity.action === 'accept_candidate' ? 'Accepted reviewed candidate' : 'Resumed exact candidate'} · {attempt.candidateActivity.actorId}</p>
@@ -159,7 +161,8 @@ function AttemptRow({ row, now, current, buffer, recordedSessions, sessionsStatu
         {attempt.draftActivity.url ? <a className="underline" href={attempt.draftActivity.url} target="_blank" rel="noreferrer">Pull request</a> : null}
         <time dateTime={attempt.draftActivity.timestamp}>{new Date(attempt.draftActivity.timestamp).toLocaleString()}</time>
       </div> : null}
-      {attempt?.draftReview ? <DraftCheckEvidence review={attempt.draftReview} historical={!current} /> : null}
+      {attempt?.draftReview ? <DraftCheckEvidence review={attempt.draftReview} historical={!current}
+        invalidated={current && draftInvalidated === true} ciWait={ciWait} repairUnavailable={repairUnavailable} /> : null}
       {docsActivities(attempt).map(entry => (
         <p key={entry.key} className="ml-3 border-l border-border py-1 pl-3 text-subtext">{docsActivityCopy[entry.code]}</p>
       ))}

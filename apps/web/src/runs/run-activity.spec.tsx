@@ -167,3 +167,19 @@ it('does not encode catalog step or phase IDs in new renderer, projection or eve
     }
   }
 });
+
+it('keeps the timed-out trigger and failures on a historical review without a live wait', () => {
+  const headSha = 'a'.repeat(40);
+  const deadlineAt = at(1800);
+  const gate = { ...attempt('pr.human_review', 0, 0, 1), systemActivity: [{
+    kind: 'repair_trigger' as const, key: 'queued', timestamp: deadlineAt, headSha, code: 'repair_queued' as const, cause: 'ci_failure' as const,
+    ciSettleTimeout: { deadlineAt, checksStillPending: true as const },
+    checks: [{ kind: 'check_run' as const, id: 'tests', name: 'Tests', conclusion: 'failure' as const }]
+  }] };
+  const facts = activity({ pending: false, value: [gate, attempt('repair', 1, 1, null)] });
+  render(<RunActivity run={makeRun({ currentStep: 'repair' })} activity={facts} sessions={{ status: 'success', value: [] }} active />);
+  const note = screen.getByText(/Repair queued with known failures; some checks were still pending when the settle deadline expired/u);
+  expect(note.querySelector('time')?.dateTime).toBe(deadlineAt);
+  expect(screen.getByText('Tests · failure')).toBeTruthy();
+  expect(screen.queryByText(/CI repair is waiting for checks/u)).toBeNull();
+});

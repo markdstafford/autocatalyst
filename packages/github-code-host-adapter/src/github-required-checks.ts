@@ -123,6 +123,7 @@ interface CheckReadInput {
 interface CheckReadResult {
   failures: readonly RequiredCheckEvidence[];
   requiredPending: boolean;
+  repairPending?: boolean;
   draftChecks?: readonly DraftCheck[];
   lookups?: ReadonlyMap<string, ActionsCheckLookup>;
 }
@@ -160,7 +161,15 @@ export async function readGitHubRequiredChecks(input: CheckReadInput): Promise<C
 
 async function readPages(input: CheckReadInput, jobLookup: boolean): Promise<CheckReadResult> {
   const filter = input.checkNames && new Set(input.checkNames);
-  const included = (check: Check) => (input.allChecks || check.required) && (!filter || filter.has(check.name));
+  const expected = input.draftCheckNames && new Set(input.draftCheckNames);
+  const selectedName = (name: string) => (!filter || filter.has(name)) && (!expected || expected.has(name));
+  const included = (check: Check) => (input.allChecks || check.required) && selectedName(check.name);
+  const isPending = (check: Check) => check.value === 'PENDING' || check.value === 'EXPECTED';
+  const repairPending = (checks: readonly Check[]) => {
+    const reported = new Set(checks.map(check => check.name));
+    return checks.some(check => included(check) && isPending(check)) ||
+      input.draftCheckNames?.some(name => selectedName(name) && !reported.has(name)) === true;
+  };
   const draft = input.draftCheckNames !== undefined;
   const document = jobLookup ? jobLookupQuery : query;
   const checksQuery = draft ? document.replace(', $number: Int!', '').replaceAll(' isRequired(pullRequestNumber: $number)', '') : document;
@@ -183,6 +192,7 @@ async function readPages(input: CheckReadInput, jobLookup: boolean): Promise<Che
     const commit = object(object(object(response['data'])['repository'])['object']);
     if (commit['oid'] !== input.oid) throw new Error('ci_head_changed');
     if (commit['statusCheckRollup'] === null && page === 0) return { failures: [], requiredPending: false,
+      ...(input.allChecks ? { repairPending: repairPending([]) } : {}),
       ...(input.draftCheckNames ? { draftChecks: draftChecks(input.draftCheckNames, []) } : {}) };
     const contexts = object(object(commit['statusCheckRollup'])['contexts']);
     const total = contexts['totalCount'];
@@ -227,7 +237,8 @@ async function readPages(input: CheckReadInput, jobLookup: boolean): Promise<Che
         failures: selected,
         ...(input.draftCheckNames ? { draftChecks: draftChecks(input.draftCheckNames, [...effective.values()]) } : {}),
         ...(lookups.size > 0 ? { lookups } : {}),
-        requiredPending: [...effective.values()].some(check => check.required && (check.value === 'PENDING' || check.value === 'EXPECTED'))
+        ...(input.allChecks ? { repairPending: repairPending([...effective.values()]) } : {}),
+        requiredPending: [...effective.values()].some(check => check.required && isPending(check))
       };
     }
     if (info['hasNextPage'] !== true || nodes.length === 0 || seen.size >= count) throw new Error('ci_response_partial');

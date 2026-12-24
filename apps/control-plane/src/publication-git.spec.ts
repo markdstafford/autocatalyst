@@ -5,10 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
-import type { DraftReview, ExecutionContext, Principal, RunnerEvent, RunStep } from '@autocatalyst/api-contract';
+import { runSystemActivitySchema, type DraftReview, type ExecutionContext, type Principal, type RunnerEvent, type RunStep } from '@autocatalyst/api-contract';
 import { RunnerProtocolError, writeScratchStepResultFile, type Runner } from '@autocatalyst/execution';
 import { CodeHostError, DefaultControlPlaneService, DefaultOrchestrator, InMemoryRunEventBus, registerControlPlaneRoutes, renderSpecFreeze, RunDispatchQueue, applyRunDirective, createCodeHostRegistry,
-  type CodeHostPort, type PullRequestContent, createConvergenceEngine, createPinnedRunWorkflowResolver, createExecutionRunUnitOfWork, createPrActivityReader, startRunLifecycle, type ModelRoutingResolver, type RunRoleWorkInput } from '@autocatalyst/core';
+  type CodeHostPort, type RequiredCheckEvidence, type PullRequestContent, createConvergenceEngine, createPinnedRunWorkflowResolver, createExecutionRunUnitOfWork, createPrActivityReader, startRunLifecycle, type ModelRoutingResolver, type RunRoleWorkInput } from '@autocatalyst/core';
 import { asInternalSqliteDatabase, DrizzleConversationIngressRepository, DrizzleDocsStore, DrizzleRepairLaneRepository, DrizzleRepairRepository, createDrizzleDomainRepositories,
   createSqliteDatabase, migrateSqliteDatabase } from '@autocatalyst/persistence';
 import { createNativeVerification } from './native-verification.js';
@@ -64,7 +64,7 @@ describe('early draft publication', () => {
       let repos = createDrizzleDomainRepositories(database);
       let lanes = new DrizzleRepairLaneRepository(database);
       const owner = { kind: 'human' as const, tenantId: 'draft-tenant', id: 'maintainer' };
-      const policy = { requiredCheckNames: ['Tests'] };
+      const policy = { requiredCheckNames: variant === 'repair and promote' ? ['Tests', 'Lint'] : ['Tests'] };
       const project = await repos.projects.create({
         owner, tenant: owner.tenantId, displayName: 'Draft fixture', repoUrl: `file://${f.remote}`,
         hostRepository: { provider: 'github', owner: 'test', name: 'repo' }, workspaceRootOverride: null,
@@ -75,7 +75,7 @@ describe('early draft publication', () => {
         identity: 'draft', activeTopicId: null });
       const topic = await repos.topics.create({ conversationId: conversation.id, owner, tenant: owner.tenantId, title: 'Draft fixture', kind: 'main' });
       let time = Date.now();
-      const clock = () => new Date(time++).toISOString();
+      const clock = () => new Date(time).toISOString();
       const { branch } = f.input;
       const provisionedBase = (await f.gitPort.readTarget(f.input))!;
       if (variant === 'docs and promote') await mkdir(join(f.work, '..', 'scratch'));
@@ -90,6 +90,8 @@ describe('early draft publication', () => {
       let readyCalls = 0;
       let pushes = 0;
       let namedResult: 'missing' | 'failure' | 'success' = 'missing';
+      let optionalPending = false;
+      let diagnosticReads = 0;
       let holdObservation: Promise<void> | undefined;
       let readStarted: (() => void) | undefined;
       const facts = async () => ({
@@ -111,15 +113,21 @@ describe('early draft publication', () => {
         },
         findByBranch: async () => created ? facts() : null,
         read: facts,
-        observeCi: async () => {
+        observeCi: async ({ draftCheckNames, checkNames }) => {
           const barrier = holdObservation;
           holdObservation = undefined;
           const result = namedResult;
           const snapshot = await facts();
           if (barrier) { readStarted?.(); await barrier; }
-          return { facts: snapshot, draftChecks: [{ name: 'Tests',
-            state: result === 'failure' ? 'non_success' : result, outcomes: result === 'missing' ? [] : [result] }],
-            failures: result === 'failure' ? [{ kind: 'check_run', id: 'check-1', name: 'Tests', conclusion: 'failure' }] : [] };
+          return { facts: snapshot, ...(draftCheckNames ? { draftChecks: draftCheckNames.map(name => {
+            const value = name === 'Lint' && result !== 'success' ? 'missing' : result;
+            return { name, state: value === 'failure' ? 'non_success' : value, outcomes: value === 'missing' ? [] : [value] };
+          }) } : {}),
+            repairPending: draftCheckNames ? result !== 'success' &&
+              (optionalPending || checkNames?.includes('Lint') === true) : optionalPending,
+            failures: result === 'failure' && (!checkNames || checkNames.includes('Tests'))
+              ? [{ kind: 'check_run', id: snapshot.draft ? 'check-1' : 'published-check', name: 'Tests', conclusion: 'failure' }] : [],
+            collectJobDiagnostics: async () => { diagnosticReads++; return []; } };
         },
         update: async ({ content }) => { expect(providerDraft).toBe(true); providerContent = content; },
         ready: async () => {
@@ -276,6 +284,14 @@ describe('early draft publication', () => {
       await expect(approve(b)).rejects.toMatchObject({ details: { code: 'draft_review_changed' } });
 
       if (variant === 'docs and promote') {
+        namedResult = 'failure';
+        // A draft wait requires another effective result in the same selection.
+        // This fixture uses a pending shard of the configured Tests check.
+        optionalPending = true;
+        const anchor = time;
+        await host.detectMerges(scope.tenant, true);
+        expect(await lanes.active(scope.runId)).toBeNull();
+        expect((await gate())?.checkpointResult).toMatchObject({ ciRepairSettle: { waiting: true } });
         namedResult = 'success';
         const approved = await approve(b);
         expect(approved.run.currentStep).toBe('docs.update');
@@ -289,6 +305,15 @@ describe('early draft publication', () => {
         expect(await marker()).toBe(b);
         expect(await repos.pullRequests.findByRun(scope.runId)).toMatchObject({ id: draft.id, publicationStage: 'ready' });
         expect([createCalls, pushes, readyCalls]).toEqual([1, 2, 1]);
+        time = anchor + 30 * 60_000;
+        namedResult = 'failure';
+        await host.detectMerges(scope.tenant, true);
+        const entries = await lanes.activity((await repos.runs.findById(scope.runId))!, await repos.runSteps.listByRun(scope.runId));
+        expect(entries.map(row => row.entry)).toContainEqual(expect.objectContaining({
+          kind: 'repair_trigger', code: 'repair_queued', headSha: b, checks: [expect.objectContaining({ id: 'published-check' })],
+          ciSettleTimeout: { deadlineAt: new Date(time).toISOString(), checksStillPending: true }
+        }));
+        expect(diagnosticReads).toBe(1);
         return;
       }
 
@@ -345,6 +370,19 @@ describe('early draft publication', () => {
       await host.refreshRunPullRequest(scope);
       expect(await lanes.active(scope.runId)).toBeNull();
       expect((await review())?.ci).toMatchObject({ state: 'failed', checkedSha: b });
+      const anchor = time;
+      expect((await gate())?.checkpointResult).not.toHaveProperty('ciRepairSettle');
+      await host.detectMerges(scope.tenant, true);
+      expect(await lanes.active(scope.runId)).toBeNull();
+      expect(diagnosticReads).toBe(0);
+      expect((await gate())?.checkpointResult).toMatchObject({ ciRepairSettle: {
+        headSha: b, waiting: true, deadlineAt: new Date(anchor + 30 * 60_000).toISOString()
+      } });
+      restart();
+      time = anchor + 30 * 60_000 - 1;
+      await host.detectMerges(scope.tenant, true);
+      expect(await lanes.active(scope.runId)).toBeNull();
+      time++;
       const staleStarted = new Promise<void>(resolve => { readStarted = resolve; });
       let releaseStale!: () => void;
       holdObservation = new Promise<void>(resolve => { releaseStale = resolve; });
@@ -369,6 +407,9 @@ describe('early draft publication', () => {
       expect(await marker()).toBeNull();
       const sqlite = asInternalSqliteDatabase(database).client;
       expect(sqlite.prepare('SELECT count(*) FROM repair_pr_observations WHERE ci_lifetime_ordinal IS NOT NULL').pluck().get()).toBe(1);
+      const recorded = JSON.parse(sqlite.prepare('SELECT evidence_json FROM repair_pr_observations').pluck().get() as string);
+      expect(recorded.ciSettleTimeout).toEqual({ deadlineAt: new Date(time).toISOString(), checksStillPending: true });
+      expect(diagnosticReads).toBe(1);
 
       restart();
       namedResult = 'success';
@@ -1009,7 +1050,8 @@ describe('shared repair workflow', () => {
     'last candidate dirty reviewer', 'last candidate rounds skip', 'last candidate queued restart',
     'last candidate target drift', 'last candidate CI reapproval', 'last candidate inherited commit',
     'last candidate evidence success', 'last candidate evidence timeout', 'last candidate evidence failure',
-    'last candidate evidence cancel', 'last candidate evidence restart', 'last candidate evidence stale epoch'] as const)('%s', scenario => fixture(async f => {
+    'last candidate evidence cancel', 'last candidate evidence restart', 'last candidate evidence stale epoch',
+    'settle aggregate', 'settle expired rerun', 'settle stale diagnostics', 'settle conflict', 'settle new head'] as const)('%s', scenario => fixture(async f => {
     const dbPath = join(f.root, 'repair.sqlite');
     const database = createSqliteDatabase({ path: dbPath });
     const otherDatabase = scenario === 'independent admissions' || scenario === 'queued restart' || scenario === 'last candidate queued restart'
@@ -1047,8 +1089,9 @@ describe('shared repair workflow', () => {
         allowUnsandboxedHostVerification: true });
       const conversation = await repos.conversations.create({ projectId: project.id, owner, tenant: owner.tenantId, identity: 'repair', activeTopicId: null });
       const topic = await repos.topics.create({ conversationId: conversation.id, owner, tenant: owner.tenantId, title: 'Repair fixture', kind: 'main' });
+      const settleTest = scenario.startsWith('settle ');
       let time = Date.now();
-      const clock = () => new Date(time++).toISOString();
+      const clock = () => new Date(settleTest ? time : time++).toISOString();
       let state = await startRunLifecycle({ runs: repos.runs, run: { topicId: topic.id, owner, tenant: owner.tenantId, workKind: 'chore' }, clock });
       const scope = { runId: state.run.id, tenant: owner.tenantId };
       const branch = f.input.branch;
@@ -1080,6 +1123,11 @@ describe('shared repair workflow', () => {
       let published: string | undefined;
       let targetConflict: string | undefined;
       let observedFailures = false;
+      let repairPending: boolean | undefined = false;
+      let settleChecks: RequiredCheckEvidence[] | null = [];
+      let reportedRepairHead: string | undefined;
+      let diagnosticsBarrier: Promise<void> | undefined;
+      let diagnosticsStarted: (() => void) | undefined;
       let diagnosticReads = 0;
       const diagnostic = { status: 'available', checkId: 'tests', jobId: '44', workflowRunId: '33', runAttempt: 1,
         source: 'failure_block', text: 'AssertionError: fixture failure', truncated: false } as const;
@@ -1121,13 +1169,26 @@ describe('shared repair workflow', () => {
       }
       const readRemote = () => f.gitPort.readSource(f.input);
       const facts = async () => ({ number: 42, provider: 'github', state: prClosed ? 'closed' as const : 'open' as const, branch, url,
-        headRepository: 'test/repo', baseBranch: 'main', headSha: lagging ? published : await readRemote() ?? undefined,
+        headRepository: 'test/repo', baseBranch: 'main', headSha: reportedRepairHead ?? (lagging ? published : await readRemote() ?? undefined),
         ...(targetConflict ? { conflictingTargetSha: targetConflict } : {}) });
       const codeHosts = createCodeHostRegistry([{ provider: 'github', create: () => ({
         create: async () => { throw new Error('Must update existing PR'); }, read: facts, findByBranch: async () => null,
         observeCi: async input => {
           expect(input.allChecks).toBe(true);
-          return { facts: await facts(), failures: observedFailures ? [{ kind: 'check_run', id: 'tests', name: 'Tests', conclusion: 'failure' }] : [],
+          if (settleTest) {
+            const checks = settleChecks;
+            const pending = repairPending;
+            const barrier = diagnosticsBarrier;
+            return { facts: await facts(), failures: checks, ...(pending !== undefined ? { repairPending: pending } : {}),
+              collectJobDiagnostics: async () => {
+                diagnosticReads++;
+                diagnosticsStarted?.();
+                await barrier;
+                return checks?.map(check => ({ ...diagnostic, checkId: check.id })) ?? [];
+              } };
+          }
+          return { facts: await facts(), repairPending: repairPending ?? false,
+            failures: observedFailures ? [{ kind: 'check_run', id: 'tests', name: 'Tests', conclusion: 'failure' }] : [],
             ...(['queued restart', 'disabled then human', 'legacy lifetime carryover'].includes(scenario) ? {
               collectJobDiagnostics: async () => { diagnosticReads++; return [diagnostic]; }
             } : {}) };
@@ -1297,10 +1358,12 @@ describe('shared repair workflow', () => {
         }
         throw new Error('raw Git failure not suitable for storage');
       };
+      const events = new InMemoryRunEventBus();
+      const appended = vi.spyOn(events, 'append');
       const createOrchestrator = (ciLimit: number, cap = brokenReview && !inheritedCandidate ? 1 : 2, store = lanes) => new DefaultOrchestrator({
         runs: repos.runs, runSteps: repos.runSteps, runWorkspaceMetadata: repos.runWorkspaceMetadata,
         conversationIngress: new DrizzleConversationIngressRepository(database),
-        events: new InMemoryRunEventBus(), dispatchQueue: new RunDispatchQueue({ maxConcurrent: 1 }), clock,
+        events, dispatchQueue: new RunDispatchQueue({ maxConcurrent: 1 }), clock,
         resolveWorkspaceContext: async () => ({ workspaceRepoRoot: f.work, workspaceHandle: branch }),
         verification: { prepare: async () => undefined, executor: {
           platform: 'darwin', readLog: async () => null,
@@ -1400,6 +1463,144 @@ describe('shared repair workflow', () => {
         expect(await lanes.active(scope.runId)).toBeNull();
         expect(sql.prepare('SELECT count(*) FROM repair_pr_observations').pluck().get()).toBe(0);
       }
+      if (settleTest) {
+        const fast = { kind: 'check_run', id: 'fast', name: 'Tests', conclusion: 'failure' } as const;
+        const slow = { ...fast, id: 'slow', name: 'Lint' };
+        const readActivity = async () => {
+          const run = (await repos.runs.findById(scope.runId))!;
+          const activity = createPrActivityReader({ repairs: new DrizzleRepairRepository(database), laneActivity: lanes.activity.bind(lanes),
+            pullRequests: repos.pullRequests, coverage: async () => 'ticker_disabled' });
+          return (await activity(run, await repos.runSteps.listByRun(run.id))).flatMap(step => step.systemActivity ?? []);
+        };
+        const noRepair = async () => {
+          expect(await lanes.active(scope.runId)).toBeNull();
+          expect(sql.prepare('SELECT count(*) FROM repair_pr_observations').pluck().get()).toBe(0);
+        };
+        settleChecks = [fast];
+        repairPending = true;
+        const anchor = time;
+        const deadlineAt = new Date(anchor + 30 * 60_000).toISOString();
+        const waiting = { kind: 'repair_ci_settling', headSha: head, deadlineAt };
+        await orchestrator.refreshRunPullRequest(scope);
+        expect(await readActivity()).not.toContainEqual(expect.objectContaining(waiting));
+        await orchestrator.detectMerges(scope.tenant, true);
+        await noRepair();
+        expect(diagnosticReads).toBe(0);
+        expect((await readActivity()).filter(entry => entry.kind === 'repair_ci_settling'))
+          .toEqual([expect.objectContaining(waiting)]);
+
+        expect(appended).toHaveBeenCalledTimes(1);
+        await orchestrator.detectMerges(scope.tenant, true);
+        expect(appended).toHaveBeenCalledTimes(1);
+        if (scenario === 'settle new head') {
+          const next = 'e'.repeat(40);
+          reportedRepairHead = next;
+          time = anchor + 30 * 60_000;
+          await orchestrator.detectMerges(scope.tenant, true);
+          expect(await readActivity()).toContainEqual(expect.objectContaining({ kind: 'repair_observation_health', status: 'external_head' }));
+          expect(await readActivity()).not.toContainEqual(expect.objectContaining(waiting));
+          await noRepair();
+          // Simulate the host's transactional provenance update for the new head.
+          sql.prepare('UPDATE pull_requests SET autocatalyst_head_sha=? WHERE id=?').run(next, prId);
+          await orchestrator.detectMerges(scope.tenant, true);
+          await noRepair();
+          expect(await readActivity()).toContainEqual(expect.objectContaining({
+            kind: 'repair_ci_settling', headSha: next, deadlineAt: new Date(time + 30 * 60_000).toISOString()
+          }));
+          expect(diagnosticReads).toBe(0);
+          return;
+        }
+
+        let expected: RequiredCheckEvidence[] = [fast, slow];
+        if (scenario === 'settle expired rerun') {
+          // Unreadable evidence before the deadline removes the live entry but keeps the anchor.
+          settleChecks = null;
+          repairPending = undefined;
+          await orchestrator.detectMerges(scope.tenant, true);
+          expect(await readActivity()).toContainEqual(expect.objectContaining({ kind: 'repair_observation_health', status: 'unavailable' }));
+          expect(await readActivity()).not.toContainEqual(expect.objectContaining(waiting));
+          await noRepair();
+          time = anchor + 30 * 60_000 - 1;
+          orchestrator = createOrchestrator(1);
+          await repos.projects.update(scope.tenant, project.id, { repairCheckNames: ['Tests', 'Lint'] });
+          settleChecks = [fast];
+          repairPending = true;
+          await orchestrator.detectMerges(scope.tenant, true);
+          expect(await readActivity()).toContainEqual(expect.objectContaining(waiting));
+          await noRepair();
+          time++;
+          settleChecks = [];
+          await orchestrator.detectMerges(scope.tenant, true);
+          await noRepair();
+          expect(await readActivity()).not.toContainEqual(expect.objectContaining(waiting));
+          settleChecks = [slow];
+          repairPending = undefined;
+          await orchestrator.detectMerges(scope.tenant, true);
+          await noRepair();
+          expect(diagnosticReads).toBe(0);
+          repairPending = true;
+          expected = [slow];
+        } else if (scenario === 'settle stale diagnostics') {
+          repairPending = false;
+          let release!: () => void;
+          diagnosticsBarrier = new Promise(resolve => { release = resolve; });
+          const entered = new Promise<void>(resolve => { diagnosticsStarted = resolve; });
+          const stale = orchestrator.detectMerges(scope.tenant, true);
+          await entered;
+          try {
+            settleChecks = [slow];
+            repairPending = true;
+            await orchestrator.detectMerges(scope.tenant, true);
+            expect(await readActivity()).toContainEqual(expect.objectContaining(waiting));
+          } finally { release(); }
+          await stale;
+          await noRepair();
+          expect(diagnosticReads).toBe(1);
+          expected = [slow];
+          repairPending = false;
+        } else if (scenario === 'settle conflict') {
+          targetConflict = 'd'.repeat(40);
+          settleChecks = null;
+          repairPending = undefined;
+          await orchestrator.detectMerges(scope.tenant, true);
+          expect(diagnosticReads).toBe(0);
+          expect(await readActivity()).not.toContainEqual(expect.objectContaining(waiting));
+          expect(await readActivity()).toContainEqual(expect.objectContaining({
+            kind: 'repair_trigger', cause: 'pr_conflict', code: 'repair_queued', targetSha: targetConflict
+          }));
+          return;
+        } else {
+          time = anchor + 30 * 60_000;
+          settleChecks = expected;
+          repairPending = false;
+        }
+        await orchestrator.detectMerges(scope.tenant, true);
+        await orchestrator.detectMerges(scope.tenant, true);
+        expect(sql.prepare('SELECT ci_lifetime_ordinal FROM repair_pr_observations').pluck().all()).toEqual([1]);
+        const lane = await lanes.active(scope.runId);
+        expect(lane?.evidence.cause).toMatchObject({
+          checks: expected, diagnostics: expected.map(check => expect.objectContaining({ checkId: check.id, text: diagnostic.text }))
+        });
+        expect(diagnosticReads).toBe(scenario === 'settle stale diagnostics' ? 2 : 1);
+        expect(await readActivity()).not.toContainEqual(expect.objectContaining(waiting));
+        const trigger = (await readActivity()).find(entry => entry.kind === 'repair_trigger');
+        expect(runSystemActivitySchema.parse(trigger)).toMatchObject({ cause: 'ci_failure', headSha: head, checks: expected, code: 'repair_queued' });
+        if (scenario === 'settle expired rerun') expect(trigger).toHaveProperty('ciSettleTimeout', { deadlineAt, checksStillPending: true });
+        else expect(trigger).not.toHaveProperty('ciSettleTimeout');
+        expect(JSON.stringify(trigger)).not.toContain(diagnostic.text);
+        const unused = async (): Promise<never> => { throw new Error('Unused'); };
+        const service = new DefaultControlPlaneService({ ...repos, orchestrator, events: new InMemoryRunEventBus(),
+          policy: { authorize: async () => ({ allowed: true }) },
+          feedbackLifecycle: { feedback: repos.feedback, clock, ids: () => 'unused' },
+          workspaceFilesystem: { readFile: unused, writeFile: unused },
+          issueReferenceIntakeResolver: { lookup: unused, resolve: unused },
+          prActivity: createPrActivityReader({ repairs: new DrizzleRepairRepository(database), laneActivity: lanes.activity.bind(lanes),
+            pullRequests: repos.pullRequests, coverage: async () => 'ticker_disabled' })
+        });
+        const steps = await service.listRunSteps({ ...scope, principal: owner });
+        expect(JSON.stringify(steps)).not.toMatch(/ciRepairSettle|publishedCiGeneration|AssertionError: fixture failure/u);
+        return;
+      }
       if (conflict) {
         if (testConflict) {
           await writeFile(join(f.target, 'merge.test.ts'), 'expect(count).toBe(2)\n');
@@ -1414,10 +1615,11 @@ describe('shared repair workflow', () => {
       if (human) {
         if (scenario === 'disabled then human') {
           observedFailures = true;
+          repairPending = true;
           await orchestrator.detectMerges(scope.tenant,true);
           await orchestrator.detectMerges(scope.tenant,true);
           expect(sql.prepare('SELECT decision FROM repair_pr_observations').pluck().all()).toEqual(['repair_disabled']);
-          expect(diagnosticReads).toBeGreaterThan(0);
+          expect(diagnosticReads).toBe(0);
           expect(sql.prepare('SELECT evidence_json FROM repair_pr_observations').pluck().get()).not.toContain(diagnostic.text);
           expect(await lanes.active(scope.runId)).toBeNull();
         }
@@ -1813,11 +2015,12 @@ describe('shared repair workflow', () => {
         }
       }
       if (scenario === 'legacy lifetime carryover') {
+        repairPending = true;
         await orchestrator.detectMerges(scope.tenant,true);
         expect(sql.prepare('SELECT decision, ci_lifetime_ordinal FROM repair_pr_observations ORDER BY observed_at').all()).toEqual([
           { decision: 'repair_queued', ci_lifetime_ordinal: 2 }, { decision: 'repair_budget_exhausted', ci_lifetime_ordinal: null }
         ]);
-        expect(diagnosticReads).toBe(2);
+        expect(diagnosticReads).toBe(1);
         expect(sql.prepare('SELECT count(*) FROM repair_lanes').pluck().get()).toBe(1);
         expect(JSON.stringify(sql.prepare('SELECT evidence_json FROM repair_pr_observations').all())).not.toContain(diagnostic.text);
         expect(await lanes.active(scope.runId)).toBeNull();

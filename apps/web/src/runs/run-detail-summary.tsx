@@ -9,8 +9,8 @@
  * others. The step and failure facts come straight from the selected run, which the list
  * already loaded. Time and tokens use the recorded sessions; Cost uses the API subtotal.
  */
-import { DraftCheckEvidence } from './draft-check-evidence.js';
-import type { DraftReview, PrCiCoverage, Run } from '@autocatalyst/api-contract';
+import { draftCiWait, DraftCheckEvidence, draftRepairUnavailable } from './draft-check-evidence.js';
+import type { Run, RunStep } from '@autocatalyst/api-contract';
 import { LoaderCircle } from 'lucide-react';
 import type { ReactNode } from 'react';
 
@@ -28,12 +28,11 @@ export interface RunDetailSummaryProps {
   readonly pullRequestCheck?: PullRequestCheck;
   readonly onCheckPullRequest?: () => void;
   readonly sessions: SessionsFact;
-  readonly draftReview?: DraftReview;
-  readonly draftCoverage?: PrCiCoverage | undefined;
+  readonly draftGate?: RunStep;
 }
 
 export function RunDetailSummary({
-  run, pullRequest, pullRequestCheck = {}, onCheckPullRequest, sessions, draftReview, draftCoverage
+  run, pullRequest, pullRequestCheck = {}, onCheckPullRequest, sessions, draftGate
 }: RunDetailSummaryProps): ReactNode {
   const failureReason = run.status === 'failed' ? formatRunFailureReason(run.failureReason) : undefined;
   return (
@@ -54,7 +53,8 @@ export function RunDetailSummary({
       ) : null}
       <DescriptionItem label="Pull request">
         {renderPullRequest(pullRequest, pullRequestCheck, onCheckPullRequest)}
-        {draftReview ? <DraftCheckEvidence review={draftReview} coverage={draftCoverage} invalidated={!!pullRequestCheck.error || pullRequestCheck.pending === true} /> : null}
+        {draftGate?.draftReview ? <DraftCheckEvidence review={draftGate.draftReview} coverage={draftGate.prCiCoverage} ciWait={draftCiWait(draftGate)}
+          repairUnavailable={draftRepairUnavailable(draftGate)} invalidated={!!pullRequestCheck.error || pullRequestCheck.pending === true} /> : null}
       </DescriptionItem>
       <DescriptionItem label="Time">{renderTime(sessions)}</DescriptionItem>
       <DescriptionItem label="Tokens">{renderTokens(sessions)}</DescriptionItem>

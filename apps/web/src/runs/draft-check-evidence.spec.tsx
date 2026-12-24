@@ -33,3 +33,23 @@ it('distinguishes a filter exclusion, spent budget and unauthorized watching', (
   rerender(<DraftCheckEvidence review={{ ...review, ci: { ...ci, repair: 'not_requested' } }} />);
   expect(screen.getByText(/authorized operator/u)).toBeTruthy();
 });
+
+it('does not substitute wait guidance for unavailable, mismatched, specific, or historical evidence', () => {
+  const ciWait = { kind: 'repair_ci_settling' as const, key: 'wait', headSha: sha,
+    timestamp: review.ci!.observedAt, deadlineAt: '2026-12-12T00:30:00.000Z' };
+  const failed: DraftReview = { ...review, ci: { ...review.ci!, state: 'failed', repair: 'not_requested' } };
+  const { rerender } = render(<DraftCheckEvidence review={failed} ciWait={{ ...ciWait, headSha: replacement }} />);
+  expect(screen.getByText(/authorized operator/u)).toBeTruthy();
+  rerender(<DraftCheckEvidence review={failed} ciWait={ciWait} invalidated />);
+  expect(screen.getByText(/Restore read access/u)).toBeTruthy();
+  expect(screen.queryByText(/Automatic repair is waiting/u)).toBeNull();
+  rerender(<DraftCheckEvidence review={failed} ciWait={ciWait} repairUnavailable />);
+  expect(screen.getByText(/Required checks did not pass/u)).toBeTruthy();
+  expect(screen.getByText(/Restore read access/u)).toBeTruthy();
+  expect(screen.queryByText(/Automatic repair is waiting/u)).toBeNull();
+  rerender(<DraftCheckEvidence review={{ ...failed, ci: { ...failed.ci!, repair: 'disabled' } }} ciWait={ciWait} />);
+  expect(screen.getByText(/Automatic repair is off/u)).toBeTruthy();
+  rerender(<DraftCheckEvidence review={failed} ciWait={ciWait} historical coverage="ticker_disabled" />);
+  expect(screen.getByText(/Historical CI · Required checks did not pass/u)).toBeTruthy();
+  expect(screen.queryByText(/Automatic repair is waiting|request batch reconciliation|watching is off/u)).toBeNull();
+});

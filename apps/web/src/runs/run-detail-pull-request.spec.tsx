@@ -1,6 +1,6 @@
 import type { PullRequestCheckFailureReason, Run, RunStep } from '@autocatalyst/api-contract';
 import { ControlPlaneClientError } from '@autocatalyst/sdk';
-import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { act, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { expect, it, vi } from 'vitest';
@@ -340,4 +340,41 @@ it('does not automatically check a PR opened by this selection’s approval befo
   });
   await waitFor(() => expect(result.current.checkPullRequest).toBeDefined());
   expect(scripted.check).not.toHaveBeenCalled();
+});
+
+it('explains the same draft wait in Summary and Activity without suggesting batch reconciliation', async () => {
+  const draftRun: Run = { ...review, currentStep: 'implementation.human_review', waitingOn: 'human' };
+  const headSha = 'a'.repeat(40);
+  const deadlineAt = '2026-01-01T00:30:00.000Z';
+  const pr = makePullRequest({ publicationStage: 'draft', draft: { headSha, base: 'main', repository: 'test/repo' } });
+  const gate: RunStep = {
+    id: 'draft-gate', runId: draftRun.id, step: draftRun.currentStep, phase: 'implementation', role: 'human',
+    startedAt: draftRun.createdAt, endedAt: null, durationMs: null, occurrence: { index: 1, attempt: 1 },
+    checkpointResult: null, prCiCoverage: 'ticker_disabled',
+    draftReview: {
+      candidateSha: headSha, targetSha: 'b'.repeat(40), generation: 'guide', verificationStepId: 'verify', pullRequestId: pr.id,
+      requiredCheckNames: ['Tests', 'Lint'], ci: {
+        checkedSha: headSha, observedAt: draftRun.createdAt, generation: 1, state: 'failed', repair: 'not_requested',
+        checks: [{ name: 'Tests', state: 'non_success', outcomes: ['failure'] }, { name: 'Lint', state: 'missing', outcomes: [] }]
+      }
+    },
+    systemActivity: [{ kind: 'repair_ci_settling', key: 'waiting', headSha, timestamp: draftRun.createdAt, deadlineAt }]
+  };
+  const scripted = setup(draftRun, pr);
+  scripted.setSteps([gate]);
+  const user = userEvent.setup();
+  renderPane(draftRun, scripted);
+  const guidance = /Automatic repair is waiting for checks to finish/u;
+  const summary = within(screen.getByTestId('pane-summary'));
+  const summaryWait = await summary.findByText(guidance);
+  expect(summaryWait.querySelector('time')?.dateTime).toBe(deadlineAt);
+  expect(summary.getByText(/Required checks did not pass/u)).toBeTruthy();
+  expect(summary.getByText(/Periodic CI watching is off/u)).toBeTruthy();
+  expect(summary.queryByText(/request batch reconciliation/u)).toBeNull();
+  await user.click(screen.getByRole('tab', { name: 'Activity' }));
+  const activePane = screen.getByRole('tabpanel');
+  expect(within(activePane).getByText(guidance).querySelector('time')?.dateTime).toBe(deadlineAt);
+  expect(within(activePane).getByText(/CI repair is waiting for checks on aaaaaaaaaaaa/u)).toBeTruthy();
+  expect(within(activePane).getByText(/Required checks did not pass/u)).toBeTruthy();
+  expect(within(activePane).queryByText(/request batch reconciliation/u)).toBeNull();
 });
