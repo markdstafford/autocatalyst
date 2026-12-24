@@ -9,22 +9,23 @@ specced_by: autocatalyst
 
 ## Parent feature
 
-[Merge the target branch and verify before human review](feature-merge-the-target-branch-and-verify-before-human-review.md) runs declared checks on an exact integrated candidate before review or publication. This enhancement changes native execution in that feature and its use by the [repair workflow](feature-repair-workflow.md) and [build guidance pauses](enhancement-builder-loopback-and-pause-verification.md).
+[Merge the target branch and verify before human review](feature-merge-the-target-branch-and-verify-before-human-review.md) runs declared commands on the integrated candidate before review or publication. This enhancement changes native execution in that feature and its use by the [repair workflow](feature-repair-workflow.md) and [build guidance pauses](enhancement-builder-loopback-and-pause-verification.md).
 
 ## What
 
-Serialize native verification on a host across services running under the same OS account. Show other runs what they are waiting for without charging the wait to a command. Rerun each eligible failed check command once on the same commit before starting AI repair. Keep the first result even when the rerun passes. A timeout without a reliably named test failure stops without repair; at a stopped verification gate, **Resume** can verify the same eligible commit. Keep existing publication target handling and the direct repair path for proven non-timeout setup failures, tracked changes, output-cap stops and signal deaths.
+Each Autocatalyst project limits how many of its native verifications run at once on a machine. The default is one. Runs at the limit wait without using a dispatch slot or starting a command timer. Rerun each eligible failed check command once on the same commit, and keep the output of both attempts. Any setup or check timeout stops verification, preserves the output collected so far, and starts no AI repair. At a stopped verification gate, **Resume** can verify again without an AI edit, subject to the usual integration and workspace checks.
 
 ## Why
 
-Across 19 runs in the issue sample, host load caused six failed passes, five of which timed out. Five more passes failed on flaky tests. Seven runs made no repair edits after load or flaky failures but spent about 85 million input tokens and 2.4 hours trying. The goal is to avoid those repairs without letting a successful rerun hide the first failure.
+Across 19 runs in the issue sample, host load caused six failed passes, five of which timed out. Five further passes failed on flaky tests. Seven runs made no repair edits after load or flaky failures but spent about 85 million input tokens and 2.4 hours trying. The goal is to avoid those repairs while keeping the first failure visible and leaving codebases unchanged for Autocatalyst, as required by [ADR-035](../adrs/adr-035-codebases-do-not-know-about-autocatalyst.md).
 
 ## User stories
 
-- A run operator can see which run holds the host and cancel a wait without stopping the holder.
-- A reviewer can see each failed check alongside its rerun, including when publication reuses a passing result.
-- A run operator can inspect partial timeout output and recheck the same eligible commit without asking a model to edit it.
-- A host operator can identify an unsafe hold and clear it only after proving the previous verification stopped.
+- A project operator can set its native verification limit without changing the codebase or other projects' capacity.
+- A run operator can see which runs in the project are verifying and cancel a wait without stopping them.
+- A reviewer can see both attempts at a failed command, even if the second passed.
+- A run operator can inspect a timeout's partial output and verify again without asking a model to edit the candidate.
+- A host operator can identify a place that needs inspection and clear it only after proving the prior verification stopped.
 
 ## Design changes
 
@@ -32,18 +33,22 @@ Across 19 runs in the issue sample, host load caused six failed passes, five of 
 
 ```mermaid
 flowchart TD
-    A[Open run Activity] --> B{Native verification status}
-    B -->|Waiting| C[See holder or inspection notice; optionally cancel]
-    B -->|Eligible check failure| D[See the initial result and that check's rerun]
-    D -->|Passes| E[Continue to the next check]
-    D -->|Confirmed failure| F[See both results; existing repair policy applies]
-    B -->|Direct repair failure| G[See failed phase; existing repair policy applies]
-    B -->|Inconclusive stop at gate| H[Inspect evidence and choose Resume]
+    A[Open run Activity] --> B{Native verification}
+    B -->|Project at limit| C[Waiting to verify: show visible holders and any inspection notice]
+    C -->|Place available and custody proved| D[Run the recorded candidate]
+    B -->|Place available| D
+    D -->|Eligible check exits nonzero| E[Rerun the same check once]
+    E -->|Passes| F[Continue; retain both attempts]
+    E -->|Fails again| G[Show both results; existing repair policy applies]
+    D -->|A phase times out| H[Timed out: keep partial output; no repair]
+    E -->|A phase times out| H
+    H -->|Verification gate| I[Resume without an AI edit]
+    H -->|Build pause| J[Show result with the pending question]
 ```
 
-- **Activity:** Show **Waiting for host verification**, when the wait began, and a holder link if the viewer may read the holding run. Otherwise show **Another run holds host verification**. For an uncertain or overdue holder, show **Host inspection required** and link to the host procedure. Keep **Cancel run** available while waiting.
-- **Verification evidence:** For each affected command, keep the first failed check visible with separate **Initial check** and **Rerun** output links and a rerun setup row when present. Label interrupted phases **Interrupted**, not **Failed** or **Canceled**. Show **Passed after rerun** on a successful occurrence that needed any rerun and **Reused pass after rerun** on reuse, with a link to the original. A passing rerun does not prove flakiness; log expiry does not remove the summary or available tail.
-- **Timeout and Resume:** Show **Timed out — no named test failure** and **Partial output**. Explain that **Resume** rechecks the same commit when eligible and uses existing branch-preserving integration if the placement needs a newer target. Show the route actually taken. A diagnostic build pause still opens the pending guidance question and has no verification Resume action. If an unnamed timeout repeats, inspect the output and reproduce the check outside the repair loop. Correct host or runner problems before trying again; route a candidate defect through a human-owned change or an existing authorized revision path. Do not bypass verification or edit a pinned branch out of band.
+- **Waiting to verify:** Show when the wait began and link to the holding runs the viewer can open. If none are visible, still show that the project has no available place. Show when someone needs to inspect the machine and link to the host procedure. Keep **Cancel run** available.
+- **Command evidence:** Show attempt numbers and separate output links for each phase and attempt. Mark a phase interrupted by service stop **Interrupted**, and a timeout **Timed out**. Show **Passed after rerun** only on a successful original occurrence with a check that passed on a later attempt. A reused pass keeps its existing label and link to the original evidence. Log expiry does not remove the summary or available tail.
+- **Timeout and Resume:** Keep the timed-out phase and its partial output visible, including both attempts if the second timed out. At a gate, explain how to use **Resume** without an edit and show the candidate that is actually verified. A build pause attaches the result to its guidance question. If the timeout recurs, inspect the output and address the host or codebase problem through an existing authorized path rather than repeatedly resuming or bypassing verification.
 
 ## Technical changes
 
@@ -51,10 +56,11 @@ flowchart TD
 
 *(Populated during tech specs stage.)*
 
-- `apps/control-plane/src/{server,verification-deployment,native-verification,verification-host-files,verification-lease,publication-git}.ts` — native admission, host process custody and existing checkout and publication guards. Add a host lease module alongside `verification-lease.ts`.
-- `packages/core/src/{orchestrator,run-verification,build-pause-verification,run-recovery,control-plane-service,repair-prompt-evidence,routes}.ts` and `packages/persistence/src/repair-lane-repository.ts` — park and restore occurrences, validate evidence and settle repair or Resume.
-- `packages/api-contract/src/{verification-activity,convergence,openapi}.ts`, `packages/sdk/src/client.ts`, and `apps/web/src/runs/` — wait and phase evidence, attempt-specific logs, and Activity and gate rendering.
-- `context-agent/wiki/{project-verification,code-map}.md` and `context-agent/decisions/` — record cutover, hold clearance, lock ordering and occurrence custody. Human-owned wording below requires approval before build.
+- `packages/api-contract/src/project.ts`, `packages/core/src/{project,domain-repositories,routes}.ts`, and `packages/persistence/src/{schema,domain-repositories}.ts` with a Drizzle migration — store and validate the limit and expose it through existing project routes.
+- `apps/control-plane/src/{server,verification-deployment,native-verification,verification-host-files,verification-lease,publication-git}.ts` — wire project-place admission and process custody to the native executor while keeping checkout and publication guards. Add the place implementation alongside `verification-lease.ts`.
+- `packages/core/src/{orchestrator,run-verification,build-pause-verification,run-recovery,control-plane-service,repair-prompt-evidence}.ts` and `packages/persistence/src/repair-lane-repository.ts` — park and restore occurrences, settle verification, match attempt evidence and Resume without an edit.
+- `packages/api-contract/src/{verification-activity,convergence,openapi}.ts`, `packages/sdk/src/client.ts`, and `apps/web/src/runs/` — expose waiting and attempt evidence, select logs and render results.
+- `context-agent/wiki/{project-verification,code-map}.md` and `context-agent/decisions/` — document host operation and durable implementation decisions. Copy the approved wording below into the five listed concept files. Leave ADR-035, its index row and rule 7 in `AGENTS.md` unchanged.
 
 ### Changes
 
@@ -62,41 +68,45 @@ flowchart TD
 
 #### Baseline and scope
 
-Confirmed against `6ba2866` and the authoring checkout. `native-verification.ts` takes `autocatalyst-verification-active` in the run's Git admin directory. Contention returns `blocked` with a hold, without waiting. `publication-git.ts` reads that lease to detect checkout use. `verification-lease.ts` retains a live owner or group, an unreadable record or an inspection-required record. The native owner lacks a start token; the VM launcher records one. A native command group can outlive the control plane and its in-process timeout. `runPhase` streams output and keeps the tail with `termination: timeout`; after successful cleanup the verification slot currently treats timeout as a failure eligible for repair.
+Confirmed against `6ba2866` and the authoring checkout. `native-verification.ts` takes `autocatalyst-verification-active` in the run's Git admin directory; a held lease returns `blocked` with a hold, without waiting. `publication-git.ts` uses the same lease to detect checkout use. `verification-lease.ts` retains a live owner or group, an unreadable record, or an inspection-required record. Native owners lack a start token; the VM launcher records one. A native command group can outlive a service crash and its in-process timer. `runPhase` streams output, keeps the tail and records `termination: timeout`; today a cleaned-up timeout is treated as a failure eligible for a handoff.
 
-`verifyBuildPause` settles an interrupted executing journal as `verification_interrupted`. The dispatcher holds a slot across the dispatched call and defaults to two slots. Build-pause `safePhases` accepts one row per phase and command index; the log route selects by that pair. The strict phase wire schema currently lacks `namedFailure` and `interrupted`. Ordinary implementation and PR verification use the recorded integration receipt, not the live target tip, at launch. Publication already handles movement through its existing refresh path. Exact-reviewed candidates and repair last-checks have stronger pins.
+`verifyBuildPause` settles an executing journal found on restart as `verification_interrupted`. `server.ts` defaults to two dispatch slots and the dispatcher holds a slot across the dispatched call. `safePhases` and the log reader currently identify a row by command index and phase only. Ordinary verification uses the recorded integration and candidate; publication already handles target movement through its own refresh path. Exact-reviewed candidates and repair last-checks retain their stronger pins.
 
-Keep existing REST, occurrence, authorization and persistence foundations (ADR-005/006/007, ADR-009, ADR-015, ADR-019 and ADR-025). Apply this enhancement to native execution at `implementation.verify`, `pr.verify`, their repair and last-candidate variants, and native build-pause diagnostics. Skips, reuse, integration without native execution, VM verification and hosted CI checks do not acquire the host lease. Keep [VM deployment and qualification](enhancement-run-declared-verification-in-an-os-sandbox.md), CI repair admission, publication refresh accounting and repair limits unchanged. No setup optimization, exclusive checkout writers (#270), new scheduler, priorities, worker pool or lock interface for outside programs.
+Apply this enhancement to native `implementation.verify`, `pr.verify`, their repair and last-candidate placements, and native build-pause diagnostics. Skips, reused evidence, integration without native execution, VM verification and hosted CI checks do not take a place. Keep VM qualification, publication refresh, CI repairs and repair limits unchanged. Out of scope: a limit shared between projects, an AI assessment of a pass that needed a rerun (#280), asking a person before stopping long work (#279), setup optimization, exclusive checkout writers (#270), a general queue or scheduler, and an outside lock interface. This design uses the existing dispatcher and needs no new scheduler, priorities, worker pool or waiter ordering.
 
-#### Host lease path and cutover
+#### Project setting and admission
 
-Add a host lease; do not move the checkout lease. On Linux and macOS use `<account home>/.autocatalyst-native-verification`. Get the effective service account's home and UID from Node's `os.userInfo()`, which uses the OS account record. Do not use `HOME`, a service setting, the working directory or a fallback path. Create the leaf directory as the service account with mode `0700` if absent. Before use, verify the account home and its path are not symlink substitutions, and verify the leaf is a private directory owned by the effective UID, not a symlink, on a local filesystem. Do not repair permissions or replace an invalid path automatically.
+Expose `nativeVerificationConcurrency`, an integer from **1 through 20**, default **1**, on the existing Project resource. An authorized project editor sets it with `PATCH /v1/projects/{id}` (for example `{"nativeVerificationConcurrency":4}`); omission preserves the value. Accept it optionally on create and return the effective value on create, read, list and update. Reject null, strings, fractions and out-of-range values with the existing 400 validation response. Keep current project and tenant authorization and do not change native execution opt-in. The setting belongs to the Autocatalyst project, not its verification declaration, the workflow snapshot or the codebase.
 
-Two services sharing the OS host, process namespace, account and its home share the lease even if they serve different projects, tenants, workspaces or databases. Services running under different accounts are **not coordinated**. Separate hosts have independent leases. Co-located native services that need serialization must run under the same account in the same host process namespace with the same local home. Native execution remains trusted, not sandboxed.
+Add one `projects.native_verification_concurrency` SQLite integer column, `NOT NULL DEFAULT 1`, with a check for integer values from 1 to 20. Existing rows read as 1. Update the Drizzle schema, repository mapping, project service and strict request and response schemas with the same range. The Project row already owns live native execution settings, but there is no existing general settings field for this scalar; do not change the format or digest of the verification declaration, add a settings table, or add a place counter. Use existing Project endpoint authorization, conflict and error handling; no new route. The dispatcher's independent limit still applies to all dispatched work. To use a higher project limit, an operator may also need a higher `--run-concurrency`.
 
-No administrator setup is required for an existing eligible service account. Before the first upgraded start, stop all older native-capable services and prove their verification processes, including orphans, have stopped. Resolve any existing checkout hold under the current inspection procedure. Do not mix binaries that honor the host lease with binaries that ignore it. At startup, try to create and validate the directory and report sanitized preflight status; recheck on native admission. If the root cannot be created or fails validation, block native launch with `verification_host_lock_unavailable` and show the path requirements. Keep the server, unrelated work and VM verification available. After correcting the directory, Resume can recheck an eligible stopped gate. An unreadable owner record in an otherwise valid lock root is an inspection hold, not a reason to recreate the root. Inject private roots, clock and identity probes through internal test dependencies only; two-process tests share one private root and do not touch a live service's lock.
+On Linux and macOS, use `<account home>/.autocatalyst-native-verification/<project ID>/<place number>/`. Get the effective account's home and UID from Node `os.userInfo()`, not `HOME`, configuration or a working directory. Use the server-resolved canonical project ID, validate it as `proj_` followed by a UUID before constructing a path, and use canonical decimal place numbers 1–20. Create missing directories as the service account with mode `0700`; verify the home path and lease directories are local, private where service-owned, and not symlink substitutions. Do not replace an invalid path automatically. No administrator setup is needed. Before the first upgraded start, stop older native-capable services and prove their verification processes, including orphans, have stopped. Do not run older and newer native executors together. Validate the root at startup and admission. An unavailable or unsafe root blocks native launch with `verification_host_lock_unavailable` while leaving unrelated work and VM verification available. An unreadable owner record in a valid place is an inspection hold for that place.
 
-#### Node locking protocol and ownership
+Services on the same machine coordinating one project must use its same stored project ID, OS account, local home and host process namespace. Separate databases have different project IDs and do not coordinate. Different service accounts and machines do not coordinate. Projects do not wait for each other's places. Two heavy projects can overlap and slow each other down; that is accepted.
 
-Use only Node filesystem operations on the same local filesystem: exclusive `mkdir` to acquire and atomic directory `rename` to retire. No advisory-lock helper or native dependency. The host lease uses a fixed `active` directory beneath the root. A single `fs.mkdir` without `recursive` grants ownership; `EEXIST` means no grant. The winner writes a nonempty, bounded owner record with a fresh, never-reused generation. Write via an exclusive temporary file and atomic rename within `active`, fsync the record and directories, then grant work. A missing or unreadable record is never permission to take over; it may mean another service is still publishing its claim or that the claimant died before writing it. If it persists, follow the inspection procedure. No child may execute before the required records are durable.
+Read the live limit on each admission, including wakeups. Try usable place numbers in ascending order, using the filesystem claim below. Reducing the limit does not revoke a grant or move an owner. Places above the new limit are no longer eligible for new claims; occupied ones still count until released or cleared. If occupancy is already at or above the new limit, no new verification starts. For example, lowering from four to two while only place 4 is occupied allows one new claim, in place 1 or 2. An inspection hold consumes one place until safely cleared; it affects no other project.
 
-For release and reclaim alike, move `active` to `retired-<generation>`, where the destination comes from the **observed owner generation**, not a new nonce chosen by the reclaimer. Retire only after proving stop and revalidating the observed record and directory identity. Keep the retired directory nonempty and do not delete, empty or replace it while any participating service may still have observed that generation. A pre-rename identity check alone is not sufficient: if reclaimer A checks generation G and pauses, reclaimer B can retire G and acquire a successor. A's later rename to `retired-G` must fail because Linux and macOS cannot replace a nonempty directory with another directory. A then discards its observation and rereads `active`; it never retries G at a different destination or deletes `active`. Missing source or an occupied destination also grant nothing: only winning a new exclusive `mkdir` can grant ownership. The owner uses this same retirement path, so normal release cannot bypass the protection. Keep these small records until all participating services are stopped and no stale rename can remain, then prune retired directories as part of host maintenance. Never prune live. If any file identity or persistence check fails, block rather than weakening the protocol.
+To make a limit update and next admission agree across service processes, use a short existing SQLite write transaction for the live project read, the bounded scan of `active` paths across all 20 place numbers, and the exclusive `mkdir` claim. That claim, against the limit read in the transaction, is the admission point. Count entries only from this scan; do not maintain a counter or semaphore. Treat ambiguous paths as occupied. Reconcile stale records and probe processes outside the transaction; keep command work, record fsync, waits and teardown outside it. Where there is no eligible place, release the transaction immediately and park through the existing dispatcher. The transaction only orders the limit write and claim; the place record, not the transaction, owns execution. A claim without a published record consumes the place but cannot launch work. A crash there follows the unreadable-record procedure.
 
-The record holds run and occurrence IDs, generation, acquisition time, owner PID and OS start token, boot identity, and the released group's ID, leader start token and boot-relative monotonic deadline when present. Keep the checkout binding private. Use bounded no-follow reads. Check boot and start identities as well as process presence; an unknown identity is not proof of death. Only the current owner updates the active record. Observers derive orphan and overdue inspection states from the record and process probes; they do not rewrite an active owner record by path after inspecting it. A readable owner record with no released group is safe to reclaim from a proved dead owner because a child must have a recorded grant before it can execute.
+#### Place ownership, crash, and clearance
 
-Acquire the host lease before the Git-directory checkout lease. After admission, track verifier-owned subprocesses, including pack and checkout preparation. Use the existing gated-launch pattern: persist group identity and the operation bound in the host and checkout records before granting execution. If either required write fails, close the gate without granting the child. Read-only candidate and admission probes are not verifier work. Do not clear a group until stop is proved or release the host lease before verifier work drains and checkout disposition is known. Scratch deletion failure alone blocks the run without holding the host once process stop and checkout release are proved. Add start-identity validation for new native checkout records; retain conservative handling of older records and unchanged VM and integration lease behavior.
+Each numbered place has its own `active` directory, owner record and retired generations. Use atomic Node `fs.mkdir` without `recursive` to acquire `active`; `EEXIST` grants nothing. The winner durably writes a bounded owner record using exclusive temporary files, atomic rename and fsync before granting work. Record project, run and occurrence IDs, fresh generation, owner PID and OS start identity, boot identity, the private checkout binding, and the released group's ID, leader start identity and boot-relative monotonic deadline when present. Use bounded no-follow reads. Only the owner updates the active record. Observers derive the orphan and overdue state from records and process probes, without rewriting a potentially replaced pathname.
 
-Never wait for checkout or integration custody while holding the host lease. If a local hold or failed custody check prevents launch, release the host and return the existing local result. Integration and publication do not take the host lease; publication still uses the checkout guard. A parked run holds neither workspace lease. This ordering creates no cycle and gives no new checkout write authority. A future #270 writer guard must not wait on the host while held. Native commands must not daemonize or detach workers; evidence of an escaped worker or any other unproved stop requires inspection.
+On release or reclaim, move `active` to `retired-<observed-generation>` within that place, after proving stop and revalidating identity. Keep the destination nonempty until all services that might have observed it are stopped. An inode recheck alone is not enough: if one process retires generation G and acquires its successor while another is paused before rename, the second rename to `retired-G` fails because Linux and macOS do not replace a nonempty directory. A failed rename grants nothing; discard the observation and reread. Never retry with a different retirement name or delete `active` on that path. Use the same retirement protocol for normal release. Prune retired records only during service downtime after stale operations cannot resume. No native dependency or advisory-lock helper.
 
-| State | Admission and clearance |
+Take the project place before the run's Git-directory checkout lease. Preserve the checkout lease and publication guard. Use the existing gated-launch pattern for verifier subprocesses, including pack and checkout preparation: persist group identity and the deadline in the place and checkout records before granting execution. On a required write failure close the gate without starting the subprocess. Do not clear a group until its stop is proved, or release a place before verifier work has drained and the checkout lease disposition is known. If scratch deletion fails but process stop and checkout release are proved, block the run without holding the place. Use start identities for new native checkout records and handle legacy records conservatively, without changing VM and integration lease behavior.
+
+Do not wait for a place with a checkout or integration lease held. If checkout or integration custody prevents launch, release the place and return the existing local result rather than waiting with the place. Integration and publication do not take project places. This creates no cycle and grants no checkout write authority; a future #270 writer must not wait for a place while holding its own writer lease. Native commands remain trusted and must not daemonize or detach workers. Any indication of escaped workers requires proof of their stop before reuse.
+
+| Place state | Admission and clearance |
 | --- | --- |
-| Owner and group proved gone, no inspection flag | Retire that generation and try exclusive acquisition. A valid ordinary record from a proved earlier boot can also be retired. |
-| Owner gone; group still present before deadline | Keep the lease, show that the previous verification is draining, and poll for proven exit. The recorded deadline survives restart. |
-| Orphan persists at deadline, or group identity or absence is unproved | Keep the lease and show host inspection instructions. Never signal an orphan automatically based on a numeric PID or group ID. |
-| Owner PID reused | A mismatched start or boot token is not the recorded owner. Reclaim only with proof the recorded group stopped and no inspection flag. |
-| Explicit `inspectionRequired`, unreadable record or ambiguous cleanup | Hold for inspection across restart. If a live holder is overdue beyond the recorded phase deadline and termination grace, show the same operator procedure; time alone never authorizes launch. |
+| Owner and group proved gone; no inspection flag | Retire the recorded generation and make the place eligible. A record with no released group is safe to reclaim from a proved dead owner because every launch requires a recorded grant. An ordinary record from a proved previous boot can also be retired. |
+| Owner dead; group still present before deadline | Hold the place and poll for proven exit. The recorded deadline survives restart. |
+| Orphan still present at deadline, overdue live holder, or group identity or absence unproved | Hold the place and show inspection instructions. The deadline and normal termination grace are not permission to launch. Do not signal from a stale numeric PID or group ID. |
+| Owner PID reused | A different start or boot identity is not the owner. Retire only if group stop is proved and no inspection flag is set. Unknown identity is not proof of death. |
+| `inspectionRequired`, unreadable record, or ambiguous cleanup | Hold that place for inspection across restart. An owner record that is not yet published grants nothing to a second service. Other places and projects retain their own eligibility. |
 
-**Operator clearance:** Stop all native-capable services sharing the lease. Inspect the host owner record, service logs and matching checkout lease; host logs identify the run even if a waiting tenant cannot view it. Verify identity before signaling and prove all earlier verifier processes stopped, including escaped workers. If records cannot establish stop, confirm a host reboot with native execution kept off until inspection. Confirm the checkout is idle and clean at the expected commit before clearing any checkout hold; otherwise leave that checkout held. Once host process stop is proved, archive the inspected active record while services are stopped. Preserve run evidence and logs. Open waiters return to admission at restart; stopped gates still require Resume. No remote force-unlock or time-based deletion.
+**Operator clearance:** Identify the project and numbered place in host diagnostics. Stop all native-capable services that can use that place. Inspect the place record, matching checkout lease and service logs. Verify identity before signaling and prove the prior verifier processes stopped, including any escaped workers. If inspection cannot establish stop, use a confirmed reboot with native execution kept off until inspection. Confirm the checkout is idle and clean at the expected commit before clearing a checkout hold; otherwise leave that checkout held. Only then archive the inspected `active` directory with services stopped. Do not remove another place or the project directory. Preserve output and evidence. On restart, open waiters return to admission; stopped gates require Resume. There is no remote force-unlock or release based only on elapsed time.
 
 #### Waiting, cancellation, and restart
 
@@ -104,136 +114,177 @@ Never wait for checkout or integration custody while holding the host lease. If 
 sequenceDiagram
     participant D as Existing dispatcher
     participant S as RunStep checkpoint
-    participant L as Host lease
+    participant P as Project places
     participant V as Native verifier
-    D->>L: Try once in the dispatch slot
-    alt Held
+    D->>P: Try current project limit and lowest eligible place
+    alt No eligible place
         D->>S: Save waiting intent and holder state
         Note over D,S: Return slot; probe outside dispatcher
-    else Acquired
-        D->>D: Recheck candidate, custody and authority
+    else Place granted
+        D->>D: Recheck recorded candidate, custody and authority
         D->>S: Save executing intent
-        D->>V: Acquire checkout lease and run pinned work
-        V->>S: Save phase evidence and command rerun reservations
-        V->>L: Release after process and checkout cleanup
-        D->>S: Settle the exact occurrence
+        D->>V: Acquire checkout lease and verify
+        V->>S: Save attempt evidence and rerun reservations
+        V->>P: Release after process and checkout cleanup
+        D->>S: Settle the occurrence
     end
 ```
 
-Store waiting and executing intents and per-command rerun reservations in existing RunStep checkpoint JSON, including the build-pause journal. Bind them to the occurrence, candidate, declaration, executor and applicable integration, approval and repair pins. On contention save `waiting` and return the slot without advancing the workflow or marking execution started. Keep per-run deduplication. A one-second service-local availability probe outside dispatch updates changed holder evidence and readmits still-owned waiters through the existing dispatcher. It reserves neither a slot nor the lease. The first eligible contender to win exclusive acquisition in a dispatch slot goes next; no FIFO or starvation guarantee. No command timeout runs during the wait.
+Keep waiting and executing intents and per-command rerun reservations in existing RunStep checkpoint JSON, including the build-pause journal. Bind them to the project, occurrence, candidate, declaration, executor and applicable integration, approval and repair pins. On contention record waiting and return the slot without advancing the workflow. A service-local one-second probe outside dispatch updates holder evidence and readmits eligible still-open waiters through the existing dispatcher. It reserves no place or slot. The first eligible contender to win a claim goes next; there is no FIFO. Command budgets start at launch, not when the run begins waiting.
 
-After the wait recheck the open occurrence, clean branch at the recorded candidate, recorded integration binding, workspace custody, pinned declaration, live authorization and executor. Recheck applicable authority and custody before launch, before rerun and at settlement. Park before any non-replayable execution claim, or relinquish only an unstarted temporary claim under the occurrence guard without keeping writer custody or allocating a repair attempt. Preserve build-pause convergence and the pending question.
+After the wait, recheck the open occurrence, clean checkout at the recorded candidate, integration receipt, project binding, live authorization and executor. Recheck applicable custody before launch, rerun and settlement. Ordinary implementation and PR admission add no live-tip lookup. The existing publication path handles later refresh. Park before a non-replayable execution claim, or relinquish only an unstarted temporary claim under the occurrence guard; hold no writer or workspace lease while parked. Keep the build-pause convergence checkpoint and question.
 
-Cancel through the existing run action, unregister the waiter and invalidate wakeups. If cancel races a grant, launch nothing or use existing abort and drain. Do not signal another run's holder. Shut down probes without erasing wait intents. On startup restore still-open unstarted waiters; do not classify them as interrupted verification or interrupted repair edits. Settle an executing native intent found after restart as `blocked` / `verification_interrupted` without a repair handoff, even if a reserved rerun had not launched or had exited before guarded settlement. Preserve reservations and available evidence; never replay a started attempt or resume the interrupted pass in place. Reconcile the host lease independently of RunStep state.
-
-#### Target binding and Resume
-
-Ordinary `implementation.verify` and `pr.verify` use the current integration receipt and recorded candidate. Do not introduce a live target lookup at wakeup or before launch. A PR waiter may verify a candidate that later needs refreshing; this is already possible without a wait. Leave automatic target refresh, its accounting and the resulting integration and verification to the existing publication path. Keep existing stronger checks for exact-reviewed candidates, repair last-checks and other exact pins. No new workflow edge or Activity state for target movement during a wait.
-
-Reuse **Resume** and `POST /v1/runs/{id}/recover` with the existing request (`mode: resume`; omitted mode uses policy defaults). For `verification_timeout_unconfirmed`, `verification_interrupted`, or `verification_host_lock_unavailable` after the directory is corrected, use the authoritative stopped occurrence, not a client-selected SHA. Require the clean retained branch and existing review, Docs, repair and publication custody. Recheck authority and the recorded candidate again after a wait. Recheck as follows:
-
-- An ordinary implementation recheck uses the recorded candidate and the matching integration receipt; a newer live target alone does not invalidate that receipt. If the receipt no longer applies, retain the existing branch-preserving integration recovery where permitted.
-- An ordinary stopped PR verification keeps today's `pr.integrate` Resume route. Start from the retained, pinned run branch. When the target has not moved and integration preserves the candidate, run fresh verification of that same SHA rather than reusing evidence. If the target moved, use the existing guarded integration result and show the resulting target and candidate in the existing Activity entries. That is a new candidate check, not a same-commit result.
-- An eligible stopped repair recheck keeps its existing ordinal, last-check and review context. Use existing guarded post-edit integration when required, without starting an edit merely to recheck. If an exact pin forbids movement, or required branch, ownership, hold clearance or publication evidence cannot be proved, refuse recovery with `409` and the existing applicable custody reason. Never adopt an unauthorized candidate or substitute Start over.
-
-A fresh verification occurrence has new per-command allowances. Resume does not itself start a model or charge another repair ordinal; a newly confirmed or directly repairable failure can subsequently invoke existing policy. Other failures, conflicts and CI repairs keep their current recovery.
+Cancel via the existing run action; invalidate the wakeup and leave other runs' places alone. If cancellation races admission, launch nothing or use the existing abort and drain. Shut down probes without erasing wait intents. On startup, restore still-open waits on the same occurrence, without replaying an agent turn. Settle an executing native intent as `blocked` with `verification_interrupted`, retaining reservations and evidence without a repair handoff. This includes interruption after a rerun was reserved and before it launched, or after a phase exited but before guarded settlement. Never replay a started phase or resume an interrupted verification in place. Reconcile place custody independently of RunStep state.
 
 #### Rerun choice and cost
 
-| Option | Added check time for one-off failures | Added check time for real failures | Trade-off |
-| --- | --- | --- | --- |
-| Whole failed check command | 6 × about 10 minutes ≈ 60 minutes | 9 × about 14 minutes ≈ 126 minutes | About 186 minutes across the 15 measured non-timeout passes if each measured failure qualifies, plus checkout and any setup. Repeats the actual command without test identifiers. The sample does not measure later failures exposed by a passing rerun. |
-| Only named failed tests through an optional project-declared command | Six targeted runs if supported throughout; full-check fallback costs about 10 minutes per unsupported case, up to 60 minutes | Nine targeted runs if supported throughout; full-check fallback costs about 14 minutes per unsupported case, up to 126 minutes | Targeted times were not measured. A targeted pass may miss order, interaction or load failures and requires stable selection and a safe argument protocol. |
+Choose the **whole failed check command**. In the 15 measured non-timeout passes, repeating the failed command would add about **60 minutes** across six one-off failures (6 × 10 minutes) and **126 minutes** across nine real failures (9 × 14 minutes), or about **186 minutes** of check time before checkout and setup. The sample does not measure later failures exposed by a passing rerun.
 
-Choose the **whole failed check command**, including when the project declares no targeted command or reporting wrapper. For each rerun use a fresh disposable checkout of the same commit and fresh home, temp and cache directories. Reuse the host-created object pack, not the original checkout or its generated files. Repeat the entry's declared setup if present, then its check. If it passes, continue with the next entry rather than repeating earlier entries. Hold both leases throughout. Per verification occurrence, each declared check entry can run at most twice, with its normal timeout per launch; the maximum extra work is one checkout, optional setup and check per declared entry.
+A targeted retry through an extra command supplied for Autocatalyst is out of scope under [ADR-035](../adrs/adr-035-codebases-do-not-know-about-autocatalyst.md).
 
-#### Failure decisions and named timeouts
+Rerun the same declared check even when no setup is declared. Use a fresh disposable checkout of the same commit and fresh home, temp and cache directories. Reuse the host-created object pack, not the first attempt's checkout or generated files. Repeat that entry's setup if declared. If the rerun passes, continue with the next entry. Hold both leases throughout. Each check can run at most twice per occurrence with its own full time limit at each launch. The extra work is bounded by one fresh checkout, optional setup and check per declared entry.
 
-Allow one automatic rerun **per declared check command**, identified by command index in the pinned declaration. Persist the initial failure and the reservation for that index under the occurrence guard before retry preparation. A passing rerun does not use another command's allowance. Process, checkout, evidence and authorization safety checks and cancellation take precedence. Check tracked state even on termination. A disposable checkout mutation does not authorize work through a dirty or held live checkout.
+#### Failure decisions and timeouts
 
-| Result | Initial attempt for this command | Rerun for this command |
+Reserve one automatic rerun **per declared check command**, keyed by the command index in the pinned declaration. Save the initial failure and reservation before preparing attempt 2. A passing rerun does not consume a later command's allowance. Keep existing custody and safety checks, including tracked-state checks on termination; cancellation and unresolved cleanup still use the existing lifecycle and hold rules. For retry eligibility use the command's exit and time-limit result after these checks. Output is retained diagnostic evidence.
+
+| Result | First attempt for this command | Rerun for this command |
 | --- | --- | --- |
-| Check exits normally with a nonzero code and clean tracked state, or times out with a valid named failure and otherwise clean custody | Reserve and rerun this entry | Confirm the failed command. Write one guarded repair handoff at a gate with both results; do not claim the same individual test failed twice |
-| Setup timeout or check timeout without usable named failure evidence | Block with `verification_timeout_unconfirmed`, keep partial output and write no handoff | Same block, retaining both attempts. The first failure alone does not admit repair |
-| Proven non-timeout setup failure, tracked mutation, actual output cap, or signal death not caused by cancel, timeout or unproved cleanup | Preserve direct repair at a gate when stop, custody, cleanup and evidence are sound. Do not rerun | Preserve direct repair for that phase, including failed rerun setup. Include the first failed check as context, not as confirmation of a second check |
-| Unproved process stop, cleanup, log persistence, evidence or custody | Technical block and inspection where required. No rerun or handoff. A log write error is not an output-cap stop | Same |
-| Run canceled or executing service interrupted | Existing cancel or guarded interruption without repair | Same; no replay or further rerun for that command |
-| Check passes | Continue | Retain both attempts and continue. A later eligible failure gets its own rerun. Mark a fully successful occurrence that used any rerun `passedAfterRerun: true` |
+| Check exits normally with a nonzero code, with clean tracked state and proved custody and cleanup | Reserve and rerun this entry | Write one guarded repair handoff at a gate with both failed check results |
+| Setup or check reaches its time limit | Stop as `verification_timeout`, keep partial output, no rerun or repair | Same stop; keep both results. The initial failure does not admit repair |
+| Proven non-timeout setup failure, tracked mutation, output-cap stop or signal death not caused by timeout, cancellation or unproved cleanup | Keep the existing direct repair path at a gate if stop, custody and evidence are sound; do not rerun | Keep direct repair for the actual failed phase, including failed rerun setup. Include that command's first failure as context, not as confirmation of a second check |
+| Unproved process stop, cleanup, log persistence, evidence or custody | Technical block; inspect where required. No rerun or repair. A log write error is not an output-cap stop | Same |
+| Run canceled or service interrupted | Existing cancellation or guarded interruption; no repair | Same; no replay |
+| Check passes | Continue | Keep both attempts and continue; a later eligible failure gets its own rerun |
 
-An unconfirmed timeout takes precedence over output-cap or mutation findings for repair admission. A timeout with a marker but tracked mutation is a technical block without rerun or repair. Unproved cleanup always blocks. Native build-pause diagnostics use the same lock, per-command retry and evidence rules but always settle into the pending guidance question and never write a repair handoff.
+Timeout never creates a repair handoff, even if the saved output contains a test failure or a separate finding. Preserve the timeout evidence and any required cleanup hold. A cleanup hold must be cleared before Resume. Native build-pause diagnostics use the same rules, attach their result to the pending question and never write a repair handoff.
 
-A project may wrap its check to emit a complete stdout line `AUTOCATALYST_TEST_FAILURE ` followed by a JSON object with exactly one `id` string. Require a nonblank ID of at most 256 UTF-8 bytes and no control characters. Accept complete newline-terminated reports from this check's stdout, including across chunks, collected before timeout within existing output bounds. Ignore setup, stderr, previous logs, incomplete, invalid and late records. Use a bounded line reader and retain at most 20 distinct names for classification. Set host-derived `namedFailure: true` when a valid report exists; omit otherwise. Keep the report in bounded output and never use the ID in commands, paths or instructions. No declaration schema or VM protocol change.
+#### Resume and target custody
 
-#### Evidence, API, and repair handoffs
+Reuse **Resume** through `POST /v1/runs/{id}/recover` with the existing request (`mode: resume`; omitted mode uses policy defaults). For `verification_timeout`, `verification_interrupted`, or `verification_host_lock_unavailable` after correcting the path, use the authoritative stopped occurrence and its clean retained branch. Do not accept a client-selected SHA. Keep usual review, Docs, repair and publication guards. Open a fresh verification occurrence, bypass pass reuse for the recheck and give each command a fresh allowance.
 
-- **Records and phase schema:** Extend RunStep JSON and the build-pause journal; no table, column, backfill or new workflow step. Keep `phases` as initial evidence in declaration order, at most 40 rows. Add optional `reruns: Array<{ commandIndex, phases }>` in declaration order, at most 20 entries, with unique command indices and at most one setup and one check row per entry. A private reservation keyed by command index is written before retry preparation, even when no second phase starts. Validate initial and rerun phase identity independently against the pin. In strict `phaseEvidenceSchema`, add optional literal `namedFailure: true` and `interrupted` to `status`; leave `termination` unchanged. At service interruption, change unsettled `running` rows to `interrupted`, keep their log keys, and mark incomplete output `partial: true`. Preserve completed rows and leave unstarted ones `not_run`. Do not invent exit codes or treat interruption as failure, cancellation or pass. Timeout output is partial. Record the phase intent and log key before launch and finalize logs before relying on them. Older records without the additions keep their meaning.
-- **Pass and reuse:** Keep existing `passed` and `reused` outcomes. A successful occurrence that needed one or more reruns sets `passedAfterRerun: true`. Copy it and the direct `reusedFromStepId` on reuse. Keep the distinction in summaries and attestation readers without altering candidate, target, declaration, executor or approval matching. Waiters, diagnostic results and blocked occurrences cannot satisfy a gate.
-- **Wait projection:** `GET /v1/runs/{id}/steps` reports open waiters as `outcome: running` with optional `hostWait: { since, state, holderRunId? }`, where `since` is UTC and `state` is `busy` or `inspection_required`. Expose the holder ID only to viewers authorized to read it; do not leak it through generic checkpoint data. Omit the wait projection from executing and settled results. Use existing Activity invalidation.
-- **Log contract:** `GET /v1/runs/{id}/steps/{stepId}/verification-logs/{commandIndex}?phase=setup|check&attempt=initial|rerun`. Default to `phase=check` and `attempt=initial`. Preserve old URLs and SDK calls. Select the exact command index, phase and attempt in the owned occurrence. Reuse links to the original logs. Keep `200` text attachment with `no-store` and `nosniff`, `400` for invalid selectors, existing `401`/`403` auth failures, `404` for missing, out-of-scope or unrecorded logs, `410` for an expired recorded log, and sanitized `5xx` for unexpected I/O. Never accept a caller-supplied filename or key or substitute another command's or attempt's log.
-- **Handoff:** For a repeated failure, write one guarded `verification_failed` handoff bound to the two results for that command. Earlier passing reruns remain visible in Activity and do not become repair triggers. For a direct failure, preserve the primary failed-phase field and attach that command's earlier failure if the direct failure came from its rerun. Old handoffs stay readable. Deduplicate by occurrence, command index, phase and attempt, and give both repair roles the relevant labeled results. Keep existing sanitization and prompt limits; include summaries or available tails when logs expire or do not fit. An inconclusive stop writes no handoff and charges no new repair attempt; already-spent attempts are not refunded.
+- Ordinary implementation rechecks the recorded candidate with its matching integration receipt. A changed live tip alone does not invalidate the receipt. If the receipt no longer applies, retain existing branch-preserving integration recovery where permitted.
+- Ordinary PR Resume keeps today's `pr.integrate` route and uses the retained run branch. If integration preserves the candidate, verify the same commit. If the target moved, existing guarded integration may produce a new candidate; record the actual target and SHA through existing Activity. This is not a same-commit result.
+- An eligible stopped repair recheck keeps its ordinal, last-check and review context. Use existing guarded post-edit integration if required without an edit merely to recheck. If a pin forbids movement or branch, hold clearance or publication custody cannot be proved, return the existing applicable `409` refusal. Do not substitute an unauthorized candidate or Start over.
 
-#### Contract wording for owner approval
+Resume itself starts no model and spends no additional repair attempt. A new eligible failure can subsequently invoke existing repair policy. Keep other recovery, including merge conflicts and CI repairs, unchanged.
 
-Approve these passages before build. The point-in-time parent stays frozen. This enhancement supersedes its concurrent native execution rule and qualifies its fail-fast repair rule. It preserves direct repair for proven non-timeout setup, mutation, output-cap and signal failures. ADR-015 is unchanged: readmitting an open waiter does not recover a failed run or replay a started command.
+#### Attempt records and API
 
-- `context-human/concepts/orchestrator.md`, **Concurrency**, append: “Native verification is serialized per host and service account. Waiters hold no dispatch slot or workspace lease.” Under **Recovery**, append: “An open verification that was only waiting returns to admission on load. Started verification is not replayed.”
-- `context-human/concepts/hitl.md`, **Recovery is explicit**, replace “The service does not re-dispatch it on load.” with: “The service does not replay interrupted work on load. An open native verification that was only waiting returns to admission.”
-- `context-human/concepts/run.md`, **Resume and recovery policy**, replace “Nothing re-dispatches on its own: recovery is an explicit operator action (`hitl`).” with: “Recovering a failed run is an explicit operator action (`hitl`). An open verification waiting for the host lease returns to admission on load.” Replace “Every recovery is operator-initiated; there is no automatic re-dispatch.” with: “Every recovery is operator-initiated. Resume from an eligible native verification stop rechecks the recorded candidate without an edit, subject to the existing integration and custody rules.”
-- `context-human/concepts/run-detail.md`, **Activity**, append after the CI repair wait paragraph: “Native verification shows its host wait, an authorized holder link and any inspection notice. Each check's initial and rerun output is shown separately. Interrupted phases are labeled Interrupted. Passing results distinguish Passed after rerun and Reused pass after rerun; reuse links to the original evidence.”
-- `context-human/concepts/api.md`, **Reads and streaming**, append under the run steps read: “Native verification can report `hostWait`, command-indexed `reruns`, and `passedAfterRerun: true`. Phase evidence can include `namedFailure: true` or `status: interrupted`. Verification logs accept `attempt=initial|rerun` (default `initial`) for the selected command and phase.” Under **Operator actions and feedback**, append: “Resume can recheck an eligible stopped native verification without an edit, subject to existing integration and custody rules.”
-- Apply the detailed wire additions in `packages/api-contract/src/verification-activity.ts` and `packages/api-contract/src/openapi.ts`. No recovery request or response shape, ADR or database contract change.
+- **Phase list:** Keep the existing `phases` list. Add optional positive safe integer `attempt`; missing means `1`. Keep each tuple `(commandIndex, stage phase, normalized attempt)` unique and order by command index, attempt, then setup before check. Increase the list bound from 40 to 80, fitting 20 commands with two phases and two attempts each. Do not put a maximum of 2 on the attempt number in the wire contract; the executor, not the format, enforces one rerun. A failed initial check and a passing rerun both remain in the list, unchanged by later settlement. Store no separate rerun list or pass classification. The private reservation remains in the checkpoint and is not an attempt-result projection. Validate each row against the pinned declaration and reject ambiguous duplicate tuples. Add `interrupted` to phase `status`; leave `termination` unchanged. On restart convert only unsettled running rows to `interrupted`, preserving their log keys and marking incomplete output partial. Keep completed and unstarted rows. Record phase intent and its log key before launch; finalize logs before using them to settle outcomes.
+- **Effective result:** For each command, use its highest recorded attempt as a group. To pass, every required phase for that attempt must pass. A failed or interrupted attempt 2 setup cannot fall back to attempt 1's check. Missing required phases or inconsistent rows cannot certify a pass. Initial failures remain historical diagnostics when a later attempt passes. Keep existing `passed` and `reused` outcomes and custody checks. Derive **Passed after rerun** from a successful original occurrence with a passing check at an attempt greater than 1. A reused pass keeps the existing label and source link. No AI assessment is added.
+- **Wait projection:** In `GET /v1/runs/{id}/steps`, an open wait carries `waiting: { since, state, runIds }` on its native verification activity, with `outcome: running`. `since` is UTC; `state` is `busy` or `inspection_required`. `runIds` lists distinct holder runs in place order, including grandfathered places, filtered by whether the viewer may read each run. It can be empty. Show inspection state when such a place contributes to unavailable capacity, even if its owner cannot be identified. Strip internal IDs and host details from generic checkpoint output. Omit `waiting` when execution starts or the occurrence settles; use existing Activity invalidation.
+- **Log route:** `GET /v1/runs/{id}/steps/{stepId}/verification-logs/{commandIndex}` accepts `phase=setup|check` (default `check`) and numeric `attempt` (positive safe integer, default `1`). The query uses a decimal integer at the HTTP boundary; reject malformed values with `400`. Select exactly the requested tuple; old URLs still read attempt 1. Keep the existing 200 text attachment with `no-store` and `nosniff`, existing `401`/`403` policy errors, `404` for absent resources or no recorded log, `410` for a recorded log that expired, and sanitized `5xx` for unexpected I/O. Never use a caller-provided key or path or select another attempt on a miss. SDK's existing call shape remains usable; add the numeric attempt as the trailing optional argument.
+- **Handoff:** Keep the existing primary failed-phase field with its attempt number. For a repeated failure, attach that command's initial failed check to the primary rerun result in one guarded handoff. For a direct failure during a rerun, the actual failed phase is primary; include the first check as context. Old handoffs without an attempt mean 1. Validate both results against the occurrence, command, phase, attempt and recorded log identity. Both repair roles get labeled results within current redaction and prompt limits. Preserve summaries or available tails when logs are missing or too large. Earlier recovered failures do not create extra repair handoffs.
 
-#### Observability, testing, and risks
+#### Attempt readers and writers
 
-Log bounded wait, acquisition, directory validation failure, orphan, inspection, command rerun and timeout transitions with occurrence ID, command index and duration when applicable. No raw output in service telemetry; notify on transition to inspection, not every probe. Retained generation records are small but accumulate until safe offline pruning. An ordinary PR check may complete and then need the existing publication refresh. A passing rerun can hide a timing bug if any reader drops the first evidence.
+| Reader or writer | Required behavior |
+| --- | --- |
+| `native-verification.ts` and `run-verification.ts` progress helpers | Seed attempt 1 using the existing declaration order; append attempt 2 for the reserved command. Update only the row for the phase being executed. Keep original logs and evidence. `recordVerificationExecution` may still detect that work began but must not infer a pass. VM writers keep their existing single attempt. |
+| `build-pause-verification.ts`: `safePhases`, `verifyBuildPause`, `buildPauseDiagnostics` | Normalize the attempt and validate per tuple instead of discarding distinct attempts as duplicates. Replace `every`-row pass and `some`-row failure checks with effective command results. Preserve all rows for Activity; in bounded diagnostics label attempts and distinguish earlier failures from the final result, including timeout and partial output. |
+| `orchestrator.ts`: verification settlement, interrupted recovery and recovery evidence links | Resolve the primary failed phase from the effective failing command or explicit executor stop, never the first historical failed row. Bind its initial result where appropriate. Interruption changes only unsettled rows. Tool and prompt log references include the numeric attempt. Keep verification reuse and attestation tied to the settled outcome and existing receipt. |
+| `run-verification.ts`: `repairHandoff`, `verificationSatisfied` and checkpoint validation | Match handoff rows by the full tuple and log identity, defaulting old records to 1. Historical failures cannot invalidate a valid settled pass or satisfy a handoff for a different attempt. Only existing certifying outcomes satisfy a gate. |
+| `repair-prompt-evidence.ts` and repair prompt consumers | Validate and deduplicate by occurrence, command, phase and attempt. Read and label the two results for the authoritative failing command; do not mistake a prior command's passing rerun or earlier failed phase for the repair trigger. |
+| `control-plane-service.ts`, `routes.ts`, project verification activity schema and SDK | Keep all rows in step and build-pause projections. Cancellation changes only running rows and removes waiting state. Select log by full tuple; parse absent attempt as 1. Preserve authorized holder filtering, safe log reads and consistent OpenAPI and SDK validation. |
+| `verification-evidence.tsx`, `use-run-detail.ts`, Activity and gate views | Key React rows by command, phase and attempt. Forward the attempt to log reads, label timeout and interrupted partial output correctly, derive the original pass label from attempts and keep the existing reused-pass label and source link. |
 
-Use private roots, controllable clocks, injected identity probes and explicit barriers with neutral commands. Exercise real process, Git, SQLite and route boundaries without administrator access, external services, model calls or CPU-dependent sleeps. In the two-process reclaim test, pause one real process after it validates a dead generation and before rename; let a second retire it and acquire a successor, then prove the first cannot rename the successor or launch. Use the same schedule against normal owner release. Cover restart while waiting and rerunning, cancellation, VM and unrelated dispatch, and old-record, OpenAPI and SDK parsing for both new phase values. Cover a later command receiving its own rerun after an earlier rerun passes. Verify ordinary PR wakeup performs no live-tip lookup and the existing publication and stopped-Resume routes still handle movement.
+#### Approved contract wording
+
+The build must copy the following passages word for word. Keep point-in-time specs and ADRs unchanged. Returning an unstarted wait to admission is not recovery of a failed run under ADR-015. The technical API and storage changes above do not require changes to the existing recovery shape.
+
+`context-human/concepts/orchestrator.md`, **Concurrency**, append:
+
+> Each project sets how many of its native verifications can run at once on a machine. The default is one. Other runs in that project wait. A waiting run doesn't use a dispatch slot or lock its workspace.
+
+`context-human/concepts/orchestrator.md`, **Recovery**, append:
+
+> If a run was waiting to verify when the service stopped, it goes back to waiting when the service starts. The service doesn't restart a verification that had already begun.
+
+`context-human/concepts/hitl.md`, **Recovery is explicit**, replace “The service does not re-dispatch it on load.” with:
+
+> The service does not restart interrupted work on load. A run that was only waiting to verify goes back to waiting.
+
+`context-human/concepts/run.md`, **Resume and recovery policy**, replace “Nothing re-dispatches on its own: recovery is an explicit operator action (`hitl`).” with:
+
+> Only an operator can recover a failed run (`hitl`). A run that was waiting to verify hasn't failed, so it goes back to waiting on load.
+
+In the same section, replace “Every recovery is operator-initiated; there is no automatic re-dispatch.” with:
+
+> An operator starts every recovery. If native verification timed out or was interrupted, Resume verifies the run again without an AI edit. The usual integration and workspace checks still apply.
+
+`context-human/concepts/run-detail.md`, **Activity**, append after the CI repair wait paragraph:
+
+> If a command runs more than once, Activity shows the output of each attempt. It uses these labels for native verification:
+>
+> - **Waiting to verify:** the project is at its limit. Activity links to the runs that are verifying, if the viewer can open them, and says when someone needs to inspect the machine.
+> - **Timed out:** a command reached its time limit.
+> - **Interrupted:** the service stopped while a command was running.
+> - **Passed after rerun:** verification passed, but at least one command needed more than one attempt.
+
+`context-human/concepts/api.md`, **Reads and streaming**, append under the run steps read:
+
+> Native verification reports when a run is `waiting`. Its result lists every attempt at each command, numbered from 1, so a command that failed and then passed shows both. A command that was running when the service stopped is `interrupted`. Each attempt has its own log.
+
+`context-human/concepts/api.md`, **Operator actions and feedback**, append:
+
+> If native verification timed out or was interrupted, Resume can verify the run again without an AI edit. The usual integration and workspace checks still apply.
+
+#### Observability and testing
+
+Log bounded acquisition, wait, timeout, inspection and rerun transitions with project, place, occurrence and command index where applicable. Keep raw output in run evidence, not service telemetry. Notify on transition to inspection, not every probe. Document offline retirement pruning; an inspection hold reduces that project's capacity until the affected place is safe. Independent projects may still compete for machine resources.
+
+Use private roots, a controllable clock, identity seams and small neutral commands with explicit barriers. In real two-process tests pause a contender after it validates a dead generation and before rename; let the other retire and replace it, then prove the stale rename cannot move the successor. Also test the normal release race. Exercise project PATCH, concurrent admission and a limit decrease while higher places remain held. Verify independent projects, VM bypass, unrelated dispatch, cancellation, and restart while waiting and rerunning. Use exit status and timeout fixtures, including a timeout whose partial output contains a failed test and a normal failure whose rerun times out. Round-trip old and new phase rows through schema, API, OpenAPI and SDK. No external services, administrator access, AI calls or load-dependent sleeps.
 
 ## Task list
 
 *(Added by task decomposition stage. Planning only; no implementation is authorized by this list.)*
 
-- [ ] **Story: Serialize native verification without blocking dispatch**
-  - [ ] **Task: Implement the account-local host lease**
-    - **Description**: Resolve the OS account home, validate and create the private root, and implement generation-safe acquire, release and reclaim with Node filesystem operations. Keep checkout custody intact.
+- [ ] **Story: Admit native verification within each project's limit**
+  - [ ] **Task: Store and expose the project limit**
+    - **Description**: Add the Project column, schema, mapping and validation on existing routes. Keep the limit live and outside the pinned declaration.
     - **Acceptance criteria**:
-      - [ ] A valid service account starts native verification without administrator setup; different `HOME` values do not split the lock. An unsafe or uncreatable root blocks before launch with `verification_host_lock_unavailable`; VM and unrelated work still run.
-      - [ ] A deterministic two-real-process race proves a stale reclaim cannot move or replace a successor after another process retires the dead generation. The same invariant holds when the owner releases normally.
-      - [ ] A dead owner and gone group can be reclaimed; a live orphan blocks until proved gone; a hung orphan requires inspection. PID reuse and unreadable or inspection-required state cannot release or signal unsafely. A crash before launch permission cannot run an unrecorded command.
+      - [ ] Existing projects and omitted create values use 1. An authorized PATCH sets 1–20; omitted values preserve the setting; invalid values return 400. OpenAPI and SDK expose the same contract.
+      - [ ] The next admission sees a committed setting change. The setting does not grant native authorization or change CI or VM policy.
     - **Dependencies**: None.
-  - [ ] **Task: Park and restore verification admission**
-    - **Description**: Persist open wait intents, yield dispatch capacity, and readmit the same occurrence with fresh candidate, custody and authorization checks.
+  - [ ] **Task: Claim and reconcile numbered project places**
+    - **Description**: Implement the validated OS-account path, bounded admission scan and generation-safe Node claim and retirement. Preserve the checkout lease and launch guard.
     - **Acceptance criteria**:
-      - [ ] Two simultaneous arrivals serialize with full command budgets; unrelated work and VM verification proceed under the default dispatch limit while a native run waits.
-      - [ ] Waiting gates and build pauses survive restart without replaying or becoming interrupted. Canceling a waiter neither launches it nor disturbs the holder.
-      - [ ] Ordinary PR wakeup does not query the live target or route to integration. A subsequent target move is handled by the existing publication refresh path. Changed candidate, authority or applicable exact pins still block unsafe launch.
-    - **Dependencies**: Task: Implement the account-local host lease.
-- [ ] **Story: Confirm each eligible failed command once**
-  - [ ] **Task: Reserve and run a clean rerun per command**
-    - **Description**: Parse the marker, apply the failure table, and save initial evidence and a reservation by pinned command index before fresh checkout and setup.
+      - [ ] With limit 1, only one run holds a place; with a higher limit that many can hold places, subject to dispatch capacity. Another project's places are independent. Lowering the limit preserves running grants, counts occupied higher places and prevents excess admissions.
+      - [ ] Two real processes cannot retire a successor through a stale generation. A dead group frees its place; a running orphan retains it; a hung, unreadable or inspection-required place affects only its project's capacity. Reused PIDs do not grant unsafe release or signaling.
+      - [ ] Root validation fails closed before launch without administrator setup. Launch-gate crashes do not allow unrecorded execution or overlapping use of a place.
+    - **Dependencies**: Task: Store and expose the project limit.
+  - [ ] **Task: Park and restore project waiters**
+    - **Description**: Save waiting intent, release dispatch capacity, and readmit through the existing dispatcher after candidate and authorization checks.
     - **Acceptance criteria**:
-      - [ ] A one-off failure passes on its rerun with both logs retained and no repair charge. A later command may also rerun; if that later failure repeats, the eligible handoff uses its own two results. No command runs more than twice in one occurrence.
-      - [ ] A named timeout can receive its command's rerun. Unnamed or setup timeouts retain partial output without repair. Invalid, incomplete and late markers do not qualify, and an unnamed rerun timeout cannot confirm the first result.
-      - [ ] Proven non-timeout setup, mutation, cap and signal failures retain direct repair without rerun. Log I/O failure, unproved cleanup and cancel create no handoff. A restart after reservation or during rerun keeps evidence without replay, unproved pass or repair.
-    - **Dependencies**: Task: Park and restore verification admission.
-  - [ ] **Task: Settle repair and recheck stopped verification on Resume**
-    - **Description**: Pass the relevant command's evidence to both repair roles and reuse existing Resume and guarded integration routes without starting an edit merely to recheck.
+      - [ ] Two default-limit arrivals run in turn with full command budgets. Unrelated work and a VM verification can proceed while a native waiter is parked and a place is held.
+      - [ ] Waiting gates and build pauses return to waiting on restart without replaying work. Canceling a waiter neither launches it nor disturbs holders. Workspace leases are not held while parked.
+      - [ ] Changed candidate, authorization or applicable exact pins prevent unsafe launch. Ordinary PR wakeup adds no live-tip read or publication refresh route.
+    - **Dependencies**: Task: Claim and reconcile numbered project places.
+- [ ] **Story: Confirm failed checks and stop on timeout**
+  - [ ] **Task: Execute one whole-command rerun per eligible failure**
+    - **Description**: Persist the first result and per-index reservation, prepare a fresh checkout and declared setup, and settle by the failure table.
     - **Acceptance criteria**:
-      - [ ] A repeated eligible failure admits one repair under the existing cap; both roles receive the paired results, not a different command's earlier rerun. Direct and diagnostic outcomes retain their respective behavior.
-      - [ ] Eligible Resume verifies the same recorded commit without an edit or additional ordinal charge when custody permits. Ordinary PR Resume retains `pr.integrate` when the target moves; ordinary implementation Resume does not change its candidate merely because the live tip moved.
-      - [ ] Stopped repair rechecks preserve ordinal and review context. Exact-pin, branch and publication refusals do not silently substitute a commit. CI and VM recovery remain unchanged.
-    - **Dependencies**: Task: Reserve and run a clean rerun per command.
-- [ ] **Story: Make waits, interruptions and reruns visible**
-  - [ ] **Task: Expose multi-command evidence and attempt logs**
-    - **Description**: Extend the strict phase schema, steps projection, OpenAPI and SDK, and resolve logs by occurrence, command, phase and attempt.
+      - [ ] A one-off failure passes on rerun, preserves its output and spends no repair attempt. A later failed command gets its own rerun; each command runs at most twice.
+      - [ ] Setup, check and rerun timeouts retain partial output as `verification_timeout` and never start another automatic attempt or repair, including when output contains a failed test. A build pause shows the result with the pending question.
+      - [ ] Proven direct-repair failures retain their current path. Cleanup uncertainty and cancellation cannot admit repair. Restart during a rerun preserves evidence without replay or pass certification.
+    - **Dependencies**: Task: Park and restore project waiters.
+  - [ ] **Task: Settle repair evidence and stopped Resume**
+    - **Description**: Match the terminal command's exact attempts for repair and use existing recovery and integration for a stopped verification.
     - **Acceptance criteria**:
-      - [ ] Several commands' reruns round-trip independently. Old rows still parse; initial and rerun rows with `namedFailure: true` or `status: interrupted` round-trip through API and SDK and match OpenAPI. Interrupted partial logs remain addressable.
-      - [ ] Legacy log URLs select the initial attempt. Invalid, absent, foreign or expired logs follow the specified outcomes without substituting another command or attempt.
-      - [ ] Original and reused passing receipts retain the rerun flag. Unauthorized holder IDs and private host records are not exposed.
-    - **Dependencies**: Task: Reserve and run a clean rerun per command.
-  - [ ] **Task: Show operator states and document safe clearance**
-    - **Description**: Update Activity and gate views and the host runbook. Record durable implementation decisions and the code map in agent context and apply only approved human-owned wording.
+      - [ ] A repeated eligible failure admits one repair with both results from that command, not a previously recovered command. An initial failure followed by a timeout admits none.
+      - [ ] Eligible Resume verifies the same commit without an edit or ordinal charge when custody permits. Ordinary PR Resume retains `pr.integrate` and records the actual candidate if the target moved. Exact pins and stopped repair context remain guarded; CI and VM recovery are unchanged.
+    - **Dependencies**: Task: Execute one whole-command rerun per eligible failure.
+- [ ] **Story: Show waiting, timeout and each attempt**
+  - [ ] **Task: Project attempt evidence and select exact logs**
+    - **Description**: Update the listed readers, wire schema and SDK for numbered rows, waiting evidence and numeric log selection.
     - **Acceptance criteria**:
-      - [ ] Activity updates live, shows authorized holder or inspection state, and distinguishes interrupted phases, initial and rerun logs, passing reruns and reuse.
-      - [ ] The runbook covers account-local cutover, failed directory validation, PID reuse and offline retirement cleanup. It requires proof of process stop before clearing a hold and gives guidance for recurrent unnamed timeouts without bypassing verification.
-    - **Dependencies**: Task: Expose multi-command evidence and attempt logs; Task: Settle repair and recheck stopped verification on Resume.
+      - [ ] The last attempt determines each command's result, while all rows remain visible. Legacy rows and log URLs select attempt 1. Multiple commands and interrupted rows round-trip without overwriting or selecting another attempt; the wire shape allows positive attempt numbers beyond 2.
+      - [ ] Waiting shows only authorized holder runs and retains inspection state. Activity derives **Passed after rerun** from evidence; reused passes keep their existing label and link. No stored pass classification or AI assessment is added.
+    - **Dependencies**: Task: Execute one whole-command rerun per eligible failure.
+  - [ ] **Task: Document project limits and safe clearance**
+    - **Description**: Add the host procedure, maintain agent context, and put the approved wording into the five concept files verbatim.
+    - **Acceptance criteria**:
+      - [ ] The procedure explains the project setting, separate dispatcher limit, account cutover, and how to prove process stop before clearing one place. The operator can distinguish wait, inspection, timeout and interruption.
+      - [ ] The five concept files match the approved wording exactly. ADR-035, its index entry and rule 7 in AGENTS.md remain unchanged.
+    - **Dependencies**: Task: Project attempt evidence and select exact logs; Task: Settle repair evidence and stopped Resume.
