@@ -81,6 +81,11 @@ run as well. This bounded read of known
 open requests is distinct from watching a tracker for new or changed issues, which Autocatalyst does not do.
 The transition that ends the run is `run`/`orchestrator`'s; trackers supplies the reads and writes.
 
+A complete repair observation reports `repairPending` for the same effective selection used to
+select failures, before the evidence cap. It is true when any selected result is pending or when a
+selected, explicitly expected draft check has not reported. Omission means unknown to CI lane
+admission. `requiredPending` retains its existing branch-rule meaning.
+
 The merge strategy is a `Project` and code-host setting, defaulting to a squashed merge that deletes the
 branch; it is a setting rather than a fixed constant so a repository that needs another strategy is a
 configuration change.

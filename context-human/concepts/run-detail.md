@@ -51,6 +51,11 @@ nested under it. It shows the run's whole expected path: steps not yet reached a
 steps the run skipped appear as skipped. A step that repeats, such as a spec revision, appears as a new
 attempt. Live events keep a running run from looking stalled.
 
+Activity shows a current CI repair wait on the open review occurrence and keeps a timeout note on
+the queued CI repair trigger if checks were still pending at admission. Draft CI evidence shows the
+current repair wait instead of suggesting batch reconciliation can queue repair while the window is
+still open. This does not change the CI result or approval requirements.
+
 ## Spec
 
 The Spec tab renders the spec as a document, with comments beside it. A comment is anchored to a range of

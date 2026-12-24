@@ -104,6 +104,11 @@ Reads are ordinary REST:
   client draws progress from the run and never from a fixed list. This holds for a workflow that adds,
   drops, or reorders phases (`run`, `workflow`).
 - `GET /runs/{id}/steps` returns the run's step occurrences.
+  An open review occurrence may include one `repair_ci_settling` entry with `key`, UTC `timestamp`,
+  `headSha`, and UTC `deadlineAt`. A queued `repair_trigger` for `ci_failure` may include
+  `ciSettleTimeout: { deadlineAt, checksStillPending: true }` when the admission observation still
+  reported pending checks at or after the deadline. Omit this field from other triggers. No route,
+  authorization, or SSE event type changes.
 - `GET /v1/runs/{id}/sessions` returns ordered sessions, normalized usage where present, and
   API list-price amounts, selected revision IDs, typed gaps, and logical step and run totals
   ([ADR-034](../adrs/adr-034-cache-aware-session-pricing.md)). Amounts are integer nano-dollars. With no sessions, the run subtotal
