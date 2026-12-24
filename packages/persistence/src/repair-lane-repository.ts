@@ -206,7 +206,7 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
       WHERE lane_id=? AND ordinal=? AND current_step_id=? AND state='superseded' AND workspace_hold=1`)
       .run(now,attempt.laneId,attempt.ordinal,attempt.stepId);
   }
-  async resume({ attempt, candidateSha, now }: Parameters<RepairLaneStore['resume']>[0]) {
+  async resume({ attempt, candidateSha, now, recheck }: Parameters<RepairLaneStore['resume']>[0]) {
     const result = this.#db.transaction(tx => {
       const run = tx.select().from(runs).where(eq(runs.id,attempt.runId)).get();
       const stopped = this.#sql.prepare(`${query} WHERE a.lane_id=? AND a.ordinal=?`).get(attempt.laneId,attempt.ordinal) as Row | undefined;
@@ -222,12 +222,13 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
         AND json_extract(checkpoint_result_json,'$.convergence.outcome')='converged'`).get(attempt.runId,attempt.laneId,attempt.ordinal);
       const failure = decode(stopped).lastFailure;
       const reviewRequired = failure?.reason === 'repair_review_required' || failure?.reviewRequired || failure?.lastCheck?.reviewRequired;
-      const verifyFirst = !reviewRequired && (failure?.reason === 'repair_exhausted' ||
+      const verifyFirst = recheck || !reviewRequired && (failure?.reason === 'repair_exhausted' ||
         (hasConverged && failure?.lastCheck?.stop !== 'session' && failure?.reason !== 'repair_session_retries_exhausted'));
       const step = advance(tx,source,repairIntegrationStep(attempt),now,undefined,
-        marker(attempt.laneId,attempt.ordinal,verifyFirst ? 'after' : 'before'));
-      this.#sql.prepare(`UPDATE repair_attempts SET state='queued',operator_resume=1,workspace_hold=0,owner_epoch=NULL,candidate_sha=?,current_step_id=?,updated_at=?
-        WHERE lane_id=? AND ordinal=?`).run(candidateSha,step.id,now,attempt.laneId,attempt.ordinal);
+        { repair: { laneId: attempt.laneId, attempt: attempt.ordinal, position: verifyFirst ? 'after' : 'before' },
+          ...(recheck ? { forceNativeRecheck: true, ...(failure?.lastCheck ? { lastCheck: failure.lastCheck } : {}) } : {}) });
+      this.#sql.prepare(`UPDATE repair_attempts SET state='queued',operator_resume=?,workspace_hold=0,owner_epoch=NULL,candidate_sha=?,current_step_id=?,updated_at=?
+        WHERE lane_id=? AND ordinal=?`).run(recheck ? stopped.operator_resume : 1,candidateSha,step.id,now,attempt.laneId,attempt.ordinal);
       this.#sql.prepare("UPDATE repair_lanes SET state='queued',updated_at=? WHERE id=?").run(now,attempt.laneId);
       return step;
     }, { behavior: 'immediate' });
@@ -439,6 +440,22 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
       if (!changed) return null;
       this.#sql.prepare("UPDATE repair_lanes SET state='claimed',updated_at=? WHERE id=?").run(now,expected.laneId);
       return this.#read(expected.runId);
+    }, { behavior: 'immediate' });
+  }
+
+  async parkVerification(expected: RepairAttempt, checkpoint: JsonValue, now: string, expectedCheckpoint?: JsonValue) {
+    return this.#db.transaction(tx => {
+      const source = open(tx, expected.runId, expected.stepId);
+      if (!source || !['implementation.verify', 'pr.verify'].includes(source.step.step) ||
+          (checkpoint as { nativeIntent?: { phase?: string } })?.nativeIntent?.phase !== 'waiting' ||
+          (expectedCheckpoint !== undefined && source.step.checkpointResultJson !== JSON.stringify(expectedCheckpoint))) return false;
+      const changed = this.#sql.prepare(`UPDATE repair_attempts SET state='queued',owner_epoch=NULL,updated_at=?
+        WHERE lane_id=? AND ordinal=? AND current_step_id=? AND state='claimed' AND owner_epoch=? AND workspace_hold=0`)
+        .run(now, expected.laneId, expected.ordinal, expected.stepId, expected.ownerEpoch).changes;
+      if (!changed) return false;
+      tx.update(runSteps).set({ checkpointResultJson: JSON.stringify(checkpoint) }).where(eq(runSteps.id, expected.stepId)).run();
+      this.#sql.prepare("UPDATE repair_lanes SET state='queued',updated_at=? WHERE id=?").run(now, expected.laneId);
+      return true;
     }, { behavior: 'immediate' });
   }
 

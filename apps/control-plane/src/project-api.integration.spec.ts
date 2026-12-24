@@ -41,6 +41,33 @@ const jsonHeaders = { ...authHeaders, 'content-type': 'application/json' };
 const noopUnitOfWork: RunUnitOfWork = { run: async () => ({ directive: 'advance' }) };
 
 describe('project management API (end-to-end)', () => {
+  it('reads and patches the live native limit without changing execution opt-in', async () => {
+    await withTempDatabasePath(async databasePath => {
+      const app = await createControlPlaneServer({ databasePath, bearerToken: BEARER_TOKEN, masterSecret: MASTER_SECRET,
+        autoDispatch: { enabled: false }, unitOfWork: noopUnitOfWork });
+      try {
+        const created = await app.inject({ method: 'POST', url: '/v1/projects', headers: jsonHeaders, payload: {
+          displayName: 'Verification places', repoUrl: 'https://github.com/demo/places',
+          hostRepository: { provider: 'github', owner: 'demo', name: 'places' }
+        } });
+        expect(created.statusCode).toBe(201);
+        expect(created.json()).toMatchObject({ nativeVerificationConcurrency: 1, allowUnsandboxedHostVerification: false });
+        const url = '/v1/projects/' + created.json().id;
+        const patch = (payload: object) => app.inject({ method: 'PATCH', url, headers: jsonHeaders, payload });
+        expect((await patch({ nativeVerificationConcurrency: 4 })).json()).toMatchObject({
+          nativeVerificationConcurrency: 4, allowUnsandboxedHostVerification: false
+        });
+        expect((await patch({ displayName: 'Renamed' })).json().nativeVerificationConcurrency).toBe(4);
+        for (const value of [null, 0, 21, '4', 2.5]) {
+          expect((await patch({ nativeVerificationConcurrency: value })).statusCode).toBe(400);
+        }
+        expect((await app.inject({ method: 'GET', url, headers: authHeaders })).json().nativeVerificationConcurrency).toBe(4);
+        expect((await app.inject({ method: 'GET', url: '/v1/projects', headers: authHeaders })).json().projects[0])
+          .toMatchObject({ nativeVerificationConcurrency: 4, displayName: 'Renamed' });
+      } finally { await app.close(); }
+    });
+  });
+
   it('round-trips sandbox requests and isolates corrupt storage without granting project write power', async () => {
     await withTempDatabasePath(async (databasePath) => {
       let principal: Principal = hardcodedDevelopmentPrincipal;

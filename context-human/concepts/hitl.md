@@ -73,7 +73,7 @@ run for an answer; the difference is the directive the reply reduces to, not the
 
 A run that has stopped — paused at a `human` step, or interrupted before reaching a terminal step —
 is preserved. A non-terminal run is kept on load, its conversation is re-registered, and the step at
-which it stopped is recorded (ADR-021). The service does not re-dispatch it on load.
+which it stopped is recorded (ADR-021). The service does not restart interrupted work on load. A run that was only waiting to verify goes back to waiting.
 
 Recovery is an **explicit operator action** (`ac-run-recover`) available only for failed runs. An
 archived failed run must be unarchived first. Recovery re-materializes the workspace and dispatches

@@ -146,3 +146,19 @@ describe('early draft policy', () => {
     }
   });
 });
+
+
+describe('native verification concurrency', () => {
+  it('accepts optional bounds on create and update', () => {
+    for (const nativeVerificationConcurrency of [1, 20]) {
+      expect(createProjectRequestSchema.parse({ ...validCreate, nativeVerificationConcurrency }).nativeVerificationConcurrency)
+        .toBe(nativeVerificationConcurrency);
+      expect(updateProjectRequestSchema.parse({ nativeVerificationConcurrency })).toEqual({ nativeVerificationConcurrency });
+    }
+  });
+
+  it.each([0, 21, -1, null, 1.5, '4'])('rejects %s at the wire boundary', nativeVerificationConcurrency => {
+    expect(createProjectRequestSchema.safeParse({ ...validCreate, nativeVerificationConcurrency }).success).toBe(false);
+    expect(updateProjectRequestSchema.safeParse({ nativeVerificationConcurrency }).success).toBe(false);
+  });
+});

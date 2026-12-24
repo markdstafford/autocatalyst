@@ -169,7 +169,10 @@ export const buildPauseBasisSchema = z.object({
 }).strict();
 
 export const buildPauseJournalSchema = z.object({
-  phase: z.enum(['pending', 'executing', 'settled']),
+  phase: z.enum(['pending', 'waiting', 'executing', 'settled']),
+  nativeOwner: z.object({ pid: z.number().int().positive(), start: z.string().min(1), boot: z.string().min(1) }).strict().optional(),
+  projectId: z.string().min(1).optional(),
+  rerunReservations: z.array(z.number().int().min(0).max(19)).max(20).optional(),
   tenant: z.string().min(1),
   runId: z.string().min(1),
   question: z.string(),

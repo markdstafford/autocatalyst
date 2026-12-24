@@ -289,6 +289,7 @@ export class DrizzleProjectRepository implements ProjectRepository {
       ...(parsed.verification ? { verification: parsed.verification } : {}),
       ...(parsed.earlyDraftPullRequest ? { earlyDraftPullRequest: parsed.earlyDraftPullRequest } : {}),
       ...(parsed.repairCheckNames ? { repairCheckNames: parsed.repairCheckNames } : {}),
+      nativeVerificationConcurrency: parsed.nativeVerificationConcurrency ?? 1,
       allowUnsandboxedHostVerification: parsed.allowUnsandboxedHostVerification ?? false,
       ...(parsed.agentSandbox !== undefined ? { agentSandbox: parsed.agentSandbox } : {}),
       createdAt: now,
@@ -309,6 +310,7 @@ export class DrizzleProjectRepository implements ProjectRepository {
       earlyDraftPullRequestJson: nullableJsonForRow(earlyDraftPullRequestPolicySchema, project.earlyDraftPullRequest),
       repairCheckNamesJson: nullableJsonForRow(repairCheckNamesSchema, project.repairCheckNames ?? null),
       verificationJson: nullableJsonForRow(projectVerificationSchema, project.verification ?? null),
+      nativeVerificationConcurrency: project.nativeVerificationConcurrency,
       allowUnsandboxedHostVerification: project.allowUnsandboxedHostVerification ? 1 : 0,
       agentSandboxJson: project.agentSandbox === undefined ? null : stringifyJsonValue(projectAgentSandboxSchema, project.agentSandbox),
       createdAt: project.createdAt,
@@ -377,6 +379,7 @@ export class DrizzleProjectRepository implements ProjectRepository {
     if (input.repairCheckNames !== undefined) {
       changes.repairCheckNamesJson = nullableJsonForRow(repairCheckNamesSchema, input.repairCheckNames);
     }
+    if (input.nativeVerificationConcurrency !== undefined) changes.nativeVerificationConcurrency = input.nativeVerificationConcurrency;
     if (input.allowUnsandboxedHostVerification !== undefined) {
       changes.allowUnsandboxedHostVerification = input.allowUnsandboxedHostVerification ? 1 : 0;
     }
@@ -412,6 +415,16 @@ export class DrizzleProjectRepository implements ProjectRepository {
     catch { return undefined; }
   }
 
+  /** Serialize a bounded native-place filesystem claim with project PATCH. */
+  withNativeVerificationLimit<T>(projectId: string, claim: (limit: number) => T): T {
+    return this.#database.drizzle.transaction(tx => {
+      const row = tx.select({ limit: projects.nativeVerificationConcurrency }).from(projects)
+        .where(eq(projects.id, projectId)).get();
+      if (!row) throw new Error('native_verification_project_missing');
+      return claim(row.limit);
+    }, { behavior: 'immediate' });
+  }
+
   #rowToProjectWithAgentSandboxState(row: typeof projects.$inferSelect): ProjectWithAgentSandboxState {
     const agentSandboxState = decodeProjectAgentSandbox(row.agentSandboxJson);
     const verification = this.#decodeVerification(row.verificationJson);
@@ -429,6 +442,7 @@ export class DrizzleProjectRepository implements ProjectRepository {
       ...(verification ? { verification } : {}),
       ...(row.earlyDraftPullRequestJson !== null ? { earlyDraftPullRequest: parseJsonValue(earlyDraftPullRequestPolicySchema, row.earlyDraftPullRequestJson) } : {}),
       ...(row.repairCheckNamesJson !== null ? { repairCheckNames: parseJsonValue(repairCheckNamesSchema, row.repairCheckNamesJson) } : {}),
+      nativeVerificationConcurrency: row.nativeVerificationConcurrency,
       allowUnsandboxedHostVerification: row.allowUnsandboxedHostVerification === 1,
       ...(agentSandboxState.kind === 'valid' ? { agentSandbox: agentSandboxState.value } : {}),
       createdAt: row.createdAt,

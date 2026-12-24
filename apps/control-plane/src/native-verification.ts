@@ -5,20 +5,84 @@ import { delimiter, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { verificationPlatformSchema, type VerificationPhaseEvidence } from '@autocatalyst/api-contract';
 import { fullGitSha, unstartedPhases, type VerificationExecutionPort, type VerificationExecutionResult } from '@autocatalyst/core';
-import { processGroupExists as group, VerificationLease, verificationLeaseHeld, verificationLeaseName } from './verification-lease.js';
+import { integrationLeaseName, processGroupExists as group, VerificationLease, verificationLeaseHeld, verificationLeaseName } from './verification-lease.js';
 
 import { createNativeScratch } from './native-verification-scratch.js';
-import { completion, git, gitDirectory, logLimit, noFollow, pack, safeTail, scratchFor, tailLimit } from './verification-host-files.js';
+import { completion, gitArgs, gitEnvironment, gitDirectory, logLimit, noFollow, safeTail, scratchFor, tailLimit } from './verification-host-files.js';
+
+import { nativeProcessIdentity, nativeOwnerLive, type VerificationPlace, type VerificationPlaces } from './verification-place.js';
+import type { Writable } from 'node:stream';
+
+function nativeGit(lease: VerificationLease, place: VerificationPlace | undefined, signal: AbortSignal, unproved: () => void) {
+  return async (cwd: string, args: string[], io?: { input: string | number; output: number | 'ignore' }) => {
+    signal.throwIfAborted();
+    const child = lease.launchNative('/usr/bin/git', [...gitArgs, ...args], { cwd, env: gitEnvironment }, 120_000, place,
+      io ? { input: typeof io.input === 'string' ? 'pipe' : io.input, output: io.output } : undefined);
+    const done = completion(child);
+    let forceDrain: NodeJS.Timeout | undefined;
+    let drainUnproved = false;
+    const stop = () => {
+      if (forceDrain) return;
+      group(child.pid, 'SIGKILL');
+      forceDrain = setTimeout(() => {
+        drainUnproved = true;
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }, 5000);
+    };
+    let length = 0;
+    let capped = false;
+    let timedOut = false;
+    const chunks: Buffer[] = [];
+    child.stdout?.on('data', (chunk: Buffer) => {
+      length += chunk.length;
+      if (length > logLimit) { capped = true; stop(); }
+      else chunks.push(chunk);
+    });
+    child.stderr?.resume();
+    if (typeof io?.input === 'string') {
+      const fd = child.stdio[3] as Writable;
+      fd.on('error', () => undefined);
+      fd.end(io.input + '\n');
+    }
+    const timer = setTimeout(() => { timedOut = true; stop(); }, 120_000);
+    signal.addEventListener('abort', stop, { once: true });
+    if (signal.aborted) stop();
+    // Detect inherited pipes even when the git leader exited normally.
+    let drainTimer: NodeJS.Timeout | undefined;
+    child.once('exit', () => { drainTimer = setTimeout(stop, 500); });
+    try {
+      const exit = await done;
+      // A drain timeout by itself cannot prove that a detached child stopped.
+      if (group(child.pid, 0) || drainUnproved) {
+        unproved();
+        throw new Error('verification_process_state_unknown');
+      }
+      lease.clearGroup();
+      place?.clearGroup();
+      signal.throwIfAborted();
+      if (capped || timedOut) throw new Error('verification_checkout_failed');
+      if (exit.code !== 0) throw Object.assign(new Error('verification_checkout_failed'), { code: exit.code });
+      return Buffer.concat(chunks, length);
+    } finally {
+      clearTimeout(timer);
+      clearTimeout(drainTimer);
+      clearTimeout(forceDrain);
+      signal.removeEventListener('abort', stop);
+    }
+  };
+}
 
 interface TrackedEntry { readonly path: string; readonly mode: string; readonly object: string }
 
-async function prepare(entryRoot: string, candidate: string, packPath: string, signal: AbortSignal) {
+async function prepare(entryRoot: string, candidate: string, packPath: string, runGit: ReturnType<typeof nativeGit>) {
+  const git = (cwd: string, ...args: string[]) => runGit(cwd, args);
   const checkout = join(entryRoot, 'checkout');
   const objectFormat = candidate.length === 64 ? 'sha256' : 'sha1';
   await mkdir(checkout);
   await git(checkout, 'init', '--quiet', '--template=', '--object-format=' + objectFormat);
   const packed = await open(packPath, 'r');
-  try { await pack(checkout, ['index-pack', '--stdin'], packed.fd, 'ignore', signal); }
+  try { await runGit(checkout, ['index-pack', '--stdin'], { input: packed.fd, output: 'ignore' }); }
   finally { await packed.close(); }
   await git(checkout, '-c', 'core.autocrlf=false', 'checkout', '--detach', '--quiet', candidate);
   const index = await git(checkout, 'ls-files', '--stage', '-z');
@@ -71,10 +135,11 @@ async function prepare(entryRoot: string, candidate: string, packPath: string, s
 export { sanitizeVerificationOutput } from '@autocatalyst/core';
 
 async function runPhase(input: {
-  command: string; timeoutSeconds: number; cwd: string; env: NodeJS.ProcessEnv; signal: AbortSignal; file: number; lease: VerificationLease
+  command: string; timeoutSeconds: number; cwd: string; env: NodeJS.ProcessEnv; signal: AbortSignal; file: number; lease: VerificationLease; place: VerificationPlace | undefined
 }) {
+  input.signal.throwIfAborted();
   const start = performance.now();
-  const child = input.lease.launch('/bin/sh', ['-c', input.command], { cwd: input.cwd, env: input.env });
+  const child = input.lease.launchNative('/bin/sh', ['-c', input.command], { cwd: input.cwd, env: input.env }, input.timeoutSeconds * 1000, input.place);
   let termination: VerificationPhaseEvidence['termination'];
   let grace: NodeJS.Timeout | undefined;
   let pipeDeadline: NodeJS.Timeout | undefined;
@@ -106,7 +171,7 @@ async function runPhase(input: {
     try {
       let offset = 0;
       while (offset < prefix.length) offset += writeSync(input.file, prefix, offset);
-    } catch { writeFailed = true; stop('output_limit'); return; }
+    } catch { writeFailed = true; stop('cleanup_unproved'); return; }
     size += prefix.length;
     tail = Buffer.concat([tail, prefix]).subarray(-tailLimit);
     if (prefix.length < chunk.length) stop('output_limit');
@@ -143,11 +208,13 @@ async function runPhase(input: {
 /** Trusted native fallback; disposable directories and environment hygiene are not isolation. */
 export function createNativeVerification(toolchainPath: string, warn?: (fields: {
   occurrenceId: string; stage: 'progress' | 'entry' | 'pack' | 'lease'; code: string;
-}) => void): VerificationExecutionPort {
+}) => void, places?: VerificationPlaces, identity = nativeProcessIdentity): VerificationExecutionPort {
   const platform = verificationPlatformSchema.safeParse(process.platform);
   const path = toolchainPath.split(delimiter).filter(isAbsolute).join(delimiter) || '/usr/bin:/bin';
   return {
     platform: process.platform,
+    nativeOwnerLive: owner => nativeOwnerLive(owner, identity),
+    ...(places ? { probeNativePlaces: (projectId: string) => places.probe(projectId) } : {}),
     async execute(input) {
       const phases = unstartedPhases(input.declaration);
       const blocked = (reason: string, hold = false) => ({ outcome: 'blocked' as const, reason, phases, hold });
@@ -157,10 +224,41 @@ export function createNativeVerification(toolchainPath: string, warn?: (fields: 
       if (!root) return blocked('verification_scratch_unavailable');
       const admin = await gitDirectory(input.repoRoot).catch(() => undefined);
       if (!admin) return blocked('verification_workspace_unavailable');
+      let place: VerificationPlace | undefined;
+      if (places) {
+        if (!input.admission?.projectId || !input.runId) return blocked('verification_host_lock_unavailable');
+        const admission = places.claim({ projectId: input.admission.projectId, runId: input.runId,
+          occurrenceId: input.occurrenceId, checkout: admin });
+        if (admission.kind === 'unavailable') return blocked('verification_host_lock_unavailable');
+        if (admission.kind === 'waiting') return { outcome: 'waiting', phases, waiting: {
+          state: admission.state, runIds: admission.runIds
+        } };
+        place = admission.place;
+      }
+      const unstarted = (reason: string, held = false) => {
+        try { place?.release(false); }
+        catch { return blocked('verification_host_lock_unavailable', true); }
+        return blocked(reason, held);
+      };
       let lease: VerificationLease | undefined;
-      try { lease = VerificationLease.acquire(join(admin, verificationLeaseName)); }
-      catch { return blocked('verification_scratch_unavailable'); }
-      if (!lease) return blocked('verification_process_state_unknown', true);
+      try {
+        if (input.signal.aborted || !await input.authorize()) return unstarted('verification_executor_unavailable');
+        if (input.beginNative) {
+          const start = identity.start(process.pid);
+          const boot = identity.boot();
+          if (!start || !boot) throw new Error('verification_identity_unavailable');
+          await input.beginNative({ pid: process.pid, start, boot });
+        }
+        input.signal.throwIfAborted();
+        if (!verificationLeaseHeld(join(admin, integrationLeaseName))) {
+          lease = VerificationLease.acquire(join(admin, verificationLeaseName), input.occurrenceId, identity);
+        }
+        if (!lease) return unstarted('verification_process_state_unknown', true);
+      } catch {
+        // No command was granted. A partially published checkout lease is
+        // still authoritative and must never be deleted from this path.
+        return unstarted('verification_scratch_unavailable', verificationLeaseHeld(join(admin, verificationLeaseName)));
+      }
       let hold = false;
       let cleanupFailed = false;
       const diagnose = (stage: 'progress' | 'entry' | 'pack' | 'lease', error: unknown) => {
@@ -181,19 +279,22 @@ export function createNativeVerification(toolchainPath: string, warn?: (fields: 
       let packScope: Awaited<ReturnType<typeof createNativeScratch>> | undefined;
       const run = async (lease: VerificationLease, hostPlatform: 'darwin' | 'linux'): Promise<VerificationExecutionResult> => {
         if (input.signal.aborted) return { outcome: 'canceled', phases };
+        const runGit = nativeGit(lease, place, input.signal, () => { hold = true; });
         packScope = await createNativeScratch(root, 'pack');
         const packPath = join(packScope.path, 'objects.pack');
         const candidate = fullGitSha.parse(input.candidateSha);
         const file = await open(packPath, 'wx', 0o600);
-        try { await pack(input.repoRoot, ['pack-objects', '--stdout', '--revs'], candidate, file.fd, input.signal); }
+        try { await runGit(input.repoRoot, ['pack-objects', '--stdout', '--revs'], { input: candidate, output: file.fd }); }
         finally { await file.close(); }
-        for (const [index, entry] of input.declaration.entries()) {
+        const runEntry = async (index: number, attempt: number): Promise<VerificationExecutionResult | 'rerun' | undefined> => {
+          const entry = input.declaration[index]!;
+          if (cleanupFailed) return blocked('verification_cleanup_failed');
           if (input.signal.aborted) return { outcome: 'canceled', phases };
           if (!await input.authorize()) return blocked('verification_executor_unavailable');
           const entryScope = await createNativeScratch(root, 'entry');
           const entryRoot = entryScope.path;
           try {
-            const prepared = await prepare(entryRoot, candidate, packPath, input.signal);
+            const prepared = await prepare(entryRoot, candidate, packPath, runGit);
             const env = {
               PATH: path, HOME: join(entryRoot, 'home'), TMPDIR: join(entryRoot, 'tmp'),
               XDG_CACHE_HOME: join(entryRoot, 'cache'), GIT_TERMINAL_PROMPT: '0',
@@ -202,17 +303,18 @@ export function createNativeVerification(toolchainPath: string, warn?: (fields: 
             };
             await Promise.all([env.HOME, env.TMPDIR, env.XDG_CACHE_HOME].map(path => mkdir(path, { mode: 0o700 })));
             for (const [phaseIndex, evidence] of phases.entries()) {
-              if (evidence.commandIndex !== index) continue;
+              if (evidence.commandIndex !== index || (evidence.attempt ?? 1) !== attempt) continue;
               const declaration = evidence.phase === 'setup' ? entry.setup! : entry;
               if (input.signal.aborted) return { outcome: 'canceled', phases };
               const logKey = randomUUID();
               const fd = openSync(join(root, 'verification-' + logKey + '.log'), constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | noFollow, 0o600);
               let result;
+              let logPersisted = true;
               try {
                 if (!await input.authorize()) return blocked('verification_executor_unavailable');
                 if (input.signal.aborted) return { outcome: 'canceled', phases };
                 if (input.reportProgress) {
-                  phases[phaseIndex] = { ...evidence, status: 'running', command: declaration.command, platform: hostPlatform };
+                  phases[phaseIndex] = { ...evidence, status: 'running', command: declaration.command, platform: hostPlatform, logKey };
                   if (!await progress()) {
                     phases[phaseIndex] = evidence;
                     return blocked('verification_progress_failed');
@@ -223,24 +325,34 @@ export function createNativeVerification(toolchainPath: string, warn?: (fields: 
                     return blocked('verification_executor_unavailable');
                   }
                 }
-                result = await runPhase({ ...declaration, cwd: prepared.checkout, env, signal: input.signal, file: fd, lease });
+                result = await runPhase({ ...declaration, cwd: prepared.checkout, env, signal: input.signal, file: fd, lease, place });
                 hold = result.hold;
-                if (!hold) lease.clearGroup();
-                try { fsyncSync(fd); } catch { return blocked('verification_log_unavailable', hold); }
+                if (!hold) { lease.clearGroup(); place?.clearGroup(); }
+                try { fsyncSync(fd); } catch { logPersisted = false; }
               } finally { closeSync(fd); }
-              if (result.writeFailed) return blocked('verification_log_unavailable', hold);
-              const termination = result.termination ?? (!await prepared.unchanged() ? 'tracked_mutation' : undefined);
+              const unchanged = !hold && await prepared.unchanged();
+              const termination = result.termination ?? (!unchanged ? 'tracked_mutation' : undefined);
               const canceled = input.signal.aborted || termination === 'canceled';
-              const passed = !canceled && !hold && !termination && result.exitCode === 0;
+              const passed = !canceled && !hold && !termination && !result.writeFailed && logPersisted && result.exitCode === 0;
               phases[phaseIndex] = {
                 ...evidence, status: canceled ? 'canceled' : passed ? 'passed' : 'failed',
                 command: declaration.command, platform: hostPlatform, exitCode: result.exitCode, signal: result.signal,
                 durationMs: result.durationMs, tail: result.tail, logKey,
-                ...(termination ? { termination, partial: termination === 'output_limit' } : {})
+                ...(termination ? { termination } : {}),
+                ...(termination === 'output_limit' || termination === 'timeout' || hold || result.writeFailed || !logPersisted
+                  ? { partial: true } : {})
               };
               if (canceled) return { outcome: 'canceled', phases, hold };
-              if (!passed) return { outcome: 'failed', phases, hold };
-              if (!await progress()) return blocked('verification_progress_failed');
+              const recorded = await progress();
+              if (termination === 'timeout') return blocked('verification_timeout', hold);
+              if (!recorded) return blocked('verification_progress_failed', hold);
+              if (result.writeFailed || !logPersisted) return blocked('verification_log_unavailable', hold);
+              if (termination === 'cleanup_unproved') return blocked('verification_process_state_unknown', hold);
+              if (!passed) {
+                if (attempt === 1 && evidence.phase === 'check' && !termination && !hold &&
+                    unchanged && result.exitCode !== null && result.exitCode !== 0 && result.signal === null) return 'rerun';
+                return { outcome: 'failed', phases, hold };
+              }
             }
           } finally {
             // A failure inside runPhase can bypass its normal shutdown result.
@@ -249,24 +361,47 @@ export function createNativeVerification(toolchainPath: string, warn?: (fields: 
           }
           if (hold) return blocked('verification_process_state_unknown', true);
           if (cleanupFailed) return blocked('verification_cleanup_failed');
+          return undefined;
+        };
+        for (let index = 0; index < input.declaration.length; index++) {
+          let result = await runEntry(index, 1);
+          if (result === 'rerun') {
+            if (hold || cleanupFailed || !await input.authorize()) {
+              return blocked(hold ? 'verification_process_state_unknown' : cleanupFailed
+                ? 'verification_cleanup_failed' : 'verification_executor_unavailable', hold);
+            }
+            if (input.signal.aborted) return { outcome: 'canceled', phases };
+            const first = phases.filter(row => row.commandIndex === index);
+            const insertion = phases.findIndex(row => row.commandIndex > index);
+            phases.splice(insertion === -1 ? phases.length : insertion, 0,
+              ...first.map(({ phase, name, commandIndex }) => ({ phase, name, commandIndex, attempt: 2, status: 'not_run' as const })));
+            try { await input.reserveRerun?.(index, phases); }
+            catch (error) { diagnose('progress', error); return blocked('verification_progress_failed'); }
+            result = await runEntry(index, 2);
+          }
+          if (result && result !== 'rerun') return result;
         }
         return { outcome: 'passed', phases };
       };
       const result = await run(lease, platform.data).catch((error: unknown) => {
         const code = error instanceof Error ? error.message : '';
+        hold ||= code === 'verification_process_state_unknown' || lease.groupIsLive();
         return blocked(['verification_checkout_submodule', 'verification_checkout_transformed'].includes(code)
           ? code : 'verification_checkout_or_log_unavailable', hold);
       });
+      hold ||= lease.groupIsLive();
       if (!hold && packScope) await retire('pack', packScope);
       let releaseFailed = false;
       try { lease.release(hold); } catch (error) { releaseFailed = true; diagnose('lease', error); }
+      try { place?.release(hold || releaseFailed); } catch (error) { releaseFailed = true; diagnose('lease', error); }
       if (input.signal.aborted || result.outcome === 'canceled') return { outcome: 'canceled', phases, hold: hold || releaseFailed };
       if (hold) return { ...result, hold: true };
+      if (result.outcome === 'blocked' && result.reason === 'verification_timeout') return { ...result, hold: releaseFailed };
       return cleanupFailed || releaseFailed ? blocked('verification_cleanup_failed', releaseFailed) : result;
     },
     async workspaceHeld(repoRoot, occurrenceId) {
       try {
-        return verificationLeaseHeld(join(await gitDirectory(repoRoot), verificationLeaseName), occurrenceId);
+        return verificationLeaseHeld(join(await gitDirectory(repoRoot), verificationLeaseName), occurrenceId, identity);
       } catch { return occurrenceId !== undefined; }
     },
     async readLog(repoRoot, logKey) {

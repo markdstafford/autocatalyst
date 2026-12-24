@@ -765,7 +765,7 @@ Provider composition test seams:
 
 Runtime startup applies committed migrations with `migrateSqliteDatabase(database)`. Use the Drizzle Kit command only to generate future migrations from `packages/persistence/src/schema.ts`; do not require migration generation before running tests or the app.
 
-`packages/persistence/src/__tests__/run-lifecycle-integration.spec.ts` seeds runs with current repositories, then rewinds the schema and journal to pre-0018 to test legacy workflow enrollment. Keep the fixture's schema rewind in sync with new migrations (including the 0022 session evidence column) so the upgrade can replay them.
+`packages/persistence/src/__tests__/run-lifecycle-integration.spec.ts` seeds runs with current repositories, then rewinds the schema and journal to pre-0018 to test legacy workflow enrollment. Rewind both together: leaving the 0024 `native_verification_concurrency` column after deleting its journal entry makes the replay attempt to add it twice. `packages/persistence/src/project-agent-sandbox.spec.ts` migrates a historical project row through the latest journal and compares the entire row, including the 0024 default of 1.
 
 ## Package generation path
 
@@ -836,3 +836,24 @@ Use the established initial tags as examples:
 - Provider dependencies belong to their adapter packages; real dispatch wires safe metadata loggers. Runtime skill preparation reports requested/resolved refs and delivery mode; log output never proves model compliance by itself.
 
 - Routing dispatch bridge: `apps/control-plane/src/server.ts` `createRoutingProfileResolver` revalidates a table-required distinct role group when the per-session factory encounters the single-role guard. Regression coverage in `model-routing.integration.spec.ts` checks both roles and rejects same-model collisions.
+
+### Native verification admission and attempts
+
+- `apps/control-plane/src/verification-place.ts` manages OS-account roots, numbered project places,
+  bounded owner observations, generation retirement and probe-only status. The live limit read and
+  exclusive directory claim use `DrizzleProjectRepository.withNativeVerificationLimit`; no processes
+  or durable record writes run inside that SQLite transaction.
+- `native-verification.ts` gates Git preparation and commands through `verification-lease.ts`; native
+  grants record group identity and a boot-relative deadline in both leases before execution.
+  The initial failure and a private reservation precede a fresh checkout for the same check.
+- `packages/core/src/orchestrator.ts` parks native waits on their open verification/build occurrence
+  and probes outside dispatch. Probe settlement rearms only the same still-waiting occurrence;
+  failed wakeups do not turn a wait into a run failure. An exact proof claim or repair lane claim
+  can be relinquished under checkpoint CAS while the intent is still waiting. Executing intent
+  still forbids replay. `build-pause-verification.ts` retains attempts as diagnostic evidence, not approval.
+- `run-verification.ts` validates attempt tuples and selects effective results. A timeout or
+  `cleanup_unproved` phase cannot admit repair, even if its group later drains and releases custody.
+- See [project verification](project-verification.md) for host cutover, recovery, and offline place
+  retirement. Focused coverage includes `verification-place.spec.ts` and `verification-lease.spec.ts`
+  for host custody, `fake/fake-mode.integration.spec.ts` for real contention, gate stops and build
+  pauses, and `publication-git.spec.ts` for waiting exact and repair claims at restart.

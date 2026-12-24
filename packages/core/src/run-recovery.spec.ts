@@ -7,6 +7,7 @@ import {
   resolveRecoveryPlan,
   RecoveryPlanError
 } from './run-recovery.js';
+import { repairHandoff } from './run-verification.js';
 
 const ts = '2026-10-28T00:00:00.000Z';
 
@@ -109,16 +110,29 @@ describe('verification handoff recovery', () => {
       const sha = 'a'.repeat(40);
       const binding = { repository: 'fixtures/repo', base: 'main', branch: 'feature/run',
         sourceSha: sha, targetSha: sha, candidateSha: sha };
+      const failedPhase = { name: 'check', commandIndex: 0, phase: 'check', status: 'failed',
+        logKey: 'a1234567-aaaa-4aaa-aaaa-a123456789ab' };
       const input = { hasCommittedCheckpoints: false, stoppedStep: { ...stopped, checkpointResult: {
-        kind: 'verification_slot', activity: { kind: 'project_verification', key: stopped.id, timestamp: ts, placement, outcome: 'failed', ...binding },
+        kind: 'verification_slot', activity: { kind: 'project_verification', key: stopped.id, timestamp: ts, placement, outcome: 'failed', testedSha: sha, phases: [failedPhase], ...binding },
         repairHandoff: { runId: stopped.runId, occurrenceId: stopped.id, placement, trigger: 'verification_failed',
-          failedPhase: { name: 'check', commandIndex: 0, phase: 'check', status: 'failed', logKey: 'a1234567-aaaa-4aaa-aaaa-a123456789ab' },
+          failedPhase,
           returnSlot, ...binding }
       } } };
       expect(resolveRecoveryPlan(input)).toMatchObject({ mode: 'resume', reDispatchStep: 'implementation.integrate_before_build', baseKind: 'run_branch' });
       expect(resolveRecoveryPlan({ ...input, explicitMode: 'resume' })).toEqual(resolveRecoveryPlan(input));
       expect(resolveRecoveryPlan({ ...input, explicitMode: 'start_over' })).toMatchObject({ mode: 'start_over', reDispatchStep: startOver,
         baseKind: 'current_default_branch' });
+      // An older writer may have emitted a handoff for a phase whose worker
+      // lingered. Even a handoff missing that termination cannot hide the recorded stop.
+      expect(repairHandoff(input.stoppedStep)).toBeDefined();
+      const checkpoint = input.stoppedStep.checkpointResult;
+      const uncertain = { ...failedPhase, termination: 'cleanup_unproved' };
+      for (const primary of [failedPhase, uncertain]) {
+        expect(repairHandoff({ ...stopped, checkpointResult: { ...checkpoint,
+          activity: { ...checkpoint.activity, phases: [uncertain] },
+          repairHandoff: { ...checkpoint.repairHandoff, failedPhase: primary }
+        } })).toBeUndefined();
+      }
     }
   );
 

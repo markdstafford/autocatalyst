@@ -49,6 +49,7 @@ import type {
  */
 export interface UpdateProjectInput {
   readonly verification?: Project['verification'] | null;
+  readonly nativeVerificationConcurrency?: number;
   readonly allowUnsandboxedHostVerification?: boolean;
   readonly earlyDraftPullRequest?: Project['earlyDraftPullRequest'] | null;
   readonly repairCheckNames?: readonly string[] | null;

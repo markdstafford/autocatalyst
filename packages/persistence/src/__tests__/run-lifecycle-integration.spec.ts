@@ -55,6 +55,7 @@ describe('feature run lifecycle integration', () => {
         sqlite.exec('ALTER TABLE runs DROP COLUMN early_draft_pull_request_json');
         sqlite.exec('ALTER TABLE pull_requests DROP COLUMN draft_json');
         sqlite.exec('ALTER TABLE pull_requests DROP COLUMN publication_stage');
+        sqlite.exec('ALTER TABLE projects DROP COLUMN native_verification_concurrency');
         const workflowVariantMigrationTime = 1796007600000; // _journal.json: 0018_run_workflow_variant
         sqlite.prepare('DELETE FROM __drizzle_migrations WHERE created_at >= ?').run(workflowVariantMigrationTime);
         await migrateSqliteDatabase(db);

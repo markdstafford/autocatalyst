@@ -64,11 +64,14 @@ export const projects = sqliteTable('projects', {
   verificationJson: text('verification_json'),
   earlyDraftPullRequestJson: text('early_draft_pull_request_json'),
   repairCheckNamesJson: text('repair_check_names_json'),
+  nativeVerificationConcurrency: integer('native_verification_concurrency').notNull().default(1),
   allowUnsandboxedHostVerification: integer('allow_unsandboxed_host_verification').notNull().default(0),
   agentSandboxJson: text('agent_sandbox_json'),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull()
-});
+}, table => [
+  check('projects_native_verification_concurrency', sql`typeof(${table.nativeVerificationConcurrency}) = 'integer' AND ${table.nativeVerificationConcurrency} BETWEEN 1 AND 20`)
+]);
 
 export const conversations = sqliteTable('conversations', {
   id: text('id').primaryKey(),

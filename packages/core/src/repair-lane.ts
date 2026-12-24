@@ -130,7 +130,7 @@ export interface RepairLaneStore {
   held(runId: string): Promise<boolean>;
   stopped(runId: string): Promise<RepairAttempt | null>;
   clearDrainedHold(attempt: RepairAttempt, now: string): Promise<void>;
-  resume(input: { readonly attempt: RepairAttempt; readonly candidateSha: string; readonly now: string }): Promise<OrchestratedRunResult | null>;
+  resume(input: { readonly attempt: RepairAttempt; readonly candidateSha: string; readonly now: string; readonly recheck?: boolean }): Promise<OrchestratedRunResult | null>;
   recoverable(): Promise<readonly RepairAttempt[]>;
   recoverDraftPublication?(attempt: RepairAttempt, now: string): Promise<boolean>;
   preparePublication(attempt: RepairAttempt, intent: {
@@ -138,6 +138,7 @@ export interface RepairLaneStore {
     readonly attestation: NonNullable<ReturnType<typeof import('./pr-publication.js').publicationAttestation>>;
   }, now: string): Promise<boolean>;
   publishing(attempt: RepairAttempt, receipt: import('./pr-publication.js').PublicationPushReceipt, now: string, checkpoint?: JsonValue): Promise<boolean>;
+  parkVerification?(attempt: RepairAttempt, checkpoint: JsonValue, now: string, expectedCheckpoint?: JsonValue): Promise<boolean>;
   claim(attempt: RepairAttempt, epoch: string, now: string): Promise<RepairAttempt | null>;
   recordEdit(attempt: RepairAttempt, checkpoint: JsonValue): Promise<boolean>;
   move(input: {

@@ -1,5 +1,6 @@
 import Fastify from 'fastify';
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs, { appendFile, mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1042,7 +1043,7 @@ describe('shared repair workflow', () => {
   it.each(['late write during CI repair', 'local verification', 'before build conflict', 'non-required CI', 'later PR conflict',
     'human change request', 'retry with one CI slot', 'attempt exhaustion', 'disabled then human', 'material return',
     'delayed confirmation', 'legacy lifetime carryover', 'conflict cleared without a push',
-    'multi-round repair', 'round cap retries', 'queued restart', 'claimed restart', 'VM repair restart', 'independent admissions',
+    'multi-round repair', 'round cap retries', 'queued restart', 'claimed restart', 'VM repair restart', 'native repair wait claim restart', 'independent admissions',
     'PR closed during conflict repair', 'rejected dirty round retries', 'rejected ambiguous head holds',
     'permanent provider stop', 'rejected conflict edit retries', 'undrained repair writer holds',
     'last candidate local pass', 'last candidate local fail', 'last candidate no baseline change', 'last candidate CI pass',
@@ -1076,9 +1077,11 @@ describe('shared repair workflow', () => {
       const lateWrite = scenario === 'late write during CI repair';
       let cleanupAttempts = 0;
       const vmRestart = scenario === 'VM repair restart';
+      const nativeWaitRestart = scenario === 'native repair wait claim restart';
+      let repairPlacesBusy = nativeWaitRestart;
       let interruptVmRepair = vmRestart;
       const localFailure = localPass || targetDrift || ['local verification', 'last candidate local fail',
-        'last candidate no baseline change', 'last candidate dirty reviewer'].includes(scenario) || vmRestart;
+        'last candidate no baseline change', 'last candidate dirty reviewer'].includes(scenario) || vmRestart || nativeWaitRestart;
       let resumedReview = false;
       const project = await repos.projects.create({ owner, tenant: owner.tenantId, displayName: 'Repair fixture',
         repoUrl: `file://${f.remote}`, hostRepository: { provider: 'github', owner: 'test', name: 'repo' },
@@ -1367,6 +1370,8 @@ describe('shared repair workflow', () => {
         resolveWorkspaceContext: async () => ({ workspaceRepoRoot: f.work, workspaceHandle: branch }),
         verification: { prepare: async () => undefined, executor: {
           platform: 'darwin', readLog: async () => null,
+          ...(nativeWaitRestart ? { probeNativePlaces: () => repairPlacesBusy
+            ? { kind: 'waiting' as const, state: 'busy' as const, runIds: [] } : { kind: 'available' as const } } : {}),
           ...(vmRestart ? {
             workspaceHeld: async () => false,
             admit: async () => ({ kind: 'eligible' as const, executor: { kind: 'local_ubuntu_vm' as const,
@@ -1377,6 +1382,10 @@ describe('shared repair workflow', () => {
           execute: async input => {
             expect(await input.authorize()).toBe(true);
             expect(input.candidateSha).toBe(await f.gitPort.readCandidate(f.input));
+            if (nativeWaitRestart && edits > 0 && repairPlacesBusy) return { outcome: 'waiting',
+              waiting: { state: 'busy', runIds: [] },
+              phases: [{ commandIndex: 0, name: 'Tests', phase: 'check', status: 'not_run' }] };
+            if (nativeWaitRestart) await input.beginNative?.({ pid: process.pid, start: 'fixture', boot: 'fixture' });
             verified++;
             tested.push(input.candidateSha);
             if (lateWrite) {
@@ -1686,6 +1695,33 @@ describe('shared repair workflow', () => {
         expect(historical?.checkpointResult).not.toHaveProperty('testEditEvidence');
         expect(tested).toEqual([head]);
         expect(pushes).toBe(0);
+        return;
+      }
+      if (nativeWaitRestart) {
+        const active = await vi.waitFor(async () => {
+          const attempt = await lanes.active(scope.runId);
+          expect(attempt).toMatchObject({ state: 'queued', ordinal: 1 });
+          expect((await repos.runSteps.findById(attempt!.stepId))?.checkpointResult)
+            .toMatchObject({ nativeIntent: { phase: 'waiting' } });
+          return attempt!;
+        }, { timeout: 7500 });
+        await orchestrator.stopDispatching();
+        // Model a service dying after the durable wakeup claim, before beginNative.
+        expect(await lanes.claim(active, '2000000000:retired', clock())).toMatchObject({ state: 'claimed' });
+        const waiting = await repos.runSteps.findById(active.stepId);
+        orchestrator = createOrchestrator(0);
+        await orchestrator.restoreRepairs();
+        expect(await lanes.active(scope.runId)).toMatchObject({ state: 'queued', ownerEpoch: null, stepId: active.stepId });
+        expect(await repos.runSteps.findById(active.stepId)).toEqual(waiting);
+        expect(verified).toBe(1);
+        repairPlacesBusy = false;
+        await vi.waitFor(async () => expect(await repos.runs.findById(scope.runId))
+          .toMatchObject({ currentStep: 'implementation.human_review' }), { timeout: 7500 });
+        expect((await repos.runSteps.findById(active.stepId))?.checkpointResult)
+          .toMatchObject({ repair: { attempt: 1 }, activity: { outcome: 'passed' } });
+        expect(verified).toBe(2);
+        expect(edits).toBe(1);
+        expect(await lanes.held(scope.runId)).toBe(false);
         return;
       }
       if (vmRestart) {
@@ -2034,7 +2070,7 @@ describe('shared repair workflow', () => {
 
 describe('exact reviewed candidate through the normal flow', () => {
   it.each([
-    'reviewed pause', 'verification stop', 'finalizer stop', 'direct attachment',
+    'reviewed pause', 'verification stop', 'exact native wait claim restart', 'finalizer stop', 'direct attachment',
     'frozen creation', 'frozen attachment', 'freeze cache failure', 'frozen stop remote drift',
     'frozen attachment retry', 'direct attachment rollback', 'direct attachment changes during association',
     'guidance race', 'ordinary Recover race', 'finalizer stop target drift', 'finalizer stop no checks'
@@ -2114,7 +2150,9 @@ describe('exact reviewed candidate through the normal flow', () => {
         writeFile: ({ relativePath, contents }: { relativePath: string; contents: string }) => writeFile(join(f.work, relativePath), contents)
       };
       let approvals = 0, builds = 0, reviewHead: string | undefined;
-      let blockVerifier = scenario === 'verification stop' || scenario === 'ordinary Recover race';
+      const exactWaitRestart = scenario === 'exact native wait claim restart';
+      let exactPlacesBusy = false;
+      let blockVerifier = scenario === 'verification stop' || scenario === 'ordinary Recover race' || exactWaitRestart;
       let blockFinalizer = scenario.startsWith('finalizer stop');
       const tested: { id: string; head: string }[] = [];
       const finalized: string[] = [];
@@ -2139,8 +2177,14 @@ describe('exact reviewed candidate through the normal flow', () => {
           }
         } },
         verification: { prepare: async () => undefined, executor: {
-          platform: 'darwin', readLog: async () => null, execute: async input => {
+          platform: 'darwin', readLog: async () => null,
+          ...(exactWaitRestart ? { probeNativePlaces: () => exactPlacesBusy
+            ? { kind: 'waiting' as const, state: 'busy' as const, runIds: [] } : { kind: 'available' as const } } : {}),
+          execute: async input => {
             expect(await input.authorize?.()).toBe(true);
+            if (exactPlacesBusy) return { outcome: 'waiting', waiting: { state: 'busy', runIds: [] },
+              phases: [{ ...phase, status: 'not_run' }] };
+            if (exactWaitRestart) await input.beginNative?.({ pid: process.pid, start: 'fixture', boot: 'fixture' });
             tested.push({ id: input.occurrenceId, head: input.candidateSha });
             if (blockVerifier) {
               blockVerifier = false;
@@ -2287,7 +2331,7 @@ describe('exact reviewed candidate through the normal flow', () => {
           updatedAt: clock(), threadEntry: { id: 'ordinary-review', author: owner, body: 'Settled using the ordinary feedback action', createdAt: clock() } });
       }
       await dispatch('implementation.verify');
-      if (scenario === 'verification stop' || scenario === 'ordinary Recover race') {
+      if (scenario === 'verification stop' || scenario === 'ordinary Recover race' || exactWaitRestart) {
         await dispatch('failed');
         const fail = await open('failed');
         assertResponse(await request('recover', { candidateRecovery: { failedStepId: fail.id, candidateSha: R } }), 400);
@@ -2312,6 +2356,32 @@ describe('exact reviewed candidate through the normal flow', () => {
         expect(results.map(result => result.statusCode).sort()).toEqual([200, 409]);
         orchestrator = make();
         await dispatch('implementation.verify');
+        if (exactWaitRestart) {
+          exactPlacesBusy = true;
+          await dispatch('implementation.verify');
+          const waiting = await open('implementation.verify');
+          expect(waiting.checkpointResult).toMatchObject({ nativeIntent: { phase: 'waiting' }, exactCandidate: { candidateSha: R } });
+          expect(waiting.checkpointResult).not.toHaveProperty('exactCandidate.claim');
+          await orchestrator.stopDispatching();
+          // Model a crash after the exact wakeup claim but before any execution intent.
+          asInternalSqliteDatabase(db).client.prepare(`UPDATE run_steps SET checkpoint_result_json =
+            json_set(checkpoint_result_json, '$.exactCandidate.claim', json(?)) WHERE id = ?`)
+            .run(JSON.stringify({ token: randomUUID(), pid: 2_000_000_000 }), waiting.id);
+          orchestrator = make();
+          await orchestrator.restoreBuildPauses();
+          const restored = await open('implementation.verify');
+          expect(restored.id).toBe(waiting.id);
+          expect(restored.checkpointResult).toEqual(waiting.checkpointResult);
+          expect(tested).toHaveLength(1);
+          exactPlacesBusy = false;
+          await vi.waitFor(async () => expect((await repos.runSteps.findById(waiting.id))?.checkpointResult)
+            .toMatchObject({ activity: { outcome: 'passed', candidateSha: R } }), { timeout: 7500 });
+          expect(tested).toHaveLength(2);
+          expect(tested.at(-1)).toEqual({ id: waiting.id, head: R });
+          expect(builds).toBe(1);
+          await orchestrator.stopDispatching();
+          return;
+        }
       }
       await dispatch('implementation.testing_guide');
       await dispatch('implementation.human_review');

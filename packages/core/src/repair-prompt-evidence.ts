@@ -2,7 +2,7 @@ import type { Artifact, Run, RunStep, VerificationPhaseEvidence } from '@autocat
 import { normalBuildHistory, readStoredBuildSummary } from './implementation-summary.js';
 import type { RepairDecision } from './pr-ci-repair.js';
 import type { PublicationWorkspace } from './pr-publication.js';
-import { pinDeclaration, repairHandoff, verificationCheckpoint, type VerificationRepairHandoff } from './run-verification.js';
+import { phaseAttempt, samePhaseAttempt, pinDeclaration, repairHandoff, verificationCheckpoint, type VerificationRepairHandoff } from './run-verification.js';
 import { parseSpecFrontmatter } from './spec-frontmatter.js';
 
 type FailedCheck = Extract<VerificationRepairHandoff, { trigger: 'verification_failed' }>;
@@ -11,7 +11,7 @@ export interface RepairLocalLog {
   readonly source: 'original' | 'latest' | 'original and latest';
   readonly occurrenceId: string;
   readonly testedSha: string;
-  readonly phase: Pick<VerificationPhaseEvidence, 'name' | 'phase' | 'commandIndex' | 'exitCode' | 'signal' | 'termination'>;
+  readonly phase: Pick<VerificationPhaseEvidence, 'name' | 'phase' | 'commandIndex' | 'attempt' | 'exitCode' | 'signal' | 'termination'>;
   readonly command: string;
   readonly output?: string;
   readonly partial?: boolean;
@@ -105,11 +105,15 @@ export async function loadRepairPromptEvidence(input: {
         handoff.repository !== hint.repository || handoff.branch !== hint.branch || handoff.base !== hint.base ||
         handoff.repository !== workspace.repository || handoff.branch !== workspace.branch || handoff.base !== workspace.base ||
         handoff.failedPhase.name !== hint.failedPhase.name || handoff.failedPhase.phase !== hint.failedPhase.phase ||
-        handoff.failedPhase.commandIndex !== hint.failedPhase.commandIndex || handoff.failedPhase.logKey !== hint.failedPhase.logKey) {
+        !samePhaseAttempt(handoff.failedPhase, hint.failedPhase) || handoff.failedPhase.logKey !== hint.failedPhase.logKey ||
+        (!!hint.initialFailedCheck !== !!handoff.initialFailedCheck) ||
+        (hint.initialFailedCheck && handoff.initialFailedCheck &&
+          (!samePhaseAttempt(hint.initialFailedCheck, handoff.initialFailedCheck) ||
+            hint.initialFailedCheck.logKey !== handoff.initialFailedCheck.logKey))) {
       rejected = true;
       continue;
     }
-    const key = [handoff.occurrenceId, handoff.failedPhase.commandIndex, handoff.failedPhase.phase].join(':');
+    const key = [handoff.occurrenceId, handoff.failedPhase.commandIndex, handoff.failedPhase.phase, phaseAttempt(handoff.failedPhase)].join(':');
     selected.set(key, { handoff, source: selected.has(key) ? 'original and latest' : source });
   }
   const localLogs: RepairLocalLog[] = [];
@@ -117,23 +121,29 @@ export async function loadRepairPromptEvidence(input: {
     const checkpoint = verificationCheckpoint(history.find(row => row.id === handoff.occurrenceId && row.runId === run.id));
     const activity = checkpoint?.activity;
     const pin = checkpoint?.pin;
-    const { commandIndex, phase, name } = handoff.failedPhase;
-    const entry = pin?.declaration?.[commandIndex];
-    const command = phase === 'setup' ? entry?.setup?.command : entry?.command;
-    const failed = activity?.phases?.find(item => item.commandIndex === commandIndex && item.phase === phase);
-    if (!pin || pin.digest !== pinDeclaration(pin.declaration).digest || activity?.declarationDigest !== pin.digest ||
-        activity.kind !== 'project_verification' || activity.testedSha !== handoff.candidateSha || !command ||
-        entry?.name !== name || failed?.name !== name || failed.status !== 'failed' ||
-        (failed.command !== undefined && failed.command !== command) || failed.logKey !== handoff.failedPhase.logKey) {
-      rejected = true;
-      continue;
+    const rows = handoff.initialFailedCheck ? [handoff.initialFailedCheck, handoff.failedPhase] : [handoff.failedPhase];
+    for (const row of rows) {
+      const { commandIndex, phase, name } = row;
+      const entry = pin?.declaration?.[commandIndex];
+      const command = phase === 'setup' ? entry?.setup?.command : entry?.command;
+      const failed = activity?.phases?.find(item => samePhaseAttempt(item, row));
+      if (!pin || pin.digest !== pinDeclaration(pin.declaration).digest || activity?.declarationDigest !== pin.digest ||
+          activity.kind !== 'project_verification' || activity.testedSha !== handoff.candidateSha || !command ||
+          entry?.name !== name || failed?.name !== name || failed.status !== 'failed' ||
+          (failed.command !== undefined && failed.command !== command) || failed.logKey !== row.logKey) {
+        rejected = true;
+        continue;
+      }
+      if (localLogs.some(log => log.occurrenceId === handoff.occurrenceId && log.phase.commandIndex === commandIndex &&
+          log.phase.phase === phase && (log.phase.attempt ?? 1) === phaseAttempt(row))) continue;
+      const log = failed.logKey ? await input.readLog?.(failed.logKey).catch(() => null) : null;
+      const { exitCode, signal, termination, tail, partial } = failed;
+      localLogs.push({ source, occurrenceId: handoff.occurrenceId, testedSha: handoff.candidateSha, command,
+        phase: { commandIndex, phase, name, ...(failed.attempt === undefined ? {} : { attempt: failed.attempt }),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(signal !== undefined ? { signal } : {}), ...(termination ? { termination } : {}) },
+        ...(log?.length ? { output: log.toString('utf8') } : {}), ...(partial ? { partial } : {}), ...(tail ? { tail } : {}) });
     }
-    const log = failed.logKey ? await input.readLog?.(failed.logKey).catch(() => null) : null;
-    const { exitCode, signal, termination, tail, partial } = failed;
-    localLogs.push({ source, occurrenceId: handoff.occurrenceId, testedSha: handoff.candidateSha, command,
-      phase: { commandIndex, phase, name, ...(exitCode !== undefined ? { exitCode } : {}),
-        ...(signal !== undefined ? { signal } : {}), ...(termination ? { termination } : {}) },
-      ...(log?.length ? { output: log.toString('utf8') } : {}), ...(partial ? { partial } : {}), ...(tail ? { tail } : {}) });
   }
   return { localLogs, ...(rejected ? { localLogRejected: true } : {}), ...(spec ? { spec } : {}), ...(buildSummary ? { buildSummary } : {}) };
 }

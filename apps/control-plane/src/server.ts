@@ -1,3 +1,4 @@
+import { VerificationPlaces } from './verification-place.js';
 import { createDocsGit } from './docs-git.js';
 import { DOCS_UPDATE_SCHEMA_ID, docsUpdateResultSchema, type DocsReadinessCategory } from '@autocatalyst/api-contract';
 import { DrizzleDocsStore } from '@autocatalyst/persistence';
@@ -283,6 +284,8 @@ export interface ControlPlaneServerOptions {
   readonly convergenceEngine?: ConvergenceEngine;
   /** Scripted verifier seam for lifecycle tests. Live project authorization still applies. */
   readonly verificationExecutor?: VerificationExecutionPort;
+  /** Host identity and private account root seam for native integration fixtures. */
+  readonly nativeVerificationHost?: ConstructorParameters<typeof VerificationPlaces>[2];
   readonly verificationDeployment?: ControlPlaneAppConfig['verificationDeployment'];
   /**
    * GitHub username or service identity to stamp as specced_by on spec.author results.
@@ -2372,11 +2375,18 @@ export async function createControlPlaneServer(
       ...(stored.provisionedBaseSha ? { provisionedBase: stored.provisionedBaseSha } : {}) };
   };
 
+  const verificationConfig = options.verificationDeployment ?? { hostFallback: 'project_opt_in', sandbox: 'none' };
+  const nativePlaces = !options.verificationExecutor && verificationConfig.sandbox === 'none' &&
+    verificationConfig.hostFallback === 'project_opt_in' ? new VerificationPlaces(
+      (projectId, claim) => domainRepos.projects.withNativeVerificationLimit(projectId, claim),
+      () => app.log.warn({ code: 'verification_host_lock_unavailable' }, 'Native verification place root is unavailable.'), options.nativeVerificationHost,
+      fields => app.log.info({ ...fields, event: 'native_verification_place_acquired' }, 'Native verification place acquired.')
+    ) : undefined;
   const verificationExecutor = options.verificationExecutor ?? createDeploymentVerification(
-    options.verificationDeployment ?? { hostFallback: 'project_opt_in', sandbox: 'none' },
+    verificationConfig,
     process.env['PATH'] ?? '/usr/bin:/bin',
     options.workspaceRoots ? [options.workspaceRoots.reposRoot, options.workspaceRoots.workspacesRoot] : [],
-    fields => app.log.warn({ ...fields, event: 'native_verification_error' }, 'Native verification operation failed.')
+    fields => app.log.warn({ ...fields, event: 'native_verification_error' }, 'Native verification operation failed.'), nativePlaces, options.nativeVerificationHost?.identity
   );
   const prepareVerificationWorkspace = async (run: Run) => {
     if (!options.workspaceRoots) throw new Error('Workspace roots are unavailable.');
@@ -2660,7 +2670,7 @@ export async function createControlPlaneServer(
       }
       // Without a recorded workspace there is nothing to recover or fence.
       if (await docsStore.pending({ runId: run.id, tenant: run.tenant }) || await orchestrator.hasPendingBuildPause(run) ||
-          await orchestrator.hasPendingVmVerification(run) || await orchestrator.hasAdmittedExactCandidate(run)) return null;
+          await orchestrator.hasPendingVerificationExecution(run) || await orchestrator.hasAdmittedExactCandidate(run)) return null;
       const repairs = await repairRepository.listByRun(run.id, run.tenant);
       if (repairs.some(row => row.workspaceHold || row.currentStepId !== null)) return null;
       if (await repairLaneRepository.active(run.id) || await repairLaneRepository.held(run.id)) return null;
@@ -2735,7 +2745,7 @@ export async function createControlPlaneServer(
   if (options.workspaceRoots && options.autoDispatch?.enabled !== false) {
     for (const run of await domainRepos.runs.listNonTerminal()) {
       // Recovery owns lane claims and existing push receipts, not the generic verification upgrader.
-      if (await repairLaneRepository.active(run.id)) continue;
+      if (await repairLaneRepository.active(run.id) || await orchestrator.hasWaitingNativeVerification(run)) continue;
       const scope = { runId: run.id, tenant: run.tenant };
       const draftStep = run.earlyDraftPullRequest && ['implementation.draft_open', 'implementation.testing_guide', 'pr.open'].includes(run.currentStep);
       const reenter = verificationSlot(run.currentStep) !== undefined || draftStep

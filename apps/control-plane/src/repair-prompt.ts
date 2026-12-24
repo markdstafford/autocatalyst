@@ -111,11 +111,11 @@ function renderLocalLogs(evidence: NonNullable<RunRoleWorkInput['repair']>['prom
     ...(evidence.localLogRejected ? ['Some local phase evidence could not be verified.'] : [])
   ];
   const records = evidence.localLogs.map(log => {
-    const { name, phase, commandIndex, exitCode, signal, termination } = log.phase;
+    const { name, phase, commandIndex, attempt, exitCode, signal, termination } = log.phase;
     return {
       ...log, label: '- ' + log.source + ' failure (' + quoteBounded(safeLocalText(log.occurrenceId), 256) + '): ' +
         quoteBounded(safeLocalText(name), 512) + ', ' + phase + ' #' + commandIndex +
-        ', tested SHA ' + log.testedSha + ', ' + (termination ?? (signal ? quoteBounded(safeLocalText(signal), 80) :
+        ', attempt ' + (attempt ?? 1) + ', tested SHA ' + log.testedSha + ', ' + (termination ?? (signal ? quoteBounded(safeLocalText(signal), 80) :
           exitCode != null ? 'exit ' + exitCode : 'exit unavailable')) + ', command ' +
         quoteBounded(safeLocalText(log.command), 8192),
       note: log.output ? log.partial ? 'retained output (capture partial): ' : 'retained output: '

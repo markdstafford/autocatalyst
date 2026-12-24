@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { closeSync, constants, fstatSync, fsyncSync, openSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { nativeMonotonicSeconds, nativeProcessIdentity, type NativeProcessIdentity, type VerificationPlace } from './verification-place.js';
 import { z } from 'zod';
 
 const fileId = z.string().regex(/^\d+:\d+$/u);
@@ -15,6 +16,10 @@ const recordSchema = z.object({
   group: z.number().int().positive().optional(),
   launchedAt: z.string().datetime().optional(),
   inspectionRequired: z.boolean().optional(),
+  native: z.object({
+    occurrence: z.string().min(1), generation: z.string().uuid(), start: z.string().min(1), boot: z.string().min(1),
+    groupStart: z.string().min(1).optional(), deadline: z.number().finite().nonnegative().optional()
+  }).strict().optional(),
   vmJob: vmJobSchema.optional(),
   vm: z.object({ nonce: z.string().uuid(), occurrence: z.string().min(1), launcherDigest: z.string().regex(/^[a-f0-9]{64}$/u),
     startToken: z.string().min(1).optional() }).strict().optional()
@@ -90,14 +95,28 @@ function vmStopped(path: string, record: LeaseRecord): boolean {
 /** Only retire a dead owner's record if its last released process group is dead.
  * Malformed/legacy records and known escaped workers require host inspection.
  */
-export function verificationLeaseHeld(path: string, occurrenceId?: string): boolean {
+export function verificationLeaseHeld(path: string, occurrenceId?: string, identity = nativeProcessIdentity): boolean {
   try {
     if (!lstatSync(path).isDirectory()) return true;
   } catch (error) { return (error as NodeJS.ErrnoException).code !== 'ENOENT'; }
   try {
     const inode = lstatSync(path).ino;
     const record = recordSchema.parse(JSON.parse(readPrivateFile(join(path, 'owner.json'), 64 * 1024)));
-    if (occurrenceId !== undefined && record.vmJob?.occurrence !== occurrenceId) return true;
+    if (occurrenceId !== undefined && (record.native?.occurrence ?? record.vmJob?.occurrence) !== occurrenceId) return true;
+    if (record.native) {
+      const boot = identity.boot();
+      if (!boot || record.inspectionRequired) return true;
+      const sameBoot = boot === record.native.boot;
+      if (sameBoot) {
+        const token = identity.start(record.ownerPid);
+        if (token === record.native.start || (!token && exists(record.ownerPid)) || processGroupExists(record.group)) return true;
+      }
+      const current = recordSchema.parse(JSON.parse(readPrivateFile(join(path, 'owner.json'), 64 * 1024)));
+      if (lstatSync(path).ino !== inode || JSON.stringify(current) !== JSON.stringify(record)) return true;
+      renameSync(path, path + '.retired-' + record.native.generation);
+      syncDirectory(dirname(path));
+      return false;
+    }
     // Absence of a PID alone never proves VM teardown. The pinned launcher
     // writes a stop receipt only after observing the hypervisor stopped.
     if (record.vm && (record.vm.occurrence !== record.vmJob?.occurrence || !vmStopped(path, record))) return true;
@@ -118,23 +137,31 @@ export function verificationLeaseHeld(path: string, occurrenceId?: string): bool
 }
 
 export class VerificationLease {
-  static acquire(path: string): VerificationLease | undefined {
-    if (verificationLeaseHeld(path)) return undefined;
+  static acquire(path: string, nativeOccurrence?: string, identity = nativeProcessIdentity): VerificationLease | undefined {
+    if (verificationLeaseHeld(path, undefined, identity)) return undefined;
+    const native = nativeOccurrence === undefined ? undefined : (() => {
+      const start = identity.start(process.pid);
+      const boot = identity.boot();
+      if (!start || !boot) throw new Error('verification_identity_unavailable');
+      return { occurrence: nativeOccurrence, generation: randomUUID(), start, boot };
+    })();
     try { mkdirSync(path, { mode: 0o700 }); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'EEXIST') return undefined;
       throw error;
     }
-    const lease = new VerificationLease(path);
+    const lease = new VerificationLease(path, identity);
+    if (native) lease.#record.native = native;
     lease.#persist();
+    if (native) syncDirectory(dirname(path));
     return lease;
   }
 
   #record: LeaseRecord = { ownerPid: process.pid, acquiredAt: new Date().toISOString() };
-  private constructor(private readonly path: string) {}
+  private constructor(private readonly path: string, private readonly identity: NativeProcessIdentity) {}
 
   #persist() {
-    const temp = join(this.path, 'owner.tmp');
+    const temp = join(this.path, 'owner.tmp-' + randomUUID());
     writeFileSync(temp, JSON.stringify(this.#record), { mode: 0o600, flag: 'wx' });
     const file = openSync(temp, 'r');
     try { fsyncSync(file); } finally { closeSync(file); }
@@ -155,6 +182,36 @@ export class VerificationLease {
         child.stdin?.end('launch\n');
       } catch (error) {
         child.stdin?.end();
+        throw error;
+      }
+    }
+    return child;
+  }
+
+  launchNative(file: string, args: readonly string[], options: SpawnOptions,
+    timeoutMs: number, place?: VerificationPlace, io?: { input: number | 'pipe'; output: number | 'pipe' | 'ignore' }) {
+    const inputRedirect = io ? '<&3' : '</dev/null';
+    const child = spawn('/bin/sh', ['-c', 'IFS= read -r ready && test "$ready" = launch && exec "$@" ' + inputRedirect,
+      'verification-native', file, ...args], {
+      ...options, detached: true, stdio: ['pipe', io?.output ?? 'pipe', 'pipe', io?.input ?? 'ignore']
+    });
+    child.stdin?.on('error', () => undefined);
+    if (child.pid !== undefined) {
+      // Remember the gated child even if the first identity or disk write fails.
+      // The caller may release the checkout only after that group has drained.
+      this.#record.group = child.pid;
+      try {
+        const start = this.identity.start(child.pid);
+        if (!start || !this.#record.native) throw new Error('verification_group_identity_unavailable');
+        const deadline = nativeMonotonicSeconds() + timeoutMs / 1000;
+        this.#record = { ...this.#record, group: child.pid, launchedAt: new Date().toISOString(),
+          native: { ...this.#record.native, groupStart: start, deadline } };
+        this.#persist();
+        place?.recordGroup({ id: child.pid, start, deadline });
+        child.stdin?.end('launch\n');
+      } catch (error) {
+        child.stdin?.end();
+        child.on('error', () => undefined);
         throw error;
       }
     }
@@ -205,6 +262,11 @@ export class VerificationLease {
   groupIsLive() { return processGroupExists(this.#record.group); }
 
   clearGroup() {
+    if (this.#record.native) {
+      if (processGroupExists(this.#record.group)) throw new Error('verification_group_running');
+      delete this.#record.native.groupStart;
+      delete this.#record.native.deadline;
+    }
     delete this.#record.vm;
     delete this.#record.group;
     delete this.#record.launchedAt;
@@ -218,6 +280,13 @@ export class VerificationLease {
       return;
     }
     if (this.#record.vmJob) removeVmJob(this.#record.vmJob);
+    if (this.#record.native) {
+      const current = recordSchema.parse(JSON.parse(readPrivateFile(join(this.path, 'owner.json'), 64 * 1024)));
+      if (current.native?.generation !== this.#record.native.generation) throw new Error('verification_lease_changed');
+      renameSync(this.path, this.path + '.retired-' + this.#record.native.generation);
+      syncDirectory(dirname(this.path));
+      return;
+    }
     rmSync(this.path, { recursive: true, force: true });
   }
 }

@@ -206,6 +206,8 @@ export function makeProject(overrides: MakeProjectOverrides = {}): Project {
     displayName: overrides.displayName ?? 'Fixture app',
     repoUrl: 'https://github.com/autocatalyst-fixtures/demo-app',
     hostRepository: { provider: 'github', owner: 'autocatalyst-fixtures', name: 'demo-app' },
+    nativeVerificationConcurrency: 1,
+    allowUnsandboxedHostVerification: false,
     workspaceRootOverride: null,
     issueTrackerSetting: null,
     codeHostSetting: null,

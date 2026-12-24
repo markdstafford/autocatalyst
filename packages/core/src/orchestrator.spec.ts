@@ -2406,7 +2406,9 @@ describe('reviewed step integration — transitions and checkpoint persistence',
       recordRunStepTransition: recordTransition
     });
     const runSteps = makeFakeRunStepRepo({
-      listByRun: vi.fn().mockResolvedValue([currentRunStep])
+      listByRun: vi.fn().mockResolvedValue([currentRunStep]),
+      findById: vi.fn().mockResolvedValue(currentRunStep),
+      updateCheckpoint: vi.fn(async input => ({ ...currentRunStep, checkpointResult: input.checkpointResult }))
     });
     const { engine } = makeConvergenceEngine({
       workResult: { directive: 'needs_input', question: outcome === 'needs_input' ? 'Which package owns this type?' : 'Convergence escalated: max_rounds' },
