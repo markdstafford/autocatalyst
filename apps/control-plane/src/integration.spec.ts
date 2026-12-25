@@ -3092,6 +3092,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
       const diagnostics = brief.slice(start).split(${JSON.stringify(hostTurnHeading)}, 1)[0];
       if (start < 0 || !diagnostics.includes('service ready') || !diagnostics.includes('waits for a second PR review gate') ||
           !diagnostics.includes('AssertionError: expected gate to open') ||
+          brief.split('AssertionError: expected gate to open').length !== 2 ||
           !diagnostics.includes('legacy status has no Actions job log') ||
           /rawsecretfixture|literal-repair-credential|unrelated noise 19/.test(brief)) process.exit(17);
       const diagnosticsHash = require('node:crypto').createHash('sha256').update(diagnostics).digest('hex');
@@ -3201,6 +3202,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
                   expect(brief).toContain(ciDiagnosticsHeading);
                   const diagnostics = brief.slice(brief.indexOf(ciDiagnosticsHeading)).split(hostTurnHeading, 1)[0]!;
                   expect(diagnostics).toContain('waits for a second PR review gate');
+                  expect(brief.split('AssertionError: expected gate to open')).toHaveLength(2);
                   expect(brief).not.toMatch(/rawsecretfixture|literal-repair-credential/);
                   const db = createSqliteDatabase({ path: databasePath });
                   try {

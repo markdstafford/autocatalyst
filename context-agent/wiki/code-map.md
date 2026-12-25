@@ -876,7 +876,10 @@ Use the established initial tags as examples:
   private rerun checkpoint from generic responses and events. Web draft evidence and Activity
   render the same live status; only Activity discloses redacted first-attempt excerpts.
 - A bypass can use one same-poll diagnostic read for Activity and ordinary lane admission when
-  the original and current check evidence match. Never reuse that read across polls. The
+  the original and current check evidence match. Never reuse that read across polls. In the lane
+  brief, a current excerpt covers the same original check ID without a second excerpt allocation
+  or first-attempt line. Keep the original identity and outcome for timeout validation; distinct
+  successor IDs and retained first failures still carry their first-attempt excerpts. The
   `integration.spec.ts` Codex reuse cases exercise mixed-check bypass through both repair roles:
   compare the entire diagnostics section and check that excerpts appear only in the authorized
   Activity entry, not generic checkpoint data or telemetry.

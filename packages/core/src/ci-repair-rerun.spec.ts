@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { CI_JOB_EXCERPT_BYTES } from './ci-job-diagnostics.js';
 import { repairEvidenceSchema } from './repair-lane.js';
 import { ciRerunActivity, ciRerunDeadline, ciRerunRepairCause, resolveCiRerun, type CiRerunRecord } from './ci-repair-rerun.js';
 import { withoutCiSettleMetadata } from './ci-repair-settle.js';
@@ -55,6 +56,38 @@ describe('one rerun window', () => {
     const refused = { ...record, request: 'refused' as const, refusal: 'rate_limited' as const };
     expect(resolveCiRerun(refused, inspect('pending'), true, false, before)).toMatchObject({ state: 'running', deadline, successor: 2 });
     expect(resolveCiRerun(refused, inspect('unrefreshed', 1), false, true, before)).toMatchObject({ state: 'bypassed', reason: 'rate_limited' });
+  });
+
+  it.each([
+    ['bypassed', { state: 'bypassed', reason: 'ineligible_check' }],
+    ['refused', { state: 'bypassed', request: 'refused', refusal: 'access_denied', reason: 'access_denied' }],
+    ['not started', { state: 'timed_out', reason: 'not_started' }]
+  ] as const)('keeps four full current excerpts when the rerun was %s', (_label, resolution) => {
+    const current = Array.from({ length: 4 }, (_, i) => ({ ...original, id: 'check-' + i }));
+    const diagnostics = current.map((check, i) => ({
+      status: 'available', checkId: check.id, runAttempt: 1, jobId: String(i + 1), workflowRunId: '41',
+      text: ('failure ' + i).padEnd(CI_JOB_EXCERPT_BYTES, '!'), source: 'failure_block', truncated: false
+    } as const));
+    const correspondence = current.map(check => ({ original: check, successor: 'unrefreshed' as const }));
+    const cause = ciRerunRepairCause(current, diagnostics, {
+      ...record, ...resolution, firstFailures: current, diagnostics, correspondence
+    });
+    expect(cause.diagnostics).toEqual(ciRerunRepairCause(current, diagnostics, undefined).diagnostics);
+    expect(cause.rerun?.originals).toEqual(correspondence);
+    expect(cause.rerun?.outcome).toBe(resolution.state);
+  });
+
+  it('keeps the original excerpt for a failure retained on timeout', () => {
+    const diagnostic = {
+      status: 'available', checkId: original.id, runAttempt: 1, jobId: '12', workflowRunId: '41',
+      text: 'original failure', source: 'failure_block', truncated: false
+    } as const;
+    const resolved = resolveCiRerun({ ...record, diagnostics: [diagnostic] }, inspect('pending'), true, false, deadline);
+    expect(ciRerunRepairCause([], undefined, resolved)).toMatchObject({
+      checks: [original], diagnostics: [], rerun: {
+        timeout: { reason: 'not_finished' }, originals: [{ original, successor: 'pending', diagnostic }]
+      }
+    });
   });
 
   it('pairs twenty original checks with their current results within the shared bytes and strips private checkpoint data', () => {

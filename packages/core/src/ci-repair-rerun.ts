@@ -149,13 +149,15 @@ export function ciRerunRepairCause(
   const candidates = [...originalChecks.values()].map(original => evidence.get(original.id) ?? { original, successor: 'other' as const });
   const matched = candidates.filter(item => checks.some(check => check.id === item.successorId || check.id === item.original.id));
   const extra = candidates.filter(item => !matched.includes(item)).slice(0, 20 - checks.length);
-  const originals = [...matched, ...extra].map(item => ({
-    ...item, diagnostic: record.diagnostics?.find(log => log.checkId === item.original.id) ??
-      unavailableCiJob(item.original.id, 'no_verified_match')
-  }));
+  const originals = [...matched, ...extra];
   const latest = [...(diagnostics ?? [])].filter(log => current.some(check => check.id === log.checkId));
+  const currentLogIds = new Set(latest.filter(log => log.status === 'available').map(log => log.checkId));
+  // Keep the original check and its outcome for timeout proof, but budget a same-ID excerpt only once.
+  const firstLogs = originals.flatMap(({ original }) => currentLogIds.has(original.id) ? [] : [
+    record.diagnostics?.find(log => log.checkId === original.id) ?? unavailableCiJob(original.id, 'no_verified_match')
+  ]);
   const size = (log: CiJobDiagnostic) => log.status === 'available' ? Buffer.byteLength(log.text, 'utf8') : 0;
-  const oldSize = originals.reduce((total, item) => total + size(item.diagnostic), 0);
+  const oldSize = firstLogs.reduce((total, log) => total + size(log), 0);
   const newSize = latest.reduce((total, log) => total + size(log), 0);
   const oldBudget = Math.min(oldSize, Math.max(CI_LANE_EXCERPT_BYTES / 2, CI_LANE_EXCERPT_BYTES - newSize));
   function limit(logs: readonly CiJobDiagnostic[], budget: number) {
@@ -174,11 +176,15 @@ export function ciRerunRepairCause(
         : unavailableCiJob(log.checkId, 'excerpt_budget_exhausted');
     });
   }
-  const originalLogs = limit(originals.map(item => item.diagnostic), oldBudget);
+  const originalLogs = limit(firstLogs, oldBudget);
+  const originalLogsById = new Map(originalLogs.map(log => [log.checkId, log]));
   const timeout = record.state === 'timed_out' ? ciRerunTimeoutSchema.safeParse({ deadlineAt: record.deadline, reason: record.reason }) : undefined;
   return { kind: 'ci_failure', checks,
     diagnostics: limit(latest, CI_LANE_EXCERPT_BYTES - originalLogs.reduce((total, log) => total + size(log), 0)),
-    rerun: { outcome: record.state, originals: originals.map((item, i) => ({ ...item, diagnostic: originalLogs[i]! })),
+    rerun: { outcome: record.state, originals: originals.map(item => {
+      const diagnostic = originalLogsById.get(item.original.id);
+      return diagnostic ? { ...item, diagnostic } : item;
+    }),
       omittedOriginals: candidates.length - originals.length,
       ...(record.execution ? { execution: { id: record.execution.id, attempt: record.execution.attempt,
         ...(record.execution.references ? { references: record.execution.references.filter(ref =>

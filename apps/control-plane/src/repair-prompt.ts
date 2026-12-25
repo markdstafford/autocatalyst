@@ -41,12 +41,15 @@ function renderJobDiagnostics(cause: Extract<RepairEvidence['cause'], { kind: 'c
   const records: { note: string; excerpt?: string }[] = cause.checks.flatMap((check, index) => {
     const label = `- #${index + 1} ${(cause.rerun ? quoteBounded(check.name, 480) : quotedLog(check.name))} (${check.conclusion})`;
     const prior = linked.find(item => item.successorId === check.id || item.original.id === check.id);
+    const diagnostic = diagnostics.get(check.id);
     if (prior) paired.add(prior);
     if (prior && (prior.successor === 'pending' || prior.successor === 'not_reported') && prior.original.id === check.id) {
-      return [{ note: label + ' — retained first failure; successor ' + (prior.successor === 'pending' ? 'pending' : 'not yet reported') }, originalLog(prior)];
+      return [{ note: label + ' — retained first failure; successor ' + (prior.successor === 'pending' ? 'pending' : 'not yet reported') },
+        originalLog({ ...prior, diagnostic: prior.diagnostic ?? diagnostic })];
     }
-    const current = render(label + (cause.rerun ? ' — current result' : ''), diagnostics.get(check.id), check.kind === 'legacy_status');
-    return prior ? [current, originalLog(prior)] : [current];
+    const current = render(label + (cause.rerun ? ' — current result' : ''), diagnostic, check.kind === 'legacy_status');
+    const showOriginal = prior && (prior.original.id !== check.id || (prior.diagnostic && diagnostic?.status !== 'available'));
+    return showOriginal ? [current, originalLog(prior)] : [current];
   });
   records.push(...linked.filter(item => !paired.has(item)).map(originalLog));
   if (cause.rerun?.omittedOriginals) records.push({ note: `${cause.rerun.omittedOriginals} first-attempt results omitted (check limit).` });
