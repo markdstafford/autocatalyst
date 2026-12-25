@@ -857,3 +857,34 @@ Use the established initial tags as examples:
   retirement. Focused coverage includes `verification-place.spec.ts` and `verification-lease.spec.ts`
   for host custody, `fake/fake-mode.integration.spec.ts` for real contention, gate stops and build
   pauses, and `publication-git.spec.ts` for waiting exact and repair claims at restart.
+
+### One failed-jobs rerun before automatic CI repair (#282)
+
+- `packages/core/src/ci-repair-rerun.ts` owns private review checkpoint records, fixed deadlines,
+  verified outcome classification and bounded linked lane evidence. Both gates call
+  `DefaultOrchestrator.#reconcileCiRerun` after accepting a read and before lane admission.
+  A committed request claim never permits replay; the repair budget is not reserved by the claim.
+- `packages/github-code-host-adapter/src/github-ci-rerun.ts` binds exact check-run URLs to complete
+  workflow attempt listings and verifies the open PR and expected completed attempt before POST.
+  Listings may include older carried-forward rows. Keep them in completeness and ambiguity checks,
+  but require the matched job to belong to the attempt used as evidence.
+  `github-required-checks.ts` retains uncapped selection separately from the capped public evidence.
+- `packages/persistence/src/repair-lane-repository.ts` validates rerun timeout evidence against the
+  accepted generation and current binding in the existing decision transaction. Draft pre-edit
+  revalidation uses fresh provider evidence without rewriting the human gate's actual check state.
+- `pr-system-activity.ts` projects one safe entry per PR/head. `withoutCiSettleMetadata` strips the
+  private rerun checkpoint from generic responses and events. Web draft evidence and Activity
+  render the same live status; only Activity discloses redacted first-attempt excerpts.
+- A bypass can use one same-poll diagnostic read for Activity and ordinary lane admission when
+  the original and current check evidence match. Never reuse that read across polls. In the lane
+  brief, a current excerpt covers the same original check ID without a second excerpt allocation
+  or first-attempt line. Keep the original identity and outcome for timeout validation; distinct
+  successor IDs and retained first failures still carry their first-attempt excerpts. The
+  `integration.spec.ts` Codex reuse cases exercise mixed-check bypass through both repair roles:
+  compare the entire diagnostics section and check that excerpts appear only in the authorized
+  Activity entry, not generic checkpoint data or telemetry.
+- Composed coverage: `pnpm nx test control-plane -- publication-git.spec.ts -t rerun` uses scripted
+  host responses and a service clock with real Git and SQLite. It checks POSTs and persisted
+  repair accounting across rerun claim and admission recovery, gate changes, and draft pre-edit
+  validation. In the draft timeout cases the fixture restarts after queueing so the real lane
+  claim and pre-edit inspection run against the saved proof.

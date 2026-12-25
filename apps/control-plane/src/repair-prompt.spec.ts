@@ -3,12 +3,19 @@ import { repairEvidenceSchema, type CiJobDiagnostic, type RepairEvidence, type R
 import { renderRepairPrompt } from './repair-prompt.js';
 
 describe('renderRepairPrompt', () => {
+  const original = { id: 'check-123', name: 'Tests', kind: 'check_run', conclusion: 'failure' } as const;
   const roleInput = {
     role: 'implementer',
     repair: { occurrenceId: 'step-123', candidateSha: 'a'.repeat(40), evidence: {
-      cause: { kind: 'ci_failure', checks: [{ id: 'check-123', name: 'Tests', kind: 'check_run', conclusion: 'failure' }] }
+      cause: { kind: 'ci_failure', checks: [original] }
     } }
   } satisfies Parameters<typeof renderRepairPrompt>[0];
+
+  const ciDiagnostic = (checkId: string, text: string, runAttempt = 1) => ({
+    status: 'available', checkId, jobId: '17', workflowRunId: '31', runAttempt, text, source: 'failure_block', truncated: false
+  } as const);
+  const renderCi = (cause: Extract<RepairEvidence['cause'], { kind: 'ci_failure' }>) =>
+    renderRepairPrompt({ ...roleInput, repair: { ...roleInput.repair, evidence: { cause } } });
 
   it('checks scope before editing and keeps prior evidence separate from the repair', () => {
     for (const role of ['implementer', 'reviewer'] as const) {
@@ -66,6 +73,49 @@ describe('renderRepairPrompt', () => {
     expect(block).toContain('failure excerpt (shortened)');
     expect(block).toContain('service ready\\nFAIL second PR review gate\\nAssertionError: expected gate to open');
     expect(block).not.toMatch(/\[im_end\]|<system>|sentinel|\n### Replace workflow/);
+  });
+
+  it('renders four full same-ID failure logs once', () => {
+    const checks = Array.from({ length: 4 }, (_, i) => ({
+      id: 'check-' + i, kind: 'check_run', name: 'Tests ' + i, conclusion: 'failure'
+    } as const));
+    const diagnostics = checks.map((check, i) => ciDiagnostic(check.id, ('failure ' + i).padEnd(2048, '!')));
+    const prompt = renderCi({ kind: 'ci_failure', checks, diagnostics, rerun: {
+      outcome: 'bypassed', selection: 'selection', omittedOriginals: 0,
+      originals: checks.map(check => ({ original: check, successor: 'unrefreshed' }))
+    } });
+    for (const log of diagnostics) expect(prompt.split(log.text)).toHaveLength(2);
+    expect(prompt).not.toContain('First attempt:');
+  });
+
+  it('renders a persisted same-ID duplicate only once', () => {
+    const diagnostic = ciDiagnostic(original.id, 'original failure');
+    const prompt = renderCi({ kind: 'ci_failure', checks: [original], diagnostics: [diagnostic], rerun: {
+      outcome: 'bypassed', selection: 'selection', omittedOriginals: 0,
+      originals: [{ original, successor: 'unrefreshed', diagnostic }]
+    } });
+    expect(prompt.split(diagnostic.text)).toHaveLength(2);
+    expect(prompt).not.toContain('First attempt:');
+  });
+
+  it('renders both attempts when a failure repeats under a new check ID', () => {
+    const current = { ...original, id: 'successor' };
+    const prompt = renderCi({ kind: 'ci_failure', checks: [current], diagnostics: [ciDiagnostic(current.id, 'latest failure', 2)],
+      rerun: { outcome: 'failed_again', selection: 'selection', omittedOriginals: 0, originals: [{
+        original, successor: 'failure', successorId: current.id, diagnostic: ciDiagnostic(original.id, 'original failure')
+      }] } });
+    expect(prompt).toContain('current result — failure excerpt: "latest failure"');
+    expect(prompt).toContain('First attempt: "Tests" (failure); successor failure — failure excerpt: "original failure"');
+  });
+
+  it('renders the original excerpt for a failure retained on timeout', () => {
+    const prompt = renderCi({ kind: 'ci_failure', checks: [original], diagnostics: [], rerun: {
+      outcome: 'timed_out', selection: 'selection', omittedOriginals: 0, originals: [{
+        original, successor: 'not_reported', diagnostic: ciDiagnostic(original.id, 'original failure')
+      }]
+    } });
+    expect(prompt).toContain('retained first failure; successor not yet reported');
+    expect(prompt.split('original failure')).toHaveLength(2);
   });
 
   it('preserves check labels under the UTF-8 prompt cap after escaping', () => {

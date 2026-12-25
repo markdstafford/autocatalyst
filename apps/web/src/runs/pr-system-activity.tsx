@@ -1,8 +1,8 @@
 import type { RunStep, RunSystemActivity } from '@autocatalyst/api-contract';
 
-type RepairActivity = Extract<RunSystemActivity, { kind: 'repair_trigger' | 'repair_attempt' | 'repair_round' | 'repair_observation_health' | 'repair_ci_settling' }>;
+type RepairActivity = Extract<RunSystemActivity, { kind: 'repair_trigger' | 'repair_attempt' | 'repair_round' | 'repair_observation_health' | 'repair_ci_settling' | 'repair_ci_rerun' }>;
 function isLaneActivity(entry: RunSystemActivity): entry is RepairActivity {
-  return entry.kind === 'repair_ci_settling' || entry.kind === 'repair_observation_health' || entry.kind === 'repair_trigger' || entry.kind === 'repair_attempt' || entry.kind === 'repair_round';
+  return entry.kind === 'repair_ci_settling' || entry.kind === 'repair_ci_rerun' || entry.kind === 'repair_observation_health' || entry.kind === 'repair_trigger' || entry.kind === 'repair_attempt' || entry.kind === 'repair_round';
 }
 type PrActivity = Extract<RunSystemActivity, { kind: 'integration' | 'ci_decision' | 'ci_guidance' | 'ci_outcome' }>;
 const short = (sha: string) => sha.slice(0, 12);
@@ -59,7 +59,9 @@ function label(entry: PrActivity) {
 
 export function PrSystemActivity({ step, hideCiWait = false }: { step: RunStep; hideCiWait?: boolean }) {
   const repair = step.systemActivity?.filter(isLaneActivity)
-    .filter(entry => entry.kind !== 'repair_ci_settling' || (!hideCiWait && step.endedAt === null)) ?? [];
+    .filter(entry => entry.kind !== 'repair_ci_settling' || (!hideCiWait && step.endedAt === null))
+    .map(entry => entry.kind === 'repair_ci_rerun' && isCiRerunWaiting(entry) && (hideCiWait || step.endedAt !== null)
+      ? { ...entry, state: 'superseded' as const, reason: 'binding_changed' as const } : entry) ?? [];
   const entries = step.systemActivity?.filter((entry): entry is PrActivity =>
     !isLaneActivity(entry) && entry.kind !== 'docs' && entry.kind !== 'target_integration' && entry.kind !== 'project_verification');
   const note = step.prCiCoverage === 'ticker_disabled' || step.prCiCoverage === 'tenant_not_covered';
@@ -109,6 +111,19 @@ function RepairEntry({ entry }: { entry: RepairActivity }) {
     : 'Check or target observation unavailable; this is not a passing result.'}</p>;
   if (entry.kind === 'repair_ci_settling') return <p>CI repair is waiting for checks on {short(entry.headSha)} to finish.
     {' '}A later reconciliation can queue repair with the known failures at or after <CiDeadline deadlineAt={entry.deadlineAt} />.</p>;
+  if (entry.kind === 'repair_ci_rerun') return <div>
+    <CiRerunStatus entry={entry} />
+    <p className="text-subtext">Head {short(entry.headSha)}</p>
+    <details><summary>First CI failures</summary>
+      <ul className="list-inside list-disc">{entry.firstFailures.map(check => <li key={check.id}>
+        {check.name} · {check.conclusion}
+        {check.output.status === 'available' ? <>
+          <pre className="whitespace-pre-wrap break-words">{check.output.text}</pre>
+          {check.output.truncated ? <p>Excerpt shortened.</p> : null}
+        </> : <p>Output unavailable: {check.output.reason.replaceAll('_', ' ')}.</p>}
+      </li>)}</ul>
+    </details>
+  </div>;
   if (entry.kind === 'repair_trigger') {
     const cause = { verification_failed: 'Project verification failed', merge_conflict: 'Local integration conflict',
       ci_failure: 'PR checks failed', pr_conflict: 'PR conflicts with the target', human_feedback: 'Changes requested at PR review' }[entry.cause];
@@ -118,6 +133,8 @@ function RepairEntry({ entry }: { entry: RepairActivity }) {
       {entry.headSha ? <p className="text-subtext">Head {short(entry.headSha)}</p> : null}
       {entry.ciSettleTimeout ? <p>Repair queued with known failures; some checks were still pending when the settle deadline expired.
         {' '}Settle deadline: <CiDeadline deadlineAt={entry.ciSettleTimeout.deadlineAt} />.</p> : null}
+      {entry.ciRerunTimeout ? <p>Repair queued after the CI rerun window expired.
+        {' '}Rerun deadline: <CiDeadline deadlineAt={entry.ciRerunTimeout.deadlineAt} />.</p> : null}
       {entry.checks?.length ? <ul className="list-inside list-disc">
         {entry.checks.map(check => <li key={check.id}>{check.name} · {check.conclusion}</li>)}
       </ul> : null}
@@ -141,4 +158,47 @@ function RepairEntry({ entry }: { entry: RepairActivity }) {
 
 export function CiDeadline({ deadlineAt }: { deadlineAt: string }) {
   return <time dateTime={deadlineAt}>{new Date(deadlineAt).toLocaleString()}</time>;
+}
+
+export type CiRerunActivity = Extract<RunSystemActivity, { kind: 'repair_ci_rerun' }>;
+export function isCiRerunWaiting(entry: CiRerunActivity): boolean {
+  return entry.state === 'waiting_for_workflow' || entry.state === 'waiting_for_start' || entry.state === 'running';
+}
+const rerunReasons: Record<NonNullable<CiRerunActivity['reason']>, string> = {
+  unsupported_host: 'The code host does not support automatic CI reruns.',
+  ineligible_check: 'Not all selected failures support a failed-jobs rerun.',
+  multiple_workflows: 'The selected failures span more than one workflow.',
+  execution_unverified: 'Autocatalyst could not verify the workflow and selected jobs.',
+  workflow_unfinished: 'The original workflow did not finish before the settle deadline.',
+  already_rerun: 'The workflow already reran, but Autocatalyst could not link that attempt to the original selected failures.',
+  access_denied: 'The code host denied the rerun. Check the project credential’s Actions permissions.',
+  rate_limited: 'Code host rate-limited the CI rerun request.',
+  resource_unavailable: 'The workflow was unavailable for rerun.',
+  request_refused: 'The code host refused the rerun request.',
+  not_started: 'The CI rerun did not start before the deadline.',
+  not_finished: 'The selected CI results did not resolve before the rerun deadline.',
+  verification_unavailable: 'The rerun deadline expired, but Autocatalyst could not verify the outcome.',
+  binding_changed: 'The PR review gate, head or check selection changed.',
+  conflict: 'The PR conflicts with its target.',
+  run_ended: 'The run or pull request ended.',
+  repair_unavailable: 'Automatic CI repair is no longer available for this head.'
+};
+export function CiRerunStatus({ entry }: { entry: CiRerunActivity }) {
+  const message = {
+    waiting_for_workflow: 'Waiting for the workflow to finish before requesting a CI rerun',
+    waiting_for_start: 'Waiting for the CI rerun to start',
+    running: 'CI rerun in progress',
+    passed: 'CI passed after a rerun. No repair started.',
+    failed_again: 'Selected checks failed again after the CI rerun.',
+    bypassed: 'CI rerun skipped.',
+    timed_out: 'CI rerun window expired.',
+    not_cleared: 'The CI rerun did not verify a pass.',
+    superseded: 'Autocatalyst stopped waiting for the CI rerun.'
+  }[entry.state];
+  return <p>{message}{isCiRerunWaiting(entry) && entry.deadlineAt
+    ? <> · Deadline <CiDeadline deadlineAt={entry.deadlineAt} />.</> : null}
+    {entry.source === 'host_observed' ? ' Rerun observed on the code host.' : null}
+    {entry.reason ? ' ' + rerunReasons[entry.reason] : null}
+    {entry.state === 'bypassed' ? ' Autocatalyst will not request it again for this commit.' : null}
+  </p>;
 }

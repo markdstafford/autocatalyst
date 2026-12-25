@@ -111,6 +111,33 @@ export type RequiredCheckEvidence = Readonly<{
   | { kind: 'legacy_status'; conclusion: 'failure' | 'error' }
 )>;
 
+export type CiRerunBypass = 'unsupported_host' | 'ineligible_check' | 'multiple_workflows' |
+  'execution_unverified' | 'workflow_unfinished' | 'already_rerun' | CiRerunRefusal;
+export type CiRerunRefusal = 'access_denied' | 'rate_limited' | 'resource_unavailable' | 'request_refused';
+export type CiRerunRequestResult = { readonly status: 'accepted' | 'delivery_unknown' } |
+  { readonly status: 'stale'; readonly advanced?: CiRerunExecution } |
+  { readonly status: 'refused'; readonly reason: CiRerunRefusal };
+export type CiRerunExecution = { readonly id: string; readonly attempt: number; readonly references?: readonly { readonly checkId: string; readonly value: string }[] | undefined };
+export type CiRerunCorrespondence = {
+  readonly original: RequiredCheckEvidence;
+  readonly successor: 'success' | 'failure' | 'pending' | 'not_reported' | 'unrefreshed' | 'other';
+  readonly successorId?: string;
+};
+export type CiRerunInspection =
+  | { readonly status: 'unsupported'; readonly reason: CiRerunBypass }
+  | { readonly status: 'unavailable' }
+  | { readonly status: 'verified'; readonly execution: CiRerunExecution; readonly completed: boolean;
+      readonly baseline: number; readonly checks: readonly CiRerunCorrespondence[];
+      readonly collectOriginalDiagnostics?: (deadlineMs: number) => Promise<readonly CiJobDiagnostic[]> };
+
+/** Bound to a complete, selected check observation of an open, exact-head PR. */
+export interface CodeHostCiRerun {
+  inspect(input: { readonly deadlineMs: number; readonly execution?: CiRerunExecution;
+    readonly firstFailures: readonly RequiredCheckEvidence[] }): Promise<CiRerunInspection>;
+  request(input: { readonly deadlineMs: number; readonly execution: CiRerunExecution;
+    readonly stillAuthorized: () => Promise<boolean> }): Promise<CiRerunRequestResult>;
+}
+
 export type CodeHostCiObservation = {
   readonly facts: CodeHostPullRequestFacts;
   /** null means the current head could not be verified, not a passing observation. */
@@ -118,6 +145,7 @@ export type CodeHostCiObservation = {
   readonly requiredPending?: boolean;
   /** Pending in the failure selection before the evidence cap; omitted when unknown. */
   readonly repairPending?: boolean;
+  readonly rerun?: CodeHostCiRerun;
   readonly draftChecks?: readonly DraftCheck[];
   /** Optional read bound to this exact observation. Never persisted or invoked by a runner. */
   readonly collectJobDiagnostics?: (deadlineMs: number) => Promise<readonly CiJobDiagnostic[]>;

@@ -9,7 +9,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { runSystemActivitySchema, type DraftReview, type ExecutionContext, type Principal, type RunnerEvent, type RunStep } from '@autocatalyst/api-contract';
 import { RunnerProtocolError, writeScratchStepResultFile, type Runner } from '@autocatalyst/execution';
 import { CodeHostError, DefaultControlPlaneService, DefaultOrchestrator, InMemoryRunEventBus, registerControlPlaneRoutes, renderSpecFreeze, RunDispatchQueue, applyRunDirective, createCodeHostRegistry,
-  type CodeHostPort, type RequiredCheckEvidence, type PullRequestContent, createConvergenceEngine, createPinnedRunWorkflowResolver, createExecutionRunUnitOfWork, createPrActivityReader, startRunLifecycle, type ModelRoutingResolver, type RunRoleWorkInput } from '@autocatalyst/core';
+  type CodeHostPort, type CodeHostCiRerun, type RequiredCheckEvidence, type PullRequestContent, createConvergenceEngine, createPinnedRunWorkflowResolver, createExecutionRunUnitOfWork, createPrActivityReader, startRunLifecycle, type ModelRoutingResolver, type RunRoleWorkInput } from '@autocatalyst/core';
 import { asInternalSqliteDatabase, DrizzleConversationIngressRepository, DrizzleDocsStore, DrizzleRepairLaneRepository, DrizzleRepairRepository, createDrizzleDomainRepositories,
   createSqliteDatabase, migrateSqliteDatabase } from '@autocatalyst/persistence';
 import { createNativeVerification } from './native-verification.js';
@@ -55,8 +55,95 @@ async function setup(root: string) {
   return { gitPort: createPublicationGit(workspaceRoot), input, root, remote, target, work, commit };
 }
 
+const firstRerunFailure = { kind: 'check_run', id: 'first', name: 'Tests', conclusion: 'failure' } as const;
+const rerunTranscript = { status: 'available', checkId: firstRerunFailure.id, jobId: '42', workflowRunId: '123',
+  runAttempt: 1, source: 'failure_block', text: 'First attempt: assertion failed', truncated: false } as const;
+const ciWindowMs = 30 * 60_000;
+
+function rerunFixture(outcome: 'pass' | 'repeat' | 'refusal' | 'timeout' | 'missed' | 'refusal race' | 'already rerun') {
+  let workflowId = 123;
+  let attempt = 1;
+  let completed = false;
+  let selectedPending = false;
+  let readable = true;
+  let requests = 0;
+  let inspections = 0;
+  let afterRequest: (() => Promise<void>) | undefined;
+  let beforeInspection: (() => Promise<void>) | undefined;
+  const advancesToPass = outcome === 'pass' || outcome === 'refusal race';
+  const capability = (): CodeHostCiRerun => {
+    const observedAttempt = attempt;
+    return {
+      inspect: async () => {
+        inspections++;
+        const snapshot = { id: String(workflowId), attempt, completed, readable };
+        const hold = beforeInspection;
+        beforeInspection = undefined;
+        await hold?.();
+        if (!snapshot.readable) return { status: 'unavailable' };
+        if (outcome === 'already rerun' && snapshot.attempt > 1) return { status: 'unsupported', reason: 'already_rerun' };
+        const successor = snapshot.attempt === 1 ? 'unrefreshed' : !snapshot.completed ? 'not_reported' : advancesToPass ? 'success' : 'failure';
+        return {
+          status: 'verified', execution: { id: snapshot.id, attempt: snapshot.attempt }, baseline: 1, completed: snapshot.completed,
+          checks: [{ original: firstRerunFailure, successor,
+            ...(successor === 'success' || successor === 'failure' ? { successorId: 'second' } : {}) }],
+          collectOriginalDiagnostics: async () => [{ ...rerunTranscript, workflowRunId: snapshot.id }]
+        };
+      },
+      request: async ({ stillAuthorized }) => {
+        if (attempt > observedAttempt) return { status: 'stale', advanced: { id: String(workflowId), attempt } };
+        if (outcome === 'missed' || !await stillAuthorized()) return { status: 'stale' };
+        requests++;
+        await afterRequest?.();
+        if (outcome === 'refusal race') { attempt++; completed = false; }
+        return outcome === 'refusal' || outcome === 'refusal race'
+          ? { status: 'refused', reason: 'rate_limited' } : { status: 'accepted' };
+      }
+    };
+  };
+  return {
+    capability, requests: () => requests, inspections: () => inspections,
+    afterRequest: (hold: () => Promise<void>) => { afterRequest = hold; },
+    beforeInspection: (hold: () => Promise<void>) => { beforeInspection = hold; },
+    setReadable: (value: boolean) => { readable = value; },
+    setSelectedPending: (value: boolean) => { selectedPending = value; },
+    settle: () => { completed = true; },
+    advance: (finished = outcome !== 'timeout') => {
+      if (outcome !== 'refusal' && outcome !== 'missed') { attempt++; completed = finished; }
+    },
+    newWorkflow: () => { workflowId++; attempt = 1; completed = true; },
+    failures: () => attempt === 1 ? [firstRerunFailure] : advancesToPass || !completed ? []
+      : [{ ...firstRerunFailure, id: 'second' }],
+    pending: () => selectedPending || attempt > 1 && !completed
+  };
+}
+
+function repairAccounting(database: ReturnType<typeof createSqliteDatabase>) {
+  const sql = asInternalSqliteDatabase(database).client;
+  return {
+    decisions: sql.prepare('SELECT decision, ci_lifetime_ordinal FROM repair_pr_observations ORDER BY rowid').all(),
+    lanes: sql.prepare('SELECT count(*) FROM repair_lanes').pluck().get(),
+    attempts: sql.prepare('SELECT count(*) FROM repair_attempts').pluck().get()
+  };
+}
+
+const noRepairSpend = { decisions: [], lanes: 0, attempts: 0 };
+const repairQueued = { decision: 'repair_queued', ci_lifetime_ordinal: 1 };
+const repairExhausted = { decision: 'repair_budget_exhausted', ci_lifetime_ordinal: null };
+const repairDisabled = { decision: 'repair_disabled', ci_lifetime_ordinal: null };
+
+function spendCiSlot(database: ReturnType<typeof createSqliteDatabase>, prId: string, stepId: string, clock: () => string) {
+  asInternalSqliteDatabase(database).client.prepare(`INSERT INTO pr_ci_repair_heads
+    (pull_request_id,head_sha,base_ref,gate_step_id,ordinal,repair_step_id,outcome_step_id,limit_at_decision,
+    admitted_count,state,failure_details_json,created_at,updated_at) VALUES (?,?,?, ?,1,?,?,1,0,'superseded','[]',?,?)`)
+    .run(prId,'a'.repeat(40),'main',stepId,stepId,stepId,clock(),clock());
+}
+
 describe('early draft publication', () => {
-  it.each(['repair and promote', 'docs and promote', 'create refused then resumed', 'create uncertain', 'cancel during create', 'external close', 'bounded target refresh', 'off'] as const)(
+  it.each(['repair and promote', 'docs and promote', 'create refused then resumed', 'create uncertain', 'cancel during create', 'external close', 'bounded target refresh', 'off',
+    'rerun pass', 'rerun repeat', 'rerun refusal', 'rerun timeout', 'rerun timeout unverified before edit',
+    'rerun pass with budget', 'rerun repeat with budget', 'rerun refusal with budget', 'rerun workflow unfinished', 'rerun disabled then decided',
+    'rerun same-head promotion'] as const)(
     '%s on one guarded run branch', async variant => fixture(async f => {
     const path = join(f.root, 'draft.sqlite');
     let database = createSqliteDatabase({ path });
@@ -65,6 +152,11 @@ describe('early draft publication', () => {
       let repos = createDrizzleDomainRepositories(database);
       let lanes = new DrizzleRepairLaneRepository(database);
       const owner = { kind: 'human' as const, tenantId: 'draft-tenant', id: 'maintainer' };
+      const ciRerun = variant.startsWith('rerun ') ? rerunFixture(variant.startsWith('rerun pass') || variant === 'rerun same-head promotion' ? 'pass'
+        : variant.startsWith('rerun refusal') ? 'refusal' : variant.startsWith('rerun timeout') ? 'timeout' : 'repeat') : undefined;
+      const docsFlow = variant === 'docs and promote' || variant === 'rerun same-head promotion';
+      let ciLimit = variant === 'rerun disabled then decided' ? 0 : 1;
+      const draftRepairEdit = vi.fn();
       const policy = { requiredCheckNames: variant === 'repair and promote' ? ['Tests', 'Lint'] : ['Tests'] };
       const project = await repos.projects.create({
         owner, tenant: owner.tenantId, displayName: 'Draft fixture', repoUrl: `file://${f.remote}`,
@@ -79,7 +171,7 @@ describe('early draft publication', () => {
       const clock = () => new Date(time).toISOString();
       const { branch } = f.input;
       const provisionedBase = (await f.gitPort.readTarget(f.input))!;
-      if (variant === 'docs and promote') await mkdir(join(f.work, '..', 'scratch'));
+      if (docsFlow) await mkdir(join(f.work, '..', 'scratch'));
       let providerDraft = true;
       let providerState: 'open' | 'closed' = 'open';
       let waitCreate: Promise<void> | undefined;
@@ -128,7 +220,9 @@ describe('early draft publication', () => {
               (optionalPending || checkNames?.includes('Lint') === true) : optionalPending,
             failures: result === 'failure' && (!checkNames || checkNames.includes('Tests'))
               ? [{ kind: 'check_run', id: snapshot.draft ? 'check-1' : 'published-check', name: 'Tests', conclusion: 'failure' }] : [],
-            collectJobDiagnostics: async () => { diagnosticReads++; return []; } };
+            collectJobDiagnostics: async () => { diagnosticReads++; return []; },
+            ...(ciRerun ? { failures: result === 'failure' ? ciRerun.failures().filter(check => !checkNames || checkNames.includes(check.name)) : [],
+              repairPending: ciRerun.pending(), rerun: ciRerun.capability() } : {}) };
         },
         update: async ({ content }) => { expect(providerDraft).toBe(true); providerContent = content; },
         ready: async () => {
@@ -149,13 +243,14 @@ describe('early draft publication', () => {
           }) } as ModelRoutingResolver,
           dispatcher: { runRole: async input => {
             if (input.role === 'reviewer') return { workResult: { directive: 'advance' }, reviewerResult: { status: 'satisfied', findings: [] } };
+            draftRepairEdit();
             await writeFile(join(f.work, 'repair.txt'), 'fix for the draft CI failure');
             return { workResult: { directive: 'advance' }, dispositions: [] };
           } }
         });
         return new DefaultOrchestrator({
           runs: repos.runs, conversationIngress: new DrizzleConversationIngressRepository(database),
-          ...(variant === 'docs and promote' ? {
+          ...(docsFlow ? {
             workflowResolver: createPinnedRunWorkflowResolver(repos.runs, true),
             checkDocsReadiness: async () => null,
             docs: { store: new DrizzleDocsStore(database), git: createDocsGit(async () => join(f.work, '..')),
@@ -187,7 +282,7 @@ describe('early draft publication', () => {
             codeHosts: hosts, resolveCredential: async () => ({ token: 'fixture' }), runWorkspaceGit: runGit,
             publicationRemoteOverride: f.remote,
             publicationGit: { ...f.gitPort, async pushCandidate(...args) { pushes++; return f.gitPort.pushCandidate(...args); } },
-            repairLane: { store: lanes, cap: 1, ciLimit: 1, engine }
+            repairLane: { store: lanes, cap: 1, ciLimit, engine }
           }
         });
       };
@@ -283,6 +378,162 @@ describe('early draft publication', () => {
       expect((await review())?.ci).toBeUndefined();
       await expect(approve(a)).rejects.toMatchObject({ details: { code: 'draft_review_changed' } });
       await expect(approve(b)).rejects.toMatchObject({ details: { code: 'draft_review_changed' } });
+
+      if (ciRerun) {
+        const origin = (await gate())!;
+        const timedOut = variant.startsWith('rerun timeout');
+        const passes = variant.startsWith('rerun pass') || variant === 'rerun same-head promotion';
+        const repeated = variant.startsWith('rerun repeat');
+        const exhausted = variant === 'rerun pass' || variant === 'rerun repeat' || variant === 'rerun refusal' ||
+          variant === 'rerun workflow unfinished';
+        const queued = timedOut || variant === 'rerun refusal with budget' || variant === 'rerun repeat with budget';
+        const poll = () => host.detectMerges(scope.tenant, true);
+        const readActivity = async () => {
+          const read = createPrActivityReader({ repairs: new DrizzleRepairRepository(database),
+            laneActivity: lanes.activity.bind(lanes), pullRequests: repos.pullRequests, coverage: async () => 'ticker_disabled' });
+          return (await read((await repos.runs.findById(scope.runId))!, await repos.runSteps.listByRun(scope.runId)))
+            .flatMap(step => step.systemActivity ?? []);
+        };
+        if (exhausted) spendCiSlot(database, draft.id, origin.id, clock);
+        namedResult = 'failure';
+        await host.refreshRunPullRequest(scope);
+        expect(ciRerun.requests()).toBe(0);
+        if (variant === 'rerun disabled then decided') {
+          ciRerun.settle();
+          await poll();
+          expect(repairAccounting(database)).toEqual({ ...noRepairSpend, decisions: [repairDisabled] });
+          expect((await review())?.ci?.repair).toBe('disabled');
+          ciLimit = 1;
+          restart();
+          await poll();
+          expect(ciRerun.requests()).toBe(0);
+          expect(ciRerun.inspections()).toBe(0);
+          expect(repairAccounting(database)).toEqual({ ...noRepairSpend, decisions: [repairDisabled] });
+          expect((await review())?.ci?.repair).toBe('already_attempted');
+          return;
+        }
+        const anchor = time;
+        const workflowWait = { kind: 'repair_ci_rerun', headSha: b, state: 'waiting_for_workflow',
+          deadlineAt: new Date(anchor + ciWindowMs).toISOString() };
+        await poll();
+        expect(ciRerun.requests()).toBe(0);
+        expect(repairAccounting(database)).toEqual(noRepairSpend);
+        expect(await readActivity()).toContainEqual(expect.objectContaining(workflowWait));
+        if (variant === 'rerun workflow unfinished') {
+          restart();
+          time = anchor + ciWindowMs - 1;
+          await poll();
+          expect(await readActivity()).toContainEqual(expect.objectContaining(workflowWait));
+          expect(repairAccounting(database)).toEqual(noRepairSpend);
+          time++;
+          await poll();
+          await poll();
+          expect(ciRerun.requests()).toBe(0);
+          expect(repairAccounting(database)).toEqual({ ...noRepairSpend, decisions: [repairExhausted] });
+          expect(await readActivity()).toContainEqual(expect.objectContaining({
+            kind: 'repair_ci_rerun', headSha: b, state: 'bypassed', reason: 'workflow_unfinished'
+          }));
+          expect(await readActivity()).not.toContainEqual(expect.objectContaining(workflowWait));
+          return;
+        }
+        ciRerun.settle();
+        if (variant === 'rerun pass') {
+          let entered!: () => void;
+          let release!: () => void;
+          const sent = new Promise<void>(resolve => { entered = resolve; });
+          const response = new Promise<void>(resolve => { release = resolve; });
+          ciRerun.afterRequest(async () => { entered(); await response; });
+          const request = host.detectMerges(scope.tenant, true);
+          await sent;
+          try {
+            await poll();
+            expect(ciRerun.requests()).toBe(1);
+            expect(repairAccounting(database)).toEqual(noRepairSpend);
+          } finally { release(); }
+          await request;
+        } else await poll();
+        expect(ciRerun.requests()).toBe(1);
+        expect(repairAccounting(database)).toEqual(noRepairSpend);
+        restart();
+        ciRerun.advance();
+        if (passes) namedResult = 'success';
+        if (timedOut) {
+          namedResult = 'missing';
+          time += ciWindowMs;
+        }
+        // Freeze the queued lane for accounting assertions. The timeout cases
+        // then restart with the real claim implementation and dispatch the edit.
+        if (queued) vi.spyOn(lanes, 'claim').mockResolvedValue(null);
+        await poll();
+        expect(ciRerun.requests()).toBe(1);
+        expect(repairAccounting(database)).toEqual(passes ? noRepairSpend : queued
+          ? { decisions: [repairQueued], lanes: 1, attempts: 1 }
+          : { ...noRepairSpend, decisions: [repairExhausted] });
+        const activity = await readActivity();
+        expect(activity.filter(entry => entry.kind === 'repair_ci_rerun')).toEqual([expect.objectContaining({
+          headSha: b, state: passes ? 'passed' : repeated ? 'failed_again' : timedOut ? 'timed_out' : 'bypassed',
+          firstFailures: [expect.objectContaining({ id: 'first', output: expect.objectContaining({ text: rerunTranscript.text }) })]
+        })]);
+        if (variant === 'rerun refusal with budget') {
+          expect((await lanes.active(scope.runId))?.evidence.cause).toMatchObject({ kind: 'ci_failure', checks: [firstRerunFailure] });
+          expect(activity).toContainEqual(expect.objectContaining({ kind: 'repair_ci_rerun', state: 'bypassed', reason: 'rate_limited' }));
+          expect(activity).toContainEqual(expect.objectContaining({ kind: 'repair_trigger', code: 'repair_queued' }));
+          expect(activity.find(entry => entry.kind === 'repair_trigger' && entry.code === 'repair_queued')).not.toHaveProperty('ciRerunTimeout');
+          await host.stopDispatching();
+        }
+        if (variant === 'rerun repeat with budget') {
+          expect((await lanes.active(scope.runId))?.evidence.cause).toMatchObject({
+            kind: 'ci_failure', checks: [{ id: 'second', conclusion: 'failure' }],
+            rerun: { originals: [{ original: firstRerunFailure, successorId: 'second', successor: 'failure', diagnostic: rerunTranscript }] }
+          });
+          await host.stopDispatching();
+        }
+        if (timedOut) {
+          expect((await repos.runSteps.findById(origin.id))?.checkpointResult).toMatchObject({ draftReview: { ci: { state: 'waiting' } } });
+          expect(activity).toContainEqual(expect.objectContaining({ kind: 'repair_trigger', code: 'repair_queued',
+            ciRerunTimeout: { reason: 'not_finished', deadlineAt: clock() } }));
+          expect((await lanes.active(scope.runId))?.evidence.cause).toMatchObject({ rerun: { originals: [
+            expect.objectContaining({ successor: 'not_reported', original: firstRerunFailure })
+          ] } });
+          await host.stopDispatching();
+          restart();
+          const inspections = ciRerun.inspections();
+          const unreadable = variant === 'rerun timeout unverified before edit';
+          ciRerun.setReadable(!unreadable);
+          await dispatch('repair');
+          const edited = await host.dispatch(scope);
+          expect(ciRerun.inspections()).toBe(inspections + 1);
+          expect(draftRepairEdit).toHaveBeenCalledTimes(unreadable ? 0 : 1);
+          if (unreadable) {
+            expect(edited.run.currentStep).toBe('failed');
+            expect(await f.gitPort.readCandidate(f.input)).toBe(b);
+          }
+          expect(repairAccounting(database)).toEqual({ decisions: [repairQueued], lanes: 1, attempts: 1 });
+          expect(ciRerun.requests()).toBe(1);
+          await host.stopDispatching();
+        }
+        if (variant === 'rerun same-head promotion') {
+          await approve(b);
+          await dispatch('pr.integrate');
+          await dispatch('pr.verify');
+          await dispatch('pr.finalize');
+          await dispatch('pr.open');
+          await dispatch('pr.human_review');
+          expect(await marker()).toBe(b);
+          ciRerun.newWorkflow();
+          namedResult = 'failure';
+          const inspections = ciRerun.inspections();
+          vi.spyOn(lanes, 'claim').mockResolvedValue(null);
+          await poll();
+          expect(ciRerun.requests()).toBe(1);
+          expect(ciRerun.inspections()).toBe(inspections);
+          expect(repairAccounting(database)).toEqual({ decisions: [repairQueued], lanes: 1, attempts: 1 });
+          expect((await readActivity()).filter(entry => entry.kind === 'repair_ci_rerun'))
+            .toEqual(activity.filter(entry => entry.kind === 'repair_ci_rerun'));
+          await host.stopDispatching();
+        }
+        return;
+      }
 
       if (variant === 'docs and promote') {
         namedResult = 'failure';
@@ -1052,7 +1303,13 @@ describe('shared repair workflow', () => {
     'last candidate target drift', 'last candidate CI reapproval', 'last candidate inherited commit',
     'last candidate evidence success', 'last candidate evidence timeout', 'last candidate evidence failure',
     'last candidate evidence cancel', 'last candidate evidence restart', 'last candidate evidence stale epoch',
-    'settle aggregate', 'settle expired rerun', 'settle stale diagnostics', 'settle conflict', 'settle new head'] as const)('%s', scenario => fixture(async f => {
+    'settle aggregate', 'settle expired rerun', 'settle stale diagnostics', 'settle conflict', 'settle new head',
+    'rerun published pass', 'rerun published repeat', 'rerun published linked', 'rerun published refusal',
+    'rerun published timeout', 'rerun published missed request', 'rerun published pass with budget',
+    'rerun published refusal with budget', 'rerun published workflow unfinished', 'rerun published disabled then decided',
+    'rerun published already rerun', 'rerun published manual during settling', 'rerun published refusal races manual',
+    'rerun published filter and new head', 'rerun published conflict fences', 'rerun published cancel fences',
+    'rerun published merge fences', 'rerun published close fences', 'rerun published unavailable and interrupted admission'] as const)('%s', scenario => fixture(async f => {
     const dbPath = join(f.root, 'repair.sqlite');
     const database = createSqliteDatabase({ path: dbPath });
     const otherDatabase = scenario === 'independent admissions' || scenario === 'queued restart' || scenario === 'last candidate queued restart'
@@ -1092,7 +1349,13 @@ describe('shared repair workflow', () => {
         allowUnsandboxedHostVerification: true });
       const conversation = await repos.conversations.create({ projectId: project.id, owner, tenant: owner.tenantId, identity: 'repair', activeTopicId: null });
       const topic = await repos.topics.create({ conversationId: conversation.id, owner, tenant: owner.tenantId, title: 'Repair fixture', kind: 'main' });
-      const settleTest = scenario.startsWith('settle ');
+      const ciRerun = scenario.startsWith('rerun published ') ? rerunFixture(scenario.startsWith('rerun published pass') ||
+        scenario === 'rerun published manual during settling' ? 'pass' : scenario === 'rerun published refusal races manual' ? 'refusal race'
+          : scenario.startsWith('rerun published refusal') ? 'refusal'
+          : scenario === 'rerun published already rerun' ? 'already rerun'
+          : scenario === 'rerun published timeout' || scenario === 'rerun published unavailable and interrupted admission' ? 'timeout'
+          : scenario === 'rerun published missed request' ? 'missed' : 'repeat') : undefined;
+      const settleTest = scenario.startsWith('settle ') || !!ciRerun;
       let time = Date.now();
       const clock = () => new Date(settleTest ? time : time++).toISOString();
       let state = await startRunLifecycle({ runs: repos.runs, run: { topicId: topic.id, owner, tenant: owner.tenantId, workKind: 'chore' }, clock });
@@ -1135,6 +1398,7 @@ describe('shared repair workflow', () => {
       const diagnostic = { status: 'available', checkId: 'tests', jobId: '44', workflowRunId: '33', runAttempt: 1,
         source: 'failure_block', text: 'AssertionError: fixture failure', truncated: false } as const;
       let prClosed = false;
+      let prMerged = false;
       let builds = 0;
       let edits = 0;
       let verified = 0;
@@ -1171,13 +1435,16 @@ describe('shared repair workflow', () => {
         });
       }
       const readRemote = () => f.gitPort.readSource(f.input);
-      const facts = async () => ({ number: 42, provider: 'github', state: prClosed ? 'closed' as const : 'open' as const, branch, url,
+      const facts = async () => ({ number: 42, provider: 'github', state: prClosed ? 'closed' as const : prMerged ? 'merged' as const : 'open' as const, branch, url,
         headRepository: 'test/repo', baseBranch: 'main', headSha: reportedRepairHead ?? (lagging ? published : await readRemote() ?? undefined),
         ...(targetConflict ? { conflictingTargetSha: targetConflict } : {}) });
       const codeHosts = createCodeHostRegistry([{ provider: 'github', create: () => ({
         create: async () => { throw new Error('Must update existing PR'); }, read: facts, findByBranch: async () => null,
         observeCi: async input => {
           expect(input.allChecks).toBe(true);
+          if (ciRerun) return { facts: await facts(), failures: observedFailures
+            ? ciRerun.failures().filter(check => !input.checkNames || input.checkNames.includes(check.name)) : [],
+            repairPending: ciRerun.pending(), rerun: ciRerun.capability() };
           if (settleTest) {
             const checks = settleChecks;
             const pending = repairPending;
@@ -1466,11 +1733,231 @@ describe('shared repair workflow', () => {
           return move(input);
         });
       }
-      let orchestrator = createOrchestrator(scenario === 'disabled then human' ? 0 : scenario === 'legacy lifetime carryover' ? 2 : 1);
+      let orchestrator = createOrchestrator(scenario === 'disabled then human' || scenario === 'rerun published disabled then decided'
+        ? 0 : scenario === 'legacy lifetime carryover' ? 2 : 1);
       if (remoteCase) {
         await orchestrator.detectMerges(scope.tenant,true);
         expect(await lanes.active(scope.runId)).toBeNull();
         expect(sql.prepare('SELECT count(*) FROM repair_pr_observations').pluck().get()).toBe(0);
+      }
+      if (ciRerun) {
+        const poll = () => orchestrator.detectMerges(scope.tenant, true);
+        const read = createPrActivityReader({ repairs: new DrizzleRepairRepository(database), laneActivity: lanes.activity.bind(lanes),
+          pullRequests: repos.pullRequests, coverage: async () => 'ticker_disabled' });
+        const activity = async () => (await read((await repos.runs.findById(scope.runId))!, await repos.runSteps.listByRun(scope.runId)))
+          .flatMap(step => step.systemActivity ?? []);
+        const linked = scenario === 'rerun published linked';
+        const missed = scenario === 'rerun published missed request';
+        const timedOut = scenario === 'rerun published timeout' || missed;
+        const passes = scenario.startsWith('rerun published pass');
+        const refusalWithBudget = scenario === 'rerun published refusal with budget';
+        const filterChange = scenario === 'rerun published filter and new head';
+        const workflowUnfinished = scenario === 'rerun published workflow unfinished';
+        const exhausted = ['rerun published pass', 'rerun published refusal', 'rerun published timeout',
+          'rerun published missed request'].includes(scenario) || filterChange || workflowUnfinished;
+        if (exhausted) spendCiSlot(database, prId!, originalGate!, clock);
+        if (linked || refusalWithBudget) vi.spyOn(lanes, 'claim').mockResolvedValue(null);
+        observedFailures = true;
+        await repos.projects.update(scope.tenant, project.id, { repairCheckNames: ['Tests'] });
+        if (scenario === 'rerun published disabled then decided') {
+          ciRerun.settle();
+          await poll();
+          expect(repairAccounting(database)).toEqual({ ...noRepairSpend, decisions: [repairDisabled] });
+          orchestrator = createOrchestrator(1);
+          await poll();
+          expect(ciRerun.requests()).toBe(0);
+          expect(ciRerun.inspections()).toBe(0);
+          expect(repairAccounting(database)).toEqual({ ...noRepairSpend, decisions: [repairDisabled] });
+          return;
+        }
+        if (scenario === 'rerun published already rerun') {
+          ciRerun.advance();
+          vi.spyOn(lanes, 'claim').mockResolvedValue(null);
+          await poll();
+          expect(ciRerun.requests()).toBe(0);
+          expect(repairAccounting(database)).toEqual({ decisions: [repairQueued], lanes: 1, attempts: 1 });
+          expect(await activity()).toContainEqual(expect.objectContaining({ kind: 'repair_ci_rerun', state: 'bypassed', reason: 'already_rerun' }));
+          await orchestrator.stopDispatching();
+          return;
+        }
+        const manualDuringSettle = scenario === 'rerun published manual during settling';
+        const refusalRace = scenario === 'rerun published refusal races manual';
+        if (manualDuringSettle) ciRerun.setSelectedPending(true);
+        const anchor = time;
+        await poll();
+        expect(ciRerun.requests()).toBe(0);
+        expect(repairAccounting(database)).toEqual(noRepairSpend);
+        if (manualDuringSettle) {
+          expect(await activity()).toContainEqual(expect.objectContaining({
+            kind: 'repair_ci_settling', headSha: head, deadlineAt: new Date(anchor + ciWindowMs).toISOString()
+          }));
+          time = anchor + ciWindowMs - 1;
+          ciRerun.advance(false);
+          time++;
+        } else {
+          const waiting = { kind: 'repair_ci_rerun', headSha: head, state: 'waiting_for_workflow',
+            deadlineAt: new Date(anchor + ciWindowMs).toISOString() };
+          expect(await activity()).toContainEqual(expect.objectContaining(waiting));
+          // A restart before the write claim must preserve the original settle
+          // deadline and still allow the first request if the workflow finishes.
+          orchestrator = createOrchestrator(1);
+          if (workflowUnfinished) {
+            time = anchor + ciWindowMs - 1;
+            await poll();
+            expect(await activity()).toContainEqual(expect.objectContaining(waiting));
+            expect(repairAccounting(database)).toEqual(noRepairSpend);
+            time++;
+            await poll();
+            await poll();
+            expect(ciRerun.requests()).toBe(0);
+            expect(repairAccounting(database)).toEqual({ ...noRepairSpend, decisions: [repairExhausted] });
+            expect(await activity()).toContainEqual(expect.objectContaining({
+              kind: 'repair_ci_rerun', headSha: head, state: 'bypassed', reason: 'workflow_unfinished'
+            }));
+            expect(await activity()).not.toContainEqual(expect.objectContaining(waiting));
+            return;
+          }
+          ciRerun.settle();
+        }
+        await poll();
+        if (manualDuringSettle || refusalRace) {
+          const posts = manualDuringSettle ? 0 : 1;
+          const deadline = time + ciWindowMs;
+          const progress = { kind: 'repair_ci_rerun', headSha: head, state: 'running', source: 'host_observed',
+            deadlineAt: new Date(deadline).toISOString() };
+          expect(ciRerun.requests()).toBe(posts);
+          expect(repairAccounting(database)).toEqual(noRepairSpend);
+          expect(await activity()).toContainEqual(expect.objectContaining(progress));
+          orchestrator = createOrchestrator(1);
+          time = deadline - 1;
+          ciRerun.advance(false);
+          await poll();
+          expect(await activity()).toContainEqual(expect.objectContaining(progress));
+          time++;
+          ciRerun.setSelectedPending(false);
+          ciRerun.settle();
+          await poll();
+          expect(ciRerun.requests()).toBe(posts);
+          expect(repairAccounting(database)).toEqual(noRepairSpend);
+          expect(await activity()).toContainEqual(expect.objectContaining({ ...progress, state: 'passed' }));
+          return;
+        }
+        expect(ciRerun.requests()).toBe(missed ? 0 : 1);
+        expect(repairAccounting(database)).toEqual(noRepairSpend);
+        if (scenario.endsWith(' fences')) {
+          const conflict = scenario === 'rerun published conflict fences';
+          if (conflict) vi.spyOn(lanes, 'claim').mockResolvedValue(null);
+          ciRerun.advance();
+          let entered!: () => void;
+          let release!: () => void;
+          const started = new Promise<void>(resolve => { entered = resolve; });
+          const held = new Promise<void>(resolve => { release = resolve; });
+          ciRerun.beforeInspection(async () => { entered(); await held; });
+          const stale = poll();
+          await started;
+          try {
+            if (conflict) targetConflict = 'd'.repeat(40);
+            else if (scenario === 'rerun published merge fences') prMerged = true;
+            else if (scenario === 'rerun published close fences') prClosed = true;
+            else await orchestrator.cancelRun({ ...scope, principal: owner });
+            await poll();
+          } finally { release(); await stale; }
+          expect(ciRerun.requests()).toBe(1);
+          expect(repairAccounting(database)).toEqual(conflict
+            ? { decisions: [{ decision: 'repair_queued', ci_lifetime_ordinal: null }], lanes: 1, attempts: 1 } : noRepairSpend);
+          if (conflict) expect((await lanes.active(scope.runId))?.evidence.cause).toEqual({ kind: 'pr_conflict', targetSha: targetConflict });
+          else expect((await repos.runs.findById(scope.runId))?.currentStep).toBe(prMerged ? 'done' : prClosed ? 'failed' : 'canceled');
+          expect(await activity()).toContainEqual(expect.objectContaining({
+            kind: 'repair_ci_rerun', headSha: head, state: 'superseded', reason: conflict ? 'conflict' : 'run_ended'
+          }));
+          await orchestrator.stopDispatching();
+          return;
+        }
+        if (filterChange) {
+          await repos.projects.update(scope.tenant, project.id, { repairCheckNames: ['Tests', 'Lint'] });
+          await poll();
+          expect(ciRerun.requests()).toBe(1);
+          expect(repairAccounting(database)).toEqual({ ...noRepairSpend, decisions: [repairExhausted] });
+          expect(await activity()).toContainEqual(expect.objectContaining({
+            kind: 'repair_ci_rerun', headSha: head, state: 'superseded', reason: 'binding_changed',
+            deadlineAt: new Date(anchor + ciWindowMs).toISOString()
+          }));
+          time++;
+          const newHead = await f.commit(f.work, 'new-head.txt', 'new owned candidate');
+          await git(f.work, 'push', 'origin', branch);
+          ciRerun.newWorkflow();
+          await poll();
+          expect(ciRerun.requests()).toBe(1);
+          // Simulate the host's durable publication receipt for this head.
+          sql.prepare('UPDATE pull_requests SET autocatalyst_head_sha=? WHERE id=?').run(newHead, prId);
+          await poll();
+          await poll();
+          expect(ciRerun.requests()).toBe(2);
+          expect(repairAccounting(database)).toEqual({ ...noRepairSpend, decisions: [repairExhausted] });
+          expect(await activity()).toContainEqual(expect.objectContaining({
+            kind: 'repair_ci_rerun', headSha: newHead, state: 'waiting_for_start',
+            deadlineAt: new Date(time + ciWindowMs).toISOString()
+          }));
+          return;
+        }
+        if (scenario === 'rerun published unavailable and interrupted admission') {
+          ciRerun.advance();
+          ciRerun.setReadable(false);
+          time += ciWindowMs;
+          await poll();
+          expect(await activity()).toContainEqual(expect.objectContaining({
+            kind: 'repair_ci_rerun', headSha: head, state: 'timed_out', reason: 'verification_unavailable', deadlineAt: clock()
+          }));
+          expect(repairAccounting(database)).toEqual(noRepairSpend);
+          orchestrator = createOrchestrator(1);
+          ciRerun.setReadable(true);
+          // Lose the admission call after the fallback checkpoint commits.
+          const admission = vi.spyOn(lanes, 'admit').mockResolvedValueOnce(null);
+          await poll();
+          expect(admission).toHaveBeenCalledOnce();
+          expect(await activity()).toContainEqual(expect.objectContaining({
+            kind: 'repair_ci_rerun', headSha: head, state: 'timed_out', reason: 'not_finished', deadlineAt: clock()
+          }));
+          expect(repairAccounting(database)).toEqual(noRepairSpend);
+          admission.mockRestore();
+          vi.spyOn(lanes, 'claim').mockResolvedValue(null);
+          orchestrator = createOrchestrator(1);
+          await poll();
+          await poll();
+          expect(ciRerun.requests()).toBe(1);
+          expect(repairAccounting(database)).toEqual({ decisions: [repairQueued], lanes: 1, attempts: 1 });
+          const trigger = (await activity()).find(entry => entry.kind === 'repair_trigger' && entry.code === 'repair_queued');
+          expect(trigger).toHaveProperty('ciRerunTimeout', { reason: 'not_finished', deadlineAt: clock() });
+          expect(trigger).not.toHaveProperty('ciSettleTimeout');
+          await orchestrator.stopDispatching();
+          return;
+        }
+        orchestrator = createOrchestrator(1);
+        // Exhaustion may happen after the durable claim. An in-flight rerun
+        // still resolves against current allowance in the admission transaction.
+        if (scenario === 'rerun published repeat') spendCiSlot(database, prId!, originalGate!, clock);
+        ciRerun.advance();
+        if (timedOut) time += 30 * 60_000;
+        await poll();
+        expect(ciRerun.requests()).toBe(missed ? 0 : 1);
+        expect(repairAccounting(database)).toEqual(passes ? noRepairSpend : linked || refusalWithBudget
+          ? { decisions: [repairQueued], lanes: 1, attempts: 1 }
+          : { ...noRepairSpend, decisions: [repairExhausted] });
+        if (refusalWithBudget) expect((await lanes.active(scope.runId))?.evidence.cause)
+          .toMatchObject({ kind: 'ci_failure', checks: [firstRerunFailure] });
+        if (linked) expect((await lanes.active(scope.runId))?.evidence.cause).toMatchObject({
+          kind: 'ci_failure', checks: [{ id: 'second', conclusion: 'failure' }],
+          rerun: { originals: [{ original: firstRerunFailure, successorId: 'second', successor: 'failure', diagnostic: rerunTranscript }] }
+        });
+        const entries = await activity();
+        expect(entries.filter(entry => entry.kind === 'repair_ci_rerun')).toEqual([expect.objectContaining({
+          headSha: head, state: passes ? 'passed' : scenario === 'rerun published repeat' || linked ? 'failed_again'
+            : timedOut ? 'timed_out' : 'bypassed', ...(missed ? { reason: 'not_started' } : refusalWithBudget ? { reason: 'rate_limited' } : {}),
+          firstFailures: [expect.objectContaining({ id: 'first', output: expect.objectContaining({ text: rerunTranscript.text }) })]
+        })]);
+        expect(entries.filter(entry => entry.kind === 'repair_trigger').every(entry => !entry.ciRerunTimeout)).toBe(true);
+        await orchestrator.stopDispatching();
+        return;
       }
       if (settleTest) {
         const fast = { kind: 'check_run', id: 'fast', name: 'Tests', conclusion: 'failure' } as const;
@@ -2052,6 +2539,9 @@ describe('shared repair workflow', () => {
       }
       if (scenario === 'legacy lifetime carryover') {
         repairPending = true;
+        await orchestrator.detectMerges(scope.tenant,true);
+        expect(sql.prepare('SELECT count(*) FROM repair_pr_observations').pluck().get()).toBe(1);
+        time += 30 * 60_000;
         await orchestrator.detectMerges(scope.tenant,true);
         expect(sql.prepare('SELECT decision, ci_lifetime_ordinal FROM repair_pr_observations ORDER BY observed_at').all()).toEqual([
           { decision: 'repair_queued', ci_lifetime_ordinal: 2 }, { decision: 'repair_budget_exhausted', ci_lifetime_ordinal: null }

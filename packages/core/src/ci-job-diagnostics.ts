@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { redactReviewedEvidence } from './reviewed-handoff.js';
 import type { RequiredCheckEvidence } from './code-host.js';
 
 export const CI_JOB_EXCERPT_BYTES = 2048;
@@ -41,7 +42,9 @@ export function validateCiJobDiagnostics(
       if (!raw || typeof raw !== 'object' || !('checkId' in raw) ||
           typeof raw.checkId !== 'string' || !checkIds.has(raw.checkId)) continue;
       const parsed = ciJobDiagnosticSchema.safeParse(raw);
-      byId.set(raw.checkId, !byId.has(raw.checkId) && parsed.success ? parsed.data : null);
+      const safe = parsed.success && parsed.data.status === 'available'
+        ? ciJobDiagnosticSchema.safeParse({ ...parsed.data, text: redactReviewedEvidence(parsed.data.text) }) : parsed;
+      byId.set(raw.checkId, !byId.has(raw.checkId) && safe.success ? safe.data : null);
     }
   }
 

@@ -421,3 +421,4 @@ export * from './docs-review.js';
 export * from './repair-lane.js';
 
 export { ExactCandidateDecisionConflictError, type ExactCandidateCas } from './domain-repositories.js';
+export { ciRerunBinding, ciRerunRecords } from './ci-repair-rerun.js';

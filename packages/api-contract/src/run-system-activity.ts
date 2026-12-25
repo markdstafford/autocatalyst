@@ -50,8 +50,50 @@ export const ciSettleTimeoutSchema = z.object({
   deadlineAt: z.string().datetime(), checksStillPending: z.literal(true)
 }).strict();
 
+export const ciRerunBypassSchema = z.enum([
+  'unsupported_host', 'ineligible_check', 'multiple_workflows', 'execution_unverified', 'workflow_unfinished',
+  'already_rerun', 'access_denied', 'rate_limited', 'resource_unavailable', 'request_refused'
+]);
+export const ciRerunTimeoutReasonSchema = z.enum(['not_started', 'not_finished', 'verification_unavailable']);
+export const ciRerunSupersededSchema = z.enum(['binding_changed', 'conflict', 'run_ended', 'repair_unavailable']);
+export const ciRerunTimeoutSchema = z.object({
+  deadlineAt: z.string().datetime(), reason: z.enum(['not_started', 'not_finished'])
+}).strict();
+export const ciRerunStateSchema = z.enum([
+  'waiting_for_workflow', 'waiting_for_start', 'running', 'passed', 'failed_again', 'bypassed',
+  'timed_out', 'not_cleared', 'superseded'
+]);
+export const ciExcerptUnavailableSchema = z.enum([
+  'unsupported_source', 'no_verified_match', 'access_denied', 'download_unavailable', 'empty_log',
+  'input_too_large', 'collection_timeout', 'collection_budget_exhausted', 'excerpt_budget_exhausted'
+]);
+const utf8Bytes = (s: string) => new TextEncoder().encode(s).length;
+const firstFailureOutput = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('available'), text: z.string().min(1).max(2048)
+    .refine(text => utf8Bytes(text) <= 2048 && !/[^\P{C}\n\t]/u.test(text)), truncated: z.boolean() }).strict(),
+  z.object({ status: z.literal('unavailable'), reason: ciExcerptUnavailableSchema }).strict()
+]);
+const ciRerunFirstFailure = z.discriminatedUnion('kind', [
+  requiredCheckEvidenceSchema.options[0].extend({ output: firstFailureOutput }),
+  requiredCheckEvidenceSchema.options[1].extend({ output: firstFailureOutput })
+]);
+export const repairCiRerunActivitySchema = z.object({
+  ...metadata, kind: z.literal('repair_ci_rerun'), headSha: sha, state: ciRerunStateSchema,
+  deadlineAt: z.string().datetime().optional(), source: z.enum(['service_confirmed','host_observed']).optional(),
+  reason: z.union([ciRerunBypassSchema, ciRerunTimeoutReasonSchema, ciRerunSupersededSchema]).optional(),
+  firstFailures: z.array(ciRerunFirstFailure).max(20)
+}).strict().refine(entry => {
+  if (entry.firstFailures.reduce((bytes, failure) => bytes + (failure.output.status === 'available' ? utf8Bytes(failure.output.text) : 0), 0) > 8192) return false;
+  if (entry.state === 'bypassed') return ciRerunBypassSchema.safeParse(entry.reason).success;
+  if (entry.state === 'superseded') return ciRerunSupersededSchema.safeParse(entry.reason).success;
+  if (entry.state === 'timed_out') return !!entry.deadlineAt && ciRerunTimeoutReasonSchema.safeParse(entry.reason).success;
+  return entry.reason === undefined &&
+    (!['waiting_for_workflow', 'waiting_for_start', 'running'].includes(entry.state) || !!entry.deadlineAt);
+});
+
 export const runSystemActivitySchema = z.union([
   docsActivitySchema,
+  repairCiRerunActivitySchema,
   z.object({ ...metadata, kind: z.literal('repair_observation_health'),
     status: z.enum(['unavailable','external_head']) }).strict(),
   z.object({ ...metadata, kind: z.literal('repair_ci_settling'), headSha: sha, deadlineAt: z.string().datetime() }).strict(),
@@ -60,8 +102,9 @@ export const runSystemActivitySchema = z.union([
     laneId: z.string().uuid().optional(), headSha: sha.optional(), targetSha: sha.optional(),
     checks: z.array(requiredCheckEvidenceSchema).max(20).optional(),
     limit: z.number().int().nonnegative().optional(), used: z.number().int().nonnegative().optional(),
-    ciSettleTimeout: ciSettleTimeoutSchema.optional()
-  }).strict().refine(entry => !entry.ciSettleTimeout || (entry.cause === 'ci_failure' && entry.code === 'repair_queued' && !!entry.headSha)),
+    ciSettleTimeout: ciSettleTimeoutSchema.optional(), ciRerunTimeout: ciRerunTimeoutSchema.optional()
+  }).strict().refine(entry => (!entry.ciSettleTimeout && !entry.ciRerunTimeout) ||
+    (!(entry.ciSettleTimeout && entry.ciRerunTimeout) && entry.cause === 'ci_failure' && entry.code === 'repair_queued' && !!entry.headSha)),
   z.object({ ...metadata, kind: z.literal('repair_attempt'), ...repairScope,
     state: z.enum(['queued','claimed','awaiting_human','publishing','failed','succeeded','stopped','superseded']),
     reason: label.optional(), lastReason: label.optional(), candidateSha: sha.optional(), workspaceHold: z.boolean(),

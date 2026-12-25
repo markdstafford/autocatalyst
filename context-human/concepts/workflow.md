@@ -177,6 +177,8 @@ back to `implementation.human_review` so the change is re-approved; on re-approv
 through `pr.finalize`. The directive vocabulary stays at its five values (`run`, ADR-012); a backward
 edge is ordinary table data the transition rule carries (ADR-025).
 
+When automatic CI repair is on and CI fails, Autocatalyst reruns the failed jobs once before it starts a repair. Each commit gets one rerun, and a rerun that a person started counts as that one. If the jobs pass, the run continues without a repair. If they fail again, can't be rerun or don't finish within 30 minutes, a repair can start if the run has repair attempts left. Draft and published pull requests follow the same rule.
+
 ## The command path
 
 A deterministic path runs alongside the path classification chooses. A command (an authenticated

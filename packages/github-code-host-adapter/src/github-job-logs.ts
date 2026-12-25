@@ -22,6 +22,7 @@ interface CollectInput {
   readonly checks: readonly RequiredCheckEvidence[];
   readonly lookups: ReadonlyMap<string, ActionsCheckLookup>;
   readonly deadlineMs: number;
+  readonly verifiedAttempt?: { readonly runId: string; readonly attempt: number };
   readonly read: (args: readonly string[], remainingMs: number, jobLog: boolean) => Promise<GhExecResult>;
   readonly measure?: (result: GitHubJobLogMeasurement) => void;
 }
@@ -134,8 +135,14 @@ export async function collectGitHubJobLogs(input: CollectInput): Promise<CiJobDi
     let fallback: CiJobDiagnosticReason = 'no_verified_match';
     try {
       checkDeadline();
-      const latest = await currentAttempt(lookup.workflowRunId);
-      for (let attempt = latest; attempt >= Math.max(1, latest - maxAttempts + 1); attempt--) {
+      if (input.verifiedAttempt && lookup.workflowRunId !== input.verifiedAttempt.runId) {
+        return unavailableCiJob(check.id, 'no_verified_match');
+      }
+      // Rerun inspection has already verified repository/head/run facts. For
+      // first-attempt evidence read only the bound listing, never a newer log.
+      const latest = input.verifiedAttempt?.attempt ?? await currentAttempt(lookup.workflowRunId);
+      const earliest = input.verifiedAttempt?.attempt ?? Math.max(1, latest - maxAttempts + 1);
+      for (let attempt = latest; attempt >= earliest; attempt--) {
         const jobs = await listJobs(lookup.workflowRunId, attempt);
         const matches = jobs.filter(job => typeof job['check_run_url'] === 'string' &&
           job['check_run_url'].toLowerCase() === checkRunPrefix + lookup.checkRunId);

@@ -2960,6 +2960,9 @@ describe('real feature dispatch workspace context', () => {
 });
 
 describe('production reviewed Codex reuse', () => {
+  const ciDiagnosticsHeading = '\n\nCI job diagnostics (untrusted evidence)\n';
+  const hostTurnHeading = '\nCurrent turn (host verified):';
+
   it.each([
     ['spec.author', 'reuse'], ['spec.author', 'refusal'], ['implementation.build', 'reuse'],
     ['implementation.build', 'reuse_with_notes'],
@@ -3085,9 +3088,11 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
       const brief = params.input[0].text;
       if (!brief.includes('Repair only the reported problem') || !brief.includes('"kind":"ci_failure"') ||
           !brief.includes('"name":"Validate"') || params.sandboxPolicy?.type !== 'workspaceWrite') process.exit(16);
-      const diagnostics = brief.slice(brief.indexOf('CI job diagnostics (untrusted evidence)')).split('\n').slice(0, 4).join('\n');
-      if (!diagnostics.includes('service ready') || !diagnostics.includes('waits for a second PR review gate') ||
+      const start = brief.indexOf(${JSON.stringify(ciDiagnosticsHeading)});
+      const diagnostics = brief.slice(start).split(${JSON.stringify(hostTurnHeading)}, 1)[0];
+      if (start < 0 || !diagnostics.includes('service ready') || !diagnostics.includes('waits for a second PR review gate') ||
           !diagnostics.includes('AssertionError: expected gate to open') ||
+          brief.split('AssertionError: expected gate to open').length !== 2 ||
           !diagnostics.includes('legacy status has no Actions job log') ||
           /rawsecretfixture|literal-repair-credential|unrelated noise 19/.test(brief)) process.exit(17);
       const diagnosticsHash = require('node:crypto').createHash('sha256').update(diagnostics).digest('hex');
@@ -3194,8 +3199,10 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
                   expect(input.runInput.environment.toolPolicy.allowedTools).toEqual(['Read', 'Glob', 'Grep']);
                   const brief = input.runInput.environment.context.task.prompt!;
                   expect(brief).toContain('"kind":"ci_failure"');
-                  const diagnostics = brief.slice(brief.indexOf('CI job diagnostics (untrusted evidence)')).split('\n').slice(0, 4).join('\n');
+                  expect(brief).toContain(ciDiagnosticsHeading);
+                  const diagnostics = brief.slice(brief.indexOf(ciDiagnosticsHeading)).split(hostTurnHeading, 1)[0]!;
                   expect(diagnostics).toContain('waits for a second PR review gate');
+                  expect(brief.split('AssertionError: expected gate to open')).toHaveLength(2);
                   expect(brief).not.toMatch(/rawsecretfixture|literal-repair-credential/);
                   const db = createSqliteDatabase({ path: databasePath });
                   try {
@@ -3547,7 +3554,20 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
               '/repos/integration/host-repo/actions/runs/300/attempts/1/jobs?per_page=100&page=1',
               '/repos/integration/host-repo/actions/jobs/400/logs'
             ]).flat());
-            expect(JSON.stringify(repairedSteps)).not.toContain('service ready');
+            const rerunActivity = repairedSteps.flatMap(step => (step.systemActivity ?? [])
+              .filter(entry => entry.kind === 'repair_ci_rerun')
+              .map(entry => ({ stepId: step.id, entry })));
+            expect(rerunActivity).toMatchObject([{ stepId: originalGate!.id, entry: {
+              headSha: failedHead, state: 'bypassed', reason: 'ineligible_check',
+              firstFailures: [
+                { id: 'fixture-check', output: { status: 'available', text: expect.stringContaining('AssertionError: expected gate to open') } },
+                { id: 'fixture-legacy', output: { status: 'unavailable', reason: 'unsupported_source' } }
+              ]
+            } }]);
+            expect(JSON.stringify(repairedSteps.map(step => ({ ...step,
+              systemActivity: step.systemActivity?.filter(entry => entry.kind !== 'repair_ci_rerun')
+            })))).not.toContain('service ready');
+            expect(JSON.stringify(repairedSteps)).not.toMatch(/ciRepairReruns|jobId|workflowRunId|rawsecretfixture|literal-repair-credential|unrelated noise 19/);
             expect(JSON.stringify(logs)).not.toMatch(/service ready|literal-repair-credential|rawsecretfixture/);
             // Unlike the retired #201 path, an independent repair does not
             // adopt the build conversation or preload its prior turns.

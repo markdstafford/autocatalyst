@@ -13,6 +13,8 @@ export type GhExecErrorCode =
   | 'gh_output_too_large'
   | 'gh_draft_not_supported'
   | 'gh_draft_rejected'
+  | 'gh_rate_limited'
+  | 'gh_request_refused'
   | 'gh_error';
 
 export interface GhExecInput {
@@ -21,7 +23,7 @@ export interface GhExecInput {
   readonly executablePath?: string;
   readonly timeoutMs?: number;
   /** Opt-in handling for bounded GitHub API errors; ordinary callers retain the default behavior. */
-  readonly responseMode?: 'graphql_validation' | 'actions_job_log' | 'draft_create';
+  readonly responseMode?: 'graphql_validation' | 'actions_job_log' | 'draft_create' | 'actions_rerun';
 }
 
 export interface GhExecResult {
@@ -104,6 +106,19 @@ export async function executeGh(input: GhExecInput): Promise<GhExecResult> {
 
     // For non-zero exits, check stderr for known patterns (but don't include raw stderr in error)
     const rawStderr = nodeError.stderr ?? '';
+    if (input.responseMode === 'actions_rerun') {
+      const status = /(?:^|\n)HTTP\/[^ \r\n]+ (\d{3})\b/u.exec(nodeError.stdout ?? '')?.[1]
+        ?? /^gh: [^\r\n]* \(HTTP (\d{3})\)\s*$/mu.exec(rawStderr)?.[1];
+      const rateLimited = /^(?:x-ratelimit-remaining: 0|retry-after: \d+)\s*$/imu.test(nodeError.stdout ?? '') ||
+        /^gh: (?:API rate limit exceeded|You have exceeded a secondary rate limit)\b/imu.test(rawStderr);
+      const permissionDenied = /^gh: (?:Resource not accessible by (?:integration|personal access token)|Bad credentials|Requires authentication) \(HTTP (?:401|403)\)\s*$/imu.test(rawStderr);
+      const code = status === '429' || (status === '403' && rateLimited) ? 'gh_rate_limited'
+        : status === '401' || (status === '403' && permissionDenied) ? 'gh_access_denied'
+        : status === '404' ? 'gh_resource_not_found' : /^4\d\d$/u.test(status ?? '') && status !== '408' ? 'gh_request_refused'
+        : 'gh_provider_unavailable';
+      throw new GhExecError(code, 'GitHub rerun request did not return acceptance.');
+    }
+
     if (input.responseMode === 'actions_job_log' && /\bHTTP (?:401|403)\b/u.test(rawStderr)) {
       throw new GhExecError('gh_access_denied', 'GitHub job log access denied.');
     }

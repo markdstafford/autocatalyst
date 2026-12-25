@@ -432,7 +432,7 @@ describe('repair check observations', () => {
       result('skip', 'Tests', 'SKIPPED'), result('cancel', 'Tests', 'CANCELLED'), result('neutral', 'Tests', 'NEUTRAL')
     ], 5));
     await expect(readGitHubRequiredChecks({ owner: 'test', name: 'repo', oid, number: 7, read, allChecks: true, checkNames: ['Tests'] }))
-      .resolves.toEqual({ repairPending: false, requiredPending: false, failures: [{ kind: 'check_run', id: 'startup', name: 'Tests', conclusion: 'startup_failure' }] });
+      .resolves.toMatchObject({ repairPending: false, requiredPending: false, failures: [{ kind: 'check_run', id: 'startup', name: 'Tests', conclusion: 'startup_failure' }] });
   });
   it.each(['CONFLICTING', 'UNKNOWN', 'MERGEABLE'])('pins a target only for affirmative conflicts (%s)', async mergeable => {
     const target = 'b'.repeat(40);

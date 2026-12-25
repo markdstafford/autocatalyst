@@ -1,3 +1,4 @@
+import { ciRerunActivity, isLiveRerun, latestCiReruns } from './ci-repair-rerun.js';
 import { ciSettleRecord } from './ci-repair-settle.js';
 import { draftReview } from './early-draft.js';
 import { runSystemActivitySchema, type PrCiCoverage, type Run, type RunStep, type RunSystemActivity } from '@autocatalyst/api-contract';
@@ -93,6 +94,24 @@ export function createPrActivityReader(input: {
     const openGate = pr?.tenant === run.tenant && pr.state === 'open' && !run.terminal && run.currentStep === gateStep;
     const currentGate = openGate ? steps.filter(step => step.step === gateStep && step.endedAt === null)
       .sort((a, b) => b.occurrence.index - a.occurrence.index)[0] : undefined;
+    const liveHead = currentGate && pr
+      ? pr.publicationStage === 'draft' ? pr.draft?.headSha
+        : await input.pullRequests.readPublishedHead?.({ tenant: run.tenant, runId: run.id, pullRequestId: pr.id })
+      : undefined;
+    if (pr?.tenant === run.tenant) for (const record of latestCiReruns(steps).values()) {
+      if (record.pullRequestId !== pr.id || record.state === 'prepared' || !indexed.has(record.originId)) continue;
+      const decided = [...entries.values()].some(items => items.some(entry =>
+        entry.kind === 'repair_trigger' && entry.cause === 'ci_failure' && entry.headSha === record.headSha ||
+        entry.kind === 'ci_decision' && entry.headSha === record.headSha));
+      const active = currentGate?.id === record.originId && record.headSha === liveHead && !decided &&
+        obj(obj(currentGate.checkpointResult)['prRepairHealth'])['status'] !== 'external_head';
+      const visible = isLiveRerun(record) && !active
+        ? { ...record, state: 'superseded' as const,
+          reason: run.terminal || pr.state !== 'open' ? 'run_ended' as const
+            : decided ? 'repair_unavailable' as const : 'binding_changed' as const }
+        : record;
+      add(record.originId, ciRerunActivity(visible));
+    }
     const settle = ciSettleRecord(currentGate);
     if (currentGate && pr && settle?.waiting && settle.pullRequestId === pr.id) {
       // A decision can commit after listRunSteps read the occurrence but before
@@ -103,8 +122,10 @@ export function createPrActivityReader(input: {
       const draftCurrent = draft?.ci?.state === 'failed' && draft.ci.checkedSha === draft.candidateSha &&
         draft.ci.repair === 'not_requested' && pr.draft?.headSha === draft.candidateSha;
       const currentHead = pr.publicationStage === 'draft' ? (draftCurrent ? draft.candidateSha : undefined)
-        : await input.pullRequests.readPublishedHead?.({ tenant: run.tenant, runId: run.id, pullRequestId: pr.id });
-      if (!decided && settle.headSha === currentHead) add(currentGate.id, {
+        : liveHead;
+      const rerunning = (entries.get(currentGate.id) ?? []).some(entry => entry.kind === 'repair_ci_rerun' &&
+        ['waiting_for_start', 'waiting_for_workflow', 'running'].includes(entry.state) && entry.headSha === settle.headSha);
+      if (!decided && !rerunning && settle.headSha === currentHead) add(currentGate.id, {
         kind: 'repair_ci_settling', key: currentGate.id + ':ci-settling', headSha: settle.headSha,
         timestamp: settle.firstObservedAt, deadlineAt: settle.deadlineAt
       });
