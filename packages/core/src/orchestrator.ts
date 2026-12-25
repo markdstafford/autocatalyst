@@ -1,8 +1,9 @@
 import { requiredCheckEvidenceSchema } from '@autocatalyst/api-contract';
+import type { CiJobDiagnostic } from './ci-job-diagnostics.js';
 import type { CiRepairAvailability } from './repair-lane.js';
 import { ciRerunActivity, ciRerunBinding, ciRerunRepairCause, ciRerunDeadline, ciRerunKey, ciRerunRecords, closeCiReruns, isLiveRerun, latestCiReruns,
   resolveCiRerun, saveCiRerun, type CiRerunRecord } from './ci-repair-rerun.js';
-import type { CiRerunInspection, CodeHostCiObservation, RequiredCheckEvidence } from './code-host.js';
+import type { CiRerunBypass, CiRerunInspection, CodeHostCiObservation, RequiredCheckEvidence } from './code-host.js';
 import { ciSettleRecord, planCiSettle, publishedCiGeneration, stopCiWait, withoutCiSettleMetadata } from './ci-repair-settle.js';
 import {
   CandidateRefusal, candidateAction, candidateFields, candidateFindings, completeExactPrObservation, exactCandidate, publicCandidateCheckpoint,
@@ -4631,7 +4632,8 @@ export class DefaultOrchestrator implements Orchestrator {
     observation: Pick<CodeHostCiObservation, 'failures' | 'repairPending' | 'rerun' | 'collectJobDiagnostics'>;
     selection: JsonValue; settling: boolean; settleTimeout: boolean;
     conflict?: boolean; validate: () => Promise<RunStep | undefined>; preflight?: () => Promise<boolean>;
-  }): Promise<{ admit: boolean; availability: CiRepairAvailability; maxEnrichmentMs: number; record?: CiRerunRecord } | undefined> {
+  }): Promise<{ admit: boolean; availability: CiRepairAvailability; maxEnrichmentMs: number;
+    record?: CiRerunRecord; diagnostics?: CiJobDiagnostic[] } | undefined> {
     const { run, pr, bound, gate, observation, generation } = input;
     const steps = this.#runSteps;
     if (!steps) return;
@@ -4711,6 +4713,18 @@ export class DefaultOrchestrator implements Orchestrator {
     };
     const snapshotBypass = async () => observation.rerun && observation.collectJobDiagnostics
       ? { diagnostics: await collectOriginals(live.firstFailures, observation.collectJobDiagnostics) } : {};
+    const bypass = async (reason: CiRerunBypass) => {
+      const snapshot = await snapshotBypass();
+      if (!await persist({ ...live, ...snapshot, state: 'bypassed', reason })) return;
+      // If no check changed, the Activity snapshot is also this poll's ordinary repair evidence.
+      // Do not download the same jobs twice, or reuse a prior poll's snapshot for admission.
+      const sameFailures = failures?.length === live.firstFailures.length && failures.every((check, i) => {
+        const original = live.firstFailures[i];
+        return check.id === original?.id && check.kind === original.kind &&
+          check.name === original.name && check.conclusion === original.conclusion;
+      });
+      return { ...ordinary(), ...(sameFailures && snapshot.diagnostics ? snapshot : {}) };
+    };
     const inspect = (): Promise<CiRerunInspection> => observation.rerun?.inspect({
       deadlineMs: input.deadlineMs, ...(live.execution ? { execution: live.execution } : {}), firstFailures: live.verifiedOriginals ?? live.firstFailures
     }).catch(() => ({ status: 'unavailable' })) ?? Promise.resolve({ status: 'unsupported', reason: 'unsupported_host' });
@@ -4739,15 +4753,13 @@ export class DefaultOrchestrator implements Orchestrator {
         if (live.state === 'waiting_for_workflow') await persist({ ...live, state: 'prepared', reason: undefined });
         return;
       }
-      if (!await persist({ ...live, ...await snapshotBypass(), state: 'bypassed', reason: inspected.status === 'unsupported' ? inspected.reason : 'execution_unverified' })) return;
-      return ordinary();
+      return bypass(inspected.status === 'unsupported' ? inspected.reason : 'execution_unverified');
     }
     const advanced = inspected.execution.attempt > inspected.baseline;
     if (!advanced && !inspected.completed) {
-      const waiting = Date.parse(now) < Date.parse(live.settleDeadline);
-      if (!await persist({ ...live, ...(!waiting ? await snapshotBypass() : {}), state: waiting ? 'waiting_for_workflow' : 'bypassed',
-        reason: waiting ? undefined : 'workflow_unfinished' })) return;
-      return waiting ? undefined : ordinary();
+      if (Date.parse(now) >= Date.parse(live.settleDeadline)) return bypass('workflow_unfinished');
+      await persist({ ...live, state: 'waiting_for_workflow', reason: undefined });
+      return;
     }
     if (!advanced && (!failures?.length || pending)) {
       if (live.state === 'waiting_for_workflow') await persist({ ...live, state: 'prepared', reason: undefined });
@@ -4872,7 +4884,9 @@ export class DefaultOrchestrator implements Orchestrator {
     });
     if (conflict) return { enrich: false };
     if (!decision?.admit) return;
-    return { enrich: decision.availability === 'eligible', maxEnrichmentMs: decision.maxEnrichmentMs, timeout: decision.record?.deadline ? undefined : plan?.timeout, ...(decision.record ? { rerun: decision.record } : {}) };
+    return { enrich: decision.availability === 'eligible', maxEnrichmentMs: decision.maxEnrichmentMs,
+      ...(decision.diagnostics ? { diagnostics: decision.diagnostics } : {}), timeout: decision.record?.deadline ? undefined : plan?.timeout,
+      ...(decision.record ? { rerun: decision.record } : {}) };
   }
 
   async #observeDraft(run: Run, pr: PullRequest, deadlineMs: number, approve?: { stepId: string; sha: string },
@@ -5006,7 +5020,7 @@ export class DefaultOrchestrator implements Orchestrator {
     });
     if (!decision?.admit || !('facts' in observed)) return accepted.proof;
     const diagnostics = decision.availability === 'eligible' && allowance && eligible.length
-      ? await enrichCiFailure({ ...observed, kind: 'observed', repository: binding.repository,
+      ? decision.diagnostics ?? await enrichCiFailure({ ...observed, kind: 'observed', repository: binding.repository,
         requiredPending: observed.requiredPending === true }, eligible, allowance, deadlineMs, this.#pullRequestLifecycleDependencies(), decision.maxEnrichmentMs) : undefined;
     await this.#withRunMutation({ runId: run.id, tenant: run.tenant }, async (_apply, admit) => {
       const lane = transport.deps.repairLane;

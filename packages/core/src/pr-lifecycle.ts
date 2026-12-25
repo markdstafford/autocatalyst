@@ -81,7 +81,8 @@ export interface PullRequestLifecycleDependencies {
     readonly nextReadGeneration: (gate: RunStep) => number;
     readonly accept: (run: Run, pr: PullRequest, gate: RunStep, observation: PullRequestReadOutcome, generation: number,
       deadlineMs: number, allowance: { remainingMs: number }) => Promise<{
-        enrich: boolean; maxEnrichmentMs?: number; timeout?: RepairAdmission['ciSettleTimeout']; rerun?: CiRerunRecord;
+        enrich: boolean; maxEnrichmentMs?: number; diagnostics?: CiJobDiagnostic[];
+        timeout?: RepairAdmission['ciSettleTimeout']; rerun?: CiRerunRecord;
       } | undefined>;
     readonly admit: (run: Run, pr: PullRequest, gate: RunStep, observation: Extract<PullRequestReadOutcome, { kind: 'observed' }>,
       deadlineMs: number, diagnostics: CiJobDiagnostic[] | undefined, generation: number, timeout?: RepairAdmission['ciSettleTimeout'], rerun?: CiRerunRecord) => Promise<void>;
@@ -334,7 +335,7 @@ async function reconcileSinglePullRequest(
         }
         if (plan) {
           const diagnostics = plan.enrich && failures?.length
-            ? await enrichCiFailure(observation, failures, allowance, deadlineMs, deps, plan.maxEnrichmentMs) : undefined;
+            ? plan.diagnostics ?? await enrichCiFailure(observation, failures, allowance, deadlineMs, deps, plan.maxEnrichmentMs) : undefined;
           if ((deps.now ?? Date.now)() < deadlineMs) {
             await deps.repairLane.admit(run, pr, gate, observation, deadlineMs, diagnostics, generation, plan.timeout, plan.rerun);
           }

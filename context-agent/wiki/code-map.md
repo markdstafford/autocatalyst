@@ -875,6 +875,11 @@ Use the established initial tags as examples:
 - `pr-system-activity.ts` projects one safe entry per PR/head. `withoutCiSettleMetadata` strips the
   private rerun checkpoint from generic responses and events. Web draft evidence and Activity
   render the same live status; only Activity discloses redacted first-attempt excerpts.
+- A bypass can use one same-poll diagnostic read for Activity and ordinary lane admission when
+  the original and current check evidence match. Never reuse that read across polls. The
+  `integration.spec.ts` Codex reuse cases exercise mixed-check bypass through both repair roles:
+  compare the entire diagnostics section and check that excerpts appear only in the authorized
+  Activity entry, not generic checkpoint data or telemetry.
 - Composed coverage: `pnpm nx test control-plane -- publication-git.spec.ts -t rerun` uses scripted
   host responses and a service clock with real Git and SQLite. It checks POSTs and persisted
   repair accounting across rerun claim and admission recovery, gate changes, and draft pre-edit
