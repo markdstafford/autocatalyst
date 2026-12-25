@@ -9,4 +9,5 @@ superseded_by: null
 - Checkpoint CAS fences multiple reconcilers without putting host I/O under the run mutation lock.
 - The rerun can clear a failure even with exhausted budget. A crash after the claim consumes only the rerun opportunity, not a lane or lifetime ordinal.
 **Constraints:** The original settle deadline caps the start of the separate 30-minute window. The raw checkpoint and workflow/job references stay private; only the first redacted excerpts go to Activity.
+- The approved host observation records carried-forward passes, but not their per-job attempt fields. Accept older rows in a complete GitHub attempt listing without using them as proof of execution in that attempt.
 **Rejected:** Retry after an ambiguous result — GitHub has no atomic expected-attempt condition on the POST.

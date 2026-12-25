@@ -11,7 +11,7 @@ const fast: ActionsRollupCheck = {
 };
 const first = { id: fast.id, name: fast.name, kind: 'check_run', conclusion: 'failure' } as const;
 const next = { ...fast, id: 'replacement', value: 'SUCCESS', lookup: { checkRunId: '82', workflowRunId: '40' } };
-function setup(selected = [fast], history = selected) {
+function setup(selected = [fast], history = selected, replacementAttempt = 2) {
   let attempt = 1;
   let status = 'completed';
   let refused: GhExecError | undefined;
@@ -23,8 +23,10 @@ function setup(selected = [fast], history = selected) {
     }
     if (args[1]?.includes('/jobs?')) {
       const n = args[1].includes('/attempts/1/') ? 1 : 2;
-      const jobs = n === 2 && status !== 'completed' ? [] : [{
-        id: 50 + n, run_id: 40, run_attempt: n, head_sha: head, name: 'test',
+      const carriedPass = { id: 50, run_id: 40, run_attempt: 1, head_sha: head, name: 'lint',
+        check_run_url: 'https://api.github.com/repos/org/project/check-runs/80', status: 'completed', conclusion: 'success' };
+      const jobs = n === 2 && status !== 'completed' ? [carriedPass] : [carriedPass, {
+        id: 50 + n, run_id: 40, run_attempt: n === 1 ? 1 : replacementAttempt, head_sha: head, name: 'test',
         check_run_url: 'https://api.github.com/repos/org/project/check-runs/' + (80 + n),
         status: 'completed', conclusion: n === 1 ? 'failure' : 'success'
       }];
@@ -76,6 +78,12 @@ describe('GitHub failed-jobs rerun', () => {
     const other = setup([unverified], [fast, unverified]);
     other.advance();
     expect(await other.capability.inspect(inspectArgs())).toMatchObject({ status: 'verified', checks: [{ successor: 'other' }] });
+  });
+
+  it('does not let an older-attempt row prove a successor result', async () => {
+    const host = setup([next], [fast, next], 1);
+    host.advance();
+    expect(await host.capability.inspect(inspectArgs())).toMatchObject({ status: 'verified', checks: [{ successor: 'other' }] });
   });
 
   it('proves a missing result only with the saved binding and a complete incomplete-attempt listing', async () => {

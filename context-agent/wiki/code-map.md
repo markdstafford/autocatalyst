@@ -866,6 +866,8 @@ Use the established initial tags as examples:
   A committed request claim never permits replay; the repair budget is not reserved by the claim.
 - `packages/github-code-host-adapter/src/github-ci-rerun.ts` binds exact check-run URLs to complete
   workflow attempt listings and verifies the open PR and expected completed attempt before POST.
+  Listings may include older carried-forward rows. Keep them in completeness and ambiguity checks,
+  but require the matched job to belong to the attempt used as evidence.
   `github-required-checks.ts` retains uncapped selection separately from the capped public evidence.
 - `packages/persistence/src/repair-lane-repository.ts` validates rerun timeout evidence against the
   accepted generation and current binding in the existing decision transaction. Draft pre-edit
@@ -873,3 +875,8 @@ Use the established initial tags as examples:
 - `pr-system-activity.ts` projects one safe entry per PR/head. `withoutCiSettleMetadata` strips the
   private rerun checkpoint from generic responses and events. Web draft evidence and Activity
   render the same live status; only Activity discloses redacted first-attempt excerpts.
+- Composed coverage: `pnpm nx test control-plane -- publication-git.spec.ts -t rerun` uses scripted
+  host responses and a service clock with real Git and SQLite. It checks POSTs and persisted
+  repair accounting across rerun claim and admission recovery, gate changes, and draft pre-edit
+  validation. In the draft timeout cases the fixture restarts after queueing so the real lane
+  claim and pre-edit inspection run against the saved proof.

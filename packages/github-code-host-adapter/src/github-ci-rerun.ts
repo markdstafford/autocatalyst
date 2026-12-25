@@ -55,7 +55,11 @@ export function githubCiRerun(input: {
         const job = object(raw);
         const key = positiveId(job['id']);
         const url = job['check_run_url'];
-        if (!key || jobs.has(key) || positiveId(job['run_id']) !== id || job['run_attempt'] !== attempt ||
+        const jobAttempt = job['run_attempt'];
+        // Failed-jobs reruns can carry results forward. Keep them in the
+        // complete listing without treating them as executions of this attempt.
+        if (!key || jobs.has(key) || positiveId(job['run_id']) !== id ||
+            typeof jobAttempt !== 'number' || !Number.isSafeInteger(jobAttempt) || jobAttempt < 1 || jobAttempt > attempt ||
             job['head_sha'] !== input.head || typeof job['name'] !== 'string' ||
             typeof url !== 'string' || !url.toLowerCase().startsWith(prefix) ||
             !/^[1-9]\d{0,15}$/u.test(url.slice(prefix.length)) || urls.has(url.toLowerCase())) {
@@ -68,8 +72,8 @@ export function githubCiRerun(input: {
     }
     throw new Error('actions_listing_incomplete');
   };
-  const match = (jobs: readonly Row[], check: ActionsRollupCheck) => jobs.find(job =>
-    check.lookup && String(job['check_run_url']).toLowerCase() === prefix + check.lookup.checkRunId);
+  const match = (jobs: readonly Row[], check: ActionsRollupCheck, attempt: number) => jobs.find(job =>
+    job['run_attempt'] === attempt && check.lookup && String(job['check_run_url']).toLowerCase() === prefix + check.lookup.checkRunId);
   return {
     async inspect({ deadlineMs, execution, firstFailures }) {
       authorizedRun = undefined;
@@ -106,7 +110,7 @@ export function githubCiRerun(input: {
           for (let n = attempt - 1; n >= Math.max(baseline + 1, attempt - 4); n--) {
             if (!earlier.has(n)) earlier.set(n, await list(id, n, deadlineMs));
           }
-          return [...earlier.values()];
+          return [...earlier.entries()];
         };
         const checks: CiRerunCorrespondence[] = [];
         const lookups = new Map<string, ActionsCheckLookup>();
@@ -124,7 +128,7 @@ export function githubCiRerun(input: {
             lookup: { workflowRunId: id, checkRunId: parsed[1] } });
         }
         const verified = [...history.values()].filter(check => {
-          const job = check.lookup?.workflowRunId === id && match(originals, check);
+          const job = check.lookup?.workflowRunId === id && match(originals, check, baseline);
           return job && ['FAILURE', 'TIMED_OUT'].includes(check.value) &&
             job['status'] === 'completed' && job['conclusion'] === check.value.toLowerCase();
         }).sort((a, b) => a.id.localeCompare(b.id));
@@ -134,18 +138,18 @@ export function githubCiRerun(input: {
           matched.add(check.key);
           const original = actionsFailure(check)!;
           const next = input.selected.find(item => item.key === check.key);
-          const oldJob = match(originals, check)!;
+          const oldJob = match(originals, check, baseline)!;
           const uniqueName = (jobs: readonly Row[]) => jobs.filter(job => job['name'] === oldJob['name']);
           const originalUnique = uniqueName(originals).length === 1;
           if (!execution && attempt === baseline && !originalUnique) return unsupported('execution_unverified');
           const isReplacement = next && next.id !== check.id;
-          let nextJob = isReplacement ? match(successors, next) : undefined;
+          let nextJob = isReplacement ? match(successors, next, attempt) : undefined;
           let matchedList = successors;
           if (originalUnique && isReplacement && !nextJob && attempt > baseline + 1) {
             // Another manual attempt may carry forward this exact result.
             // An earlier result must be terminal; it cannot prove work is pending now.
-            for (const listing of await successorLists()) {
-              const job = match(listing, next);
+            for (const [n, listing] of await successorLists()) {
+              const job = match(listing, next, n);
               if (job?.['status'] === 'completed') { nextJob = job; matchedList = listing; break; }
             }
           }
@@ -153,7 +157,7 @@ export function githubCiRerun(input: {
           // app/workflow/group scope: display names alone never join evidence.
           const missing = originalUnique && attempt > baseline && !latest.completed && !next &&
             attempt - baseline <= 5 && uniqueName(successors).length === 0 &&
-            (await successorLists()).every(listing => uniqueName(listing).length === 0);
+            (await successorLists()).every(([, listing]) => uniqueName(listing).length === 0);
           const successor = originalUnique && next && nextJob && nextJob['name'] === oldJob['name'] && uniqueName(matchedList).length === 1
             ? next.value === 'PENDING' && nextJob['status'] !== 'completed' ? 'pending'
               : nextJob['status'] !== 'completed' || nextJob['conclusion'] !== next.value.toLowerCase() ? 'other'
