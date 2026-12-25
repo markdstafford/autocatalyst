@@ -89,7 +89,7 @@ function AttemptRow({ row, now, current, buffer, recordedSessions, sessionsStatu
   const timeId = useId();
   const attempt = row.attempt;
   const repairUnavailable = attempt?.draftReview ? draftRepairUnavailable(attempt) : false;
-  const ciWait = attempt?.draftReview && !repairUnavailable ? draftCiWait(attempt) : undefined;
+  const ciWait = attempt?.draftReview ? draftCiWait(attempt) : undefined;
   const muted = row.state === 'skipped' || row.state === 'unreached';
   const elapsed = current && attempt ? now - Date.parse(attempt.startedAt) : attempt?.durationMs;
   const lines = attempt ? buffer.forAttempt(attempt.id) : [];

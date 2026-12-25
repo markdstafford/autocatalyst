@@ -53,3 +53,17 @@ it('does not substitute wait guidance for unavailable, mismatched, specific, or 
   expect(screen.getByText(/Historical CI · Required checks did not pass/u)).toBeTruthy();
   expect(screen.queryByText(/Automatic repair is waiting|request batch reconciliation|watching is off/u)).toBeNull();
 });
+
+it('shows the same live rerun message without changing the draft check result', () => {
+  const missing: DraftReview = { ...review, ci: { ...review.ci!, state: 'waiting',
+    checks: [{ name: 'Tests', state: 'missing', outcomes: [] }] } };
+  const ciWait = { kind: 'repair_ci_rerun' as const, state: 'running' as const, source: 'host_observed' as const,
+    key: 'ci-rerun', headSha: sha, timestamp: review.ci!.observedAt, deadlineAt: '2026-12-12T00:30:00.000Z', firstFailures: [] };
+  const { rerender } = render(<DraftCheckEvidence review={missing} ciWait={ciWait} coverage="ticker_disabled" />);
+  expect(screen.getByText(/CI rerun in progress/u)).toBeTruthy();
+  expect(screen.getByText(/Rerun observed on the code host/u)).toBeTruthy();
+  expect(screen.getByText(/Tests: Not reported/u)).toBeTruthy();
+  expect(screen.queryByText(/request batch reconciliation/u)).toBeNull();
+  rerender(<DraftCheckEvidence review={missing} ciWait={ciWait} historical />);
+  expect(screen.queryByText(/CI rerun in progress/u)).toBeNull();
+});

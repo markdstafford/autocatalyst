@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { and, eq, isNull } from 'drizzle-orm';
 import { z } from 'zod';
-import { ciSettleTimeoutSchema, draftPullRequestBindingSchema, draftReviewSchema, earlyDraftPullRequestPolicySchema, convergenceCheckpointSchema, feedbackThreadSchema, repairCheckNamesSchema, type JsonValue, type Run, type RunStep } from '@autocatalyst/api-contract';
-import { buildEntryRunStep, fullGitSha, getRunStepDefinition, initialPullRequestBase, publicationAttestationSchema, publicationPushReceiptSchema,
+import { ciRerunTimeoutSchema, ciSettleTimeoutSchema, draftPullRequestBindingSchema, draftReviewSchema, earlyDraftPullRequestPolicySchema, convergenceCheckpointSchema, feedbackThreadSchema, repairCheckNamesSchema, type JsonValue, type Run, type RunStep } from '@autocatalyst/api-contract';
+import { ciRerunBinding, ciRerunRecords, buildEntryRunStep, fullGitSha, getRunStepDefinition, initialPullRequestBase, publicationAttestationSchema, publicationPushReceiptSchema,
   repairEvidenceSchema, repairFailureSchema, repairSessionFailureEvidenceSchema, repairHandoff,
   repairIntegrationStep, repairOccurrence, repairReturnSchema, verificationCheckpoint,
   type CiRepairAvailability, type RepairAdmission, type RepairAttempt, type RepairAttemptState, type RepairLaneStore, type RepairPosition } from '@autocatalyst/core';
@@ -133,11 +133,14 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
       if (!parsed.success) continue;
       const timeout = row.decision === 'repair_queued' && row.cause === 'ci_failure'
         ? ciSettleTimeoutSchema.safeParse(raw.ciSettleTimeout) : undefined;
+      const rerunTimeout = row.decision === 'repair_queued' && row.cause === 'ci_failure'
+        ? ciRerunTimeoutSchema.safeParse(raw.ciRerunTimeout) : undefined;
       entries.push({ stepId: row.origin_step_id, entry: {
         kind: 'repair_trigger', cause: row.cause, key: `${row.origin_step_id}:${row.cause}:${row.head_sha}:${row.target_key}`,
         timestamp: row.observed_at, code: row.decision, headSha: row.head_sha,
         ...(row.target_key ? { targetSha: row.target_key } : {}), ...(row.lane_id ? { laneId: row.lane_id } : {}),
         ...(timeout?.success ? { ciSettleTimeout: timeout.data } : {}),
+        ...(rerunTimeout?.success ? { ciRerunTimeout: rerunTimeout.data } : {}),
         ...(parsed.data.cause.kind === 'ci_failure' ? { checks: parsed.data.cause.checks, limit: raw.limit, used: raw.used } : {})
       } });
     }
@@ -318,16 +321,30 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
         if (repo.provider !== pr?.provider || setting.provider !== repo.provider || setting.credentialRef === undefined ||
             `${repo.owner}/${repo.name}`.toLowerCase() !== bound.repository.toLowerCase() ||
             JSON.stringify(names) !== JSON.stringify(input.checkNames ?? null)) return null;
-        if (input.publishedReadGeneration !== undefined) {
-          const stored = current.step.checkpointResultJson && JSON.parse(current.step.checkpointResultJson);
-          if (stored?.publishedCiGeneration !== input.publishedReadGeneration) return null;
+        const stored = current.step.checkpointResultJson ? JSON.parse(current.step.checkpointResultJson) : null;
+        const review = bound.draft ? draftReviewSchema.safeParse(stored?.draftReview) : undefined;
+        if (input.publishedReadGeneration !== undefined && stored?.publishedCiGeneration !== input.publishedReadGeneration) return null;
+        let validFallback = false;
+        if (cause.kind === 'ci_failure' && cause.rerun?.timeout) {
+          const { timeout, execution, successor, selection, originals } = cause.rerun;
+          if (input.ciSettleTimeout || Date.parse(now) < Date.parse(timeout.deadlineAt) || !execution) return null;
+          const generation = bound.draft ? input.draftReadGeneration : input.publishedReadGeneration;
+          const expected = ciRerunBinding(bound, bound.draft && review?.success ? [review.data.requiredCheckNames, names] : names);
+          const record = ciRerunRecords(stored).find(item => item.pullRequestId === bound.id && item.headSha === bound.headSha);
+          if (!record || record.state !== 'timed_out' || record.reason !== timeout.reason || record.deadline !== timeout.deadlineAt ||
+              record.binding !== expected || selection !== expected || record.generation !== generation || generation === undefined ||
+              record.originId !== origin.id || record.execution?.id !== execution.id || record.execution.attempt !== execution.attempt ||
+              successor !== record.successor) return null;
+          validFallback = timeout.reason === 'not_finished' && !!successor && successor > execution.attempt &&
+            cause.checks.some(check => record.fallback?.some(proof => JSON.stringify(proof.original) === JSON.stringify(check) &&
+              (proof.successor === 'pending' || proof.successor === 'not_reported') &&
+              originals.some(original => JSON.stringify(proof.original) === JSON.stringify(original.original) &&
+                proof.successor === original.successor && proof.successorId === original.successorId)));
         }
         if (bound.draft) {
-          const stored = current.step.checkpointResultJson && JSON.parse(current.step.checkpointResultJson);
-          const review = draftReviewSchema.safeParse(stored?.draftReview);
           const policy = earlyDraftPullRequestPolicySchema.safeParse(project.draft && JSON.parse(project.draft));
-          if (cause.kind !== 'ci_failure' || !policy.success || !review.success ||
-              review.data.ci?.state !== 'failed' || review.data.ci.generation !== input.draftReadGeneration ||
+          if (cause.kind !== 'ci_failure' || !policy.success || !review?.success || !review.data.ci ||
+              (review.data.ci.state !== 'failed' && !validFallback) || review.data.ci.generation !== input.draftReadGeneration ||
               review.data.pullRequestId !== bound.id || review.data.candidateSha !== bound.headSha ||
               review.data.ci.checkedSha !== bound.headSha ||
               policy.data.requiredCheckNames.length !== review.data.requiredCheckNames.length ||
@@ -383,8 +400,14 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
         VALUES (?,?,?,?,?,?,?,?,?,?)`).run(bound.id,bound.headSha,cause.kind,target,lane,origin.id,
         code,now,ordinal,JSON.stringify({ ...evidence,
           cause: cause.kind === 'ci_failure' ? { kind: cause.kind, checks: cause.checks } : cause,
+          ...(cause.kind === 'ci_failure' && cause.rerun ? { ciRerunResolution: { state: cause.rerun.outcome,
+            ...(cause.rerun.execution ? { execution: { id: cause.rerun.execution.id, attempt: cause.rerun.execution.attempt } } : {}),
+            ...(cause.rerun.successor ? { successor: cause.rerun.successor } : {})
+          } } : {}),
           ...(lane && cause.kind === 'ci_failure' && input.ciSettleTimeout ? {
             ciSettleTimeout: ciSettleTimeoutSchema.parse(input.ciSettleTimeout)
+          } : {}), ...(lane && cause.kind === 'ci_failure' && cause.rerun?.timeout ? {
+            ciRerunTimeout: cause.rerun.timeout
           } : {}), limit: input.ciLimit, used }));
       if (!lane) return { code };
       const candidate = cause.kind === 'local' ? (cause.handoff.trigger === 'verification_failed'

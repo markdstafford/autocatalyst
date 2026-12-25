@@ -9,7 +9,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { runSystemActivitySchema, type DraftReview, type ExecutionContext, type Principal, type RunnerEvent, type RunStep } from '@autocatalyst/api-contract';
 import { RunnerProtocolError, writeScratchStepResultFile, type Runner } from '@autocatalyst/execution';
 import { CodeHostError, DefaultControlPlaneService, DefaultOrchestrator, InMemoryRunEventBus, registerControlPlaneRoutes, renderSpecFreeze, RunDispatchQueue, applyRunDirective, createCodeHostRegistry,
-  type CodeHostPort, type RequiredCheckEvidence, type PullRequestContent, createConvergenceEngine, createPinnedRunWorkflowResolver, createExecutionRunUnitOfWork, createPrActivityReader, startRunLifecycle, type ModelRoutingResolver, type RunRoleWorkInput } from '@autocatalyst/core';
+  type CodeHostPort, type CodeHostCiRerun, type RequiredCheckEvidence, type PullRequestContent, createConvergenceEngine, createPinnedRunWorkflowResolver, createExecutionRunUnitOfWork, createPrActivityReader, startRunLifecycle, type ModelRoutingResolver, type RunRoleWorkInput } from '@autocatalyst/core';
 import { asInternalSqliteDatabase, DrizzleConversationIngressRepository, DrizzleDocsStore, DrizzleRepairLaneRepository, DrizzleRepairRepository, createDrizzleDomainRepositories,
   createSqliteDatabase, migrateSqliteDatabase } from '@autocatalyst/persistence';
 import { createNativeVerification } from './native-verification.js';
@@ -55,8 +55,55 @@ async function setup(root: string) {
   return { gitPort: createPublicationGit(workspaceRoot), input, root, remote, target, work, commit };
 }
 
+const firstRerunFailure = { kind: 'check_run', id: 'first', name: 'Tests', conclusion: 'failure' } as const;
+const rerunTranscript = { status: 'available', checkId: firstRerunFailure.id, jobId: '42', workflowRunId: '123',
+  runAttempt: 1, source: 'failure_block', text: 'First attempt: assertion failed', truncated: false } as const;
+
+function rerunFixture(outcome: 'pass' | 'repeat' | 'refusal' | 'timeout' | 'missed') {
+  let attempt = 1;
+  let completed = false;
+  let requests = 0;
+  let afterRequest: (() => Promise<void>) | undefined;
+  const capability = (): CodeHostCiRerun => {
+    const checkedAttempt = attempt;
+    const checkedCompleted = completed;
+    return {
+      inspect: async () => ({
+        status: 'verified', execution: { id: '123', attempt: checkedAttempt }, baseline: 1, completed: checkedCompleted,
+        checks: [{ original: firstRerunFailure,
+          successor: checkedAttempt === 1 ? 'unrefreshed' : outcome === 'pass' ? 'success' : outcome === 'timeout' ? 'not_reported' : 'failure',
+          ...(checkedAttempt > 1 && outcome !== 'timeout' ? { successorId: 'second' } : {}) }],
+        collectOriginalDiagnostics: async () => [rerunTranscript]
+      }),
+      request: async ({ stillAuthorized }) => {
+        if (outcome === 'missed' || !await stillAuthorized()) return { status: 'stale' };
+        requests++;
+        await afterRequest?.();
+        return outcome === 'refusal' ? { status: 'refused', reason: 'rate_limited' } : { status: 'accepted' };
+      }
+    };
+  };
+  return {
+    capability, requests: () => requests,
+    afterRequest: (hold: () => Promise<void>) => { afterRequest = hold; },
+    settle: () => { completed = true; },
+    advance: () => { if (outcome !== 'refusal' && outcome !== 'missed') { attempt++; completed = outcome !== 'timeout'; } },
+    failures: () => attempt === 1 ? [firstRerunFailure] : outcome === 'pass' || outcome === 'timeout' ? []
+      : [{ ...firstRerunFailure, id: 'second' }],
+    pending: () => attempt > 1 && outcome === 'timeout'
+  };
+}
+
+function spendCiSlot(database: ReturnType<typeof createSqliteDatabase>, prId: string, stepId: string, clock: () => string) {
+  asInternalSqliteDatabase(database).client.prepare(`INSERT INTO pr_ci_repair_heads
+    (pull_request_id,head_sha,base_ref,gate_step_id,ordinal,repair_step_id,outcome_step_id,limit_at_decision,
+    admitted_count,state,failure_details_json,created_at,updated_at) VALUES (?,?,?, ?,1,?,?,1,0,'superseded','[]',?,?)`)
+    .run(prId,'a'.repeat(40),'main',stepId,stepId,stepId,clock(),clock());
+}
+
 describe('early draft publication', () => {
-  it.each(['repair and promote', 'docs and promote', 'create refused then resumed', 'create uncertain', 'cancel during create', 'external close', 'bounded target refresh', 'off'] as const)(
+  it.each(['repair and promote', 'docs and promote', 'create refused then resumed', 'create uncertain', 'cancel during create', 'external close', 'bounded target refresh', 'off',
+    'rerun pass', 'rerun repeat', 'rerun refusal', 'rerun timeout'] as const)(
     '%s on one guarded run branch', async variant => fixture(async f => {
     const path = join(f.root, 'draft.sqlite');
     let database = createSqliteDatabase({ path });
@@ -65,6 +112,8 @@ describe('early draft publication', () => {
       let repos = createDrizzleDomainRepositories(database);
       let lanes = new DrizzleRepairLaneRepository(database);
       const owner = { kind: 'human' as const, tenantId: 'draft-tenant', id: 'maintainer' };
+      const ciRerun = variant === 'rerun pass' ? rerunFixture('pass') : variant === 'rerun repeat' ? rerunFixture('repeat')
+        : variant === 'rerun refusal' ? rerunFixture('refusal') : variant === 'rerun timeout' ? rerunFixture('timeout') : undefined;
       const policy = { requiredCheckNames: variant === 'repair and promote' ? ['Tests', 'Lint'] : ['Tests'] };
       const project = await repos.projects.create({
         owner, tenant: owner.tenantId, displayName: 'Draft fixture', repoUrl: `file://${f.remote}`,
@@ -128,7 +177,8 @@ describe('early draft publication', () => {
               (optionalPending || checkNames?.includes('Lint') === true) : optionalPending,
             failures: result === 'failure' && (!checkNames || checkNames.includes('Tests'))
               ? [{ kind: 'check_run', id: snapshot.draft ? 'check-1' : 'published-check', name: 'Tests', conclusion: 'failure' }] : [],
-            collectJobDiagnostics: async () => { diagnosticReads++; return []; } };
+            collectJobDiagnostics: async () => { diagnosticReads++; return []; },
+            ...(ciRerun ? { failures: ciRerun.failures(), repairPending: ciRerun.pending(), rerun: ciRerun.capability() } : {}) };
         },
         update: async ({ content }) => { expect(providerDraft).toBe(true); providerContent = content; },
         ready: async () => {
@@ -283,6 +333,72 @@ describe('early draft publication', () => {
       expect((await review())?.ci).toBeUndefined();
       await expect(approve(a)).rejects.toMatchObject({ details: { code: 'draft_review_changed' } });
       await expect(approve(b)).rejects.toMatchObject({ details: { code: 'draft_review_changed' } });
+
+      if (ciRerun) {
+        const origin = (await gate())!;
+        const sql = asInternalSqliteDatabase(database).client;
+        const decisions = () => sql.prepare('SELECT decision, ci_lifetime_ordinal FROM repair_pr_observations').all();
+        if (variant !== 'rerun timeout') spendCiSlot(database, draft.id, origin.id, clock);
+        else vi.spyOn(lanes, 'claim').mockResolvedValue(null);
+        namedResult = 'failure';
+        await host.refreshRunPullRequest(scope);
+        expect(ciRerun.requests()).toBe(0);
+        await host.detectMerges(scope.tenant, true);
+        expect(ciRerun.requests()).toBe(0);
+        expect(decisions()).toEqual([]);
+        ciRerun.settle();
+        if (variant === 'rerun pass') {
+          let entered!: () => void;
+          let release!: () => void;
+          const sent = new Promise<void>(resolve => { entered = resolve; });
+          const response = new Promise<void>(resolve => { release = resolve; });
+          ciRerun.afterRequest(async () => { entered(); await response; });
+          const request = host.detectMerges(scope.tenant, true);
+          await sent;
+          try {
+            await host.detectMerges(scope.tenant, true);
+            expect(ciRerun.requests()).toBe(1);
+            expect(decisions()).toEqual([]);
+          } finally { release(); }
+          await request;
+        } else await host.detectMerges(scope.tenant, true);
+        expect(ciRerun.requests()).toBe(1);
+        expect(decisions()).toEqual([]);
+        if (variant !== 'rerun timeout') restart();
+        ciRerun.advance();
+        if (variant === 'rerun pass') namedResult = 'success';
+        if (variant === 'rerun timeout') {
+          namedResult = 'missing';
+          time += 30 * 60_000;
+        }
+        await host.detectMerges(scope.tenant, true);
+        expect(ciRerun.requests()).toBe(1);
+        const db = asInternalSqliteDatabase(database).client;
+        expect(db.prepare('SELECT decision, ci_lifetime_ordinal FROM repair_pr_observations').all()).toEqual(
+          variant === 'rerun pass' ? [] : variant === 'rerun timeout'
+            ? [{ decision: 'repair_queued', ci_lifetime_ordinal: 1 }]
+            : [{ decision: 'repair_budget_exhausted', ci_lifetime_ordinal: null }]);
+        expect(db.prepare('SELECT count(*) FROM repair_attempts').pluck().get()).toBe(variant === 'rerun timeout' ? 1 : 0);
+        const steps = await repos.runSteps.listByRun(scope.runId);
+        const run = (await repos.runs.findById(scope.runId))!;
+        const readActivity = createPrActivityReader({ repairs: new DrizzleRepairRepository(database),
+          laneActivity: lanes.activity.bind(lanes), pullRequests: repos.pullRequests, coverage: async () => 'ticker_disabled' });
+        const activity = (await readActivity(run, steps)).flatMap(step => step.systemActivity ?? []);
+        expect(activity.filter(entry => entry.kind === 'repair_ci_rerun')).toEqual([expect.objectContaining({
+          headSha: b, state: variant === 'rerun pass' ? 'passed' : variant === 'rerun repeat' ? 'failed_again'
+            : variant === 'rerun timeout' ? 'timed_out' : 'bypassed',
+          firstFailures: [expect.objectContaining({ id: 'first', output: expect.objectContaining({ text: rerunTranscript.text }) })]
+        })]);
+        if (variant === 'rerun timeout') {
+          expect(steps.find(step => step.id === origin.id)?.checkpointResult).toMatchObject({ draftReview: { ci: { state: 'waiting' } } });
+          expect(activity).toContainEqual(expect.objectContaining({ kind: 'repair_trigger', code: 'repair_queued',
+            ciRerunTimeout: { reason: 'not_finished', deadlineAt: clock() } }));
+          expect((await lanes.active(scope.runId))?.evidence.cause).toMatchObject({ rerun: { originals: [
+            expect.objectContaining({ successor: 'not_reported', original: firstRerunFailure })
+          ] } });
+        }
+        return;
+      }
 
       if (variant === 'docs and promote') {
         namedResult = 'failure';
@@ -1052,7 +1168,9 @@ describe('shared repair workflow', () => {
     'last candidate target drift', 'last candidate CI reapproval', 'last candidate inherited commit',
     'last candidate evidence success', 'last candidate evidence timeout', 'last candidate evidence failure',
     'last candidate evidence cancel', 'last candidate evidence restart', 'last candidate evidence stale epoch',
-    'settle aggregate', 'settle expired rerun', 'settle stale diagnostics', 'settle conflict', 'settle new head'] as const)('%s', scenario => fixture(async f => {
+    'settle aggregate', 'settle expired rerun', 'settle stale diagnostics', 'settle conflict', 'settle new head',
+    'rerun published pass', 'rerun published repeat', 'rerun published linked', 'rerun published refusal',
+    'rerun published timeout', 'rerun published missed request'] as const)('%s', scenario => fixture(async f => {
     const dbPath = join(f.root, 'repair.sqlite');
     const database = createSqliteDatabase({ path: dbPath });
     const otherDatabase = scenario === 'independent admissions' || scenario === 'queued restart' || scenario === 'last candidate queued restart'
@@ -1092,7 +1210,11 @@ describe('shared repair workflow', () => {
         allowUnsandboxedHostVerification: true });
       const conversation = await repos.conversations.create({ projectId: project.id, owner, tenant: owner.tenantId, identity: 'repair', activeTopicId: null });
       const topic = await repos.topics.create({ conversationId: conversation.id, owner, tenant: owner.tenantId, title: 'Repair fixture', kind: 'main' });
-      const settleTest = scenario.startsWith('settle ');
+      const ciRerun = scenario === 'rerun published pass' ? rerunFixture('pass')
+        : scenario === 'rerun published repeat' || scenario === 'rerun published linked' ? rerunFixture('repeat')
+        : scenario === 'rerun published refusal' ? rerunFixture('refusal') : scenario === 'rerun published timeout' ? rerunFixture('timeout')
+        : scenario === 'rerun published missed request' ? rerunFixture('missed') : undefined;
+      const settleTest = scenario.startsWith('settle ') || !!ciRerun;
       let time = Date.now();
       const clock = () => new Date(settleTest ? time : time++).toISOString();
       let state = await startRunLifecycle({ runs: repos.runs, run: { topicId: topic.id, owner, tenant: owner.tenantId, workKind: 'chore' }, clock });
@@ -1178,6 +1300,8 @@ describe('shared repair workflow', () => {
         create: async () => { throw new Error('Must update existing PR'); }, read: facts, findByBranch: async () => null,
         observeCi: async input => {
           expect(input.allChecks).toBe(true);
+          if (ciRerun) return { facts: await facts(), failures: observedFailures ? ciRerun.failures() : [],
+            repairPending: ciRerun.pending(), rerun: ciRerun.capability() };
           if (settleTest) {
             const checks = settleChecks;
             const pending = repairPending;
@@ -1471,6 +1595,50 @@ describe('shared repair workflow', () => {
         await orchestrator.detectMerges(scope.tenant,true);
         expect(await lanes.active(scope.runId)).toBeNull();
         expect(sql.prepare('SELECT count(*) FROM repair_pr_observations').pluck().get()).toBe(0);
+      }
+      if (ciRerun) {
+        const decisions = () => sql.prepare('SELECT decision, ci_lifetime_ordinal FROM repair_pr_observations').all();
+        const readActivity = createPrActivityReader({ repairs: new DrizzleRepairRepository(database), laneActivity: lanes.activity.bind(lanes),
+          pullRequests: repos.pullRequests, coverage: async () => 'ticker_disabled' });
+        const linked = scenario === 'rerun published linked';
+        const missed = scenario === 'rerun published missed request';
+        const timedOut = scenario === 'rerun published timeout' || missed;
+        if (scenario !== 'rerun published repeat' && !linked) spendCiSlot(database, prId!, originalGate!, clock);
+        if (linked) vi.spyOn(lanes, 'claim').mockResolvedValue(null);
+        observedFailures = true;
+        await repos.projects.update(scope.tenant, project.id, { repairCheckNames: ['Tests'] });
+        await orchestrator.detectMerges(scope.tenant, true);
+        expect(ciRerun.requests()).toBe(0);
+        expect(decisions()).toEqual([]);
+        ciRerun.settle();
+        await orchestrator.detectMerges(scope.tenant, true);
+        expect(ciRerun.requests()).toBe(missed ? 0 : 1);
+        expect(decisions()).toEqual([]);
+        orchestrator = createOrchestrator(1);
+        // Exhaustion may happen after the durable claim. An in-flight rerun
+        // still resolves against current allowance in the admission transaction.
+        if (scenario === 'rerun published repeat') spendCiSlot(database, prId!, originalGate!, clock);
+        ciRerun.advance();
+        if (timedOut) time += 30 * 60_000;
+        await orchestrator.detectMerges(scope.tenant, true);
+        expect(ciRerun.requests()).toBe(missed ? 0 : 1);
+        expect(decisions()).toEqual(scenario === 'rerun published pass' ? [] :
+          linked ? [{ decision: 'repair_queued', ci_lifetime_ordinal: 1 }] :
+          [{ decision: 'repair_budget_exhausted', ci_lifetime_ordinal: null }]);
+        expect(sql.prepare('SELECT count(*) FROM repair_attempts').pluck().get()).toBe(linked ? 1 : 0);
+        if (linked) expect((await lanes.active(scope.runId))?.evidence.cause).toMatchObject({
+          kind: 'ci_failure', checks: [{ id: 'second', conclusion: 'failure' }],
+          rerun: { originals: [{ original: firstRerunFailure, successorId: 'second', successor: 'failure', diagnostic: rerunTranscript }] }
+        });
+        const run = (await repos.runs.findById(scope.runId))!;
+        const activity = (await readActivity(run, await repos.runSteps.listByRun(scope.runId))).flatMap(step => step.systemActivity ?? []);
+        expect(activity.filter(entry => entry.kind === 'repair_ci_rerun')).toEqual([expect.objectContaining({
+          headSha: head, state: scenario === 'rerun published pass' ? 'passed' : scenario === 'rerun published repeat' || linked ? 'failed_again'
+            : timedOut ? 'timed_out' : 'bypassed', ...(missed ? { reason: 'not_started' } : {}),
+          firstFailures: [expect.objectContaining({ id: 'first', output: expect.objectContaining({ text: rerunTranscript.text }) })]
+        })]);
+        expect(activity.filter(entry => entry.kind === 'repair_trigger').every(entry => !entry.ciRerunTimeout)).toBe(true);
+        return;
       }
       if (settleTest) {
         const fast = { kind: 'check_run', id: 'fast', name: 'Tests', conclusion: 'failure' } as const;
@@ -2052,6 +2220,9 @@ describe('shared repair workflow', () => {
       }
       if (scenario === 'legacy lifetime carryover') {
         repairPending = true;
+        await orchestrator.detectMerges(scope.tenant,true);
+        expect(sql.prepare('SELECT count(*) FROM repair_pr_observations').pluck().get()).toBe(1);
+        time += 30 * 60_000;
         await orchestrator.detectMerges(scope.tenant,true);
         expect(sql.prepare('SELECT decision, ci_lifetime_ordinal FROM repair_pr_observations ORDER BY observed_at').all()).toEqual([
           { decision: 'repair_queued', ci_lifetime_ordinal: 2 }, { decision: 'repair_budget_exhausted', ci_lifetime_ordinal: null }

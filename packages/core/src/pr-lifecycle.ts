@@ -25,6 +25,7 @@ import {
   type ResolveCodeHostCredential
 } from './code-host.js';
 import { validateCiJobDiagnostics, type CiJobDiagnostic, type CiJobDiagnosticReason } from './ci-job-diagnostics.js';
+import type { CiRerunRecord } from './ci-repair-rerun.js';
 import type { RepairAdmission } from './repair-lane.js';
 import type { CodeHostRegistry } from './code-host-registry.js';
 import { OrchestratorError, type ApplyOrchestratedDirectiveInput, type OrchestratedRunResult } from './orchestrator.js';
@@ -79,9 +80,11 @@ export interface PullRequestLifecycleDependencies {
   readonly repairLane?: {
     readonly nextReadGeneration: (gate: RunStep) => number;
     readonly accept: (run: Run, pr: PullRequest, gate: RunStep, observation: PullRequestReadOutcome, generation: number,
-      deadlineMs: number) => Promise<{ enrich: boolean; timeout?: RepairAdmission['ciSettleTimeout'] } | undefined>;
+      deadlineMs: number, allowance: { remainingMs: number }) => Promise<{
+        enrich: boolean; maxEnrichmentMs?: number; timeout?: RepairAdmission['ciSettleTimeout']; rerun?: CiRerunRecord;
+      } | undefined>;
     readonly admit: (run: Run, pr: PullRequest, gate: RunStep, observation: Extract<PullRequestReadOutcome, { kind: 'observed' }>,
-      deadlineMs: number, diagnostics: CiJobDiagnostic[] | undefined, generation: number, timeout?: RepairAdmission['ciSettleTimeout']) => Promise<void>;
+      deadlineMs: number, diagnostics: CiJobDiagnostic[] | undefined, generation: number, timeout?: RepairAdmission['ciSettleTimeout'], rerun?: CiRerunRecord) => Promise<void>;
     readonly terminal: (run: Run, pr: PullRequest, state: 'merged' | 'closed') => Promise<boolean>;
     readonly wakePublication: (run: Run, observation: Extract<PullRequestReadOutcome, { kind: 'observed' }>) => Promise<void>;
     readonly diagnosticsMeasured?: (fields: { elapsedMs: number; timeoutCount: number; budgetSkipCount: number }) => void;
@@ -118,6 +121,8 @@ function resolveCodeHostBinding(project: {
 export type PullRequestReadOutcome =
   | { readonly kind: 'observed'; readonly facts: CodeHostPullRequestFacts;
       readonly repository: string; readonly failures: readonly RequiredCheckEvidence[] | null; readonly requiredPending: boolean; readonly repairPending?: boolean; readonly repairCheckNames?: readonly string[];
+      readonly repairBindingCurrent?: () => Promise<boolean>;
+      readonly rerun?: NonNullable<CodeHostCiObservation['rerun']>;
       readonly collectJobDiagnostics?: NonNullable<CodeHostCiObservation['collectJobDiagnostics']> }
   | { readonly kind: 'read_failed'; readonly reason: PullRequestCheckFailureReason }
   | { readonly kind: 'internal_failure' };
@@ -144,6 +149,7 @@ export async function readPullRequest(
   readCi = false
 ): Promise<PullRequestReadOutcome> {
   let binding;
+  let projectId: string;
   let repairCheckNames: readonly string[] | undefined;
   try {
     const topic = await deps.topics.findById(run.topicId);
@@ -152,6 +158,7 @@ export async function readPullRequest(
     if (conversation === null || conversation.tenant !== run.tenant) return { kind: 'internal_failure' };
     const project = await deps.projects.findById(conversation.projectId);
     if (project === null || project.tenant !== run.tenant) return { kind: 'internal_failure' };
+    projectId = project.id;
     binding = resolveCodeHostBinding(project);
     repairCheckNames = project.repairCheckNames;
   } catch {
@@ -192,6 +199,10 @@ export async function readPullRequest(
     return {
       kind: 'observed', facts: facts.data, repository: repositorySlug(binding.target), failures: observation.failures,
       ...(repairCheckNames ? { repairCheckNames } : {}),
+      ...(deps.repairLane && observation.rerun ? { rerun: observation.rerun, repairBindingCurrent: async () => {
+        const current = await deps.projects.findById(projectId);
+        return current?.tenant === run.tenant && JSON.stringify(resolveCodeHostBinding(current)) === JSON.stringify(binding);
+      } } : {}),
       ...(deps.repairLane && observation.collectJobDiagnostics ? { collectJobDiagnostics: observation.collectJobDiagnostics } : {}),
       ...(typeof observation.repairPending === 'boolean' ? { repairPending: observation.repairPending } : {}),
       requiredPending: observation.requiredPending === true
@@ -241,7 +252,7 @@ function terminalDirective(
 
 type PerOutcome = Exclude<PullRequestReadOutcome, { kind: 'observed' }> | { kind: PullRequest['state'] };
 
-const candidateEnrichmentMs = 6_000;
+export const candidateEnrichmentMs = 6_000;
 const passEnrichmentMs = 12_000;
 const admissionReserveMs = 1_000;
 
@@ -250,11 +261,12 @@ export async function enrichCiFailure(
   failures: readonly RequiredCheckEvidence[],
   allowance: { remainingMs: number },
   deadlineMs: number,
-  deps: PullRequestLifecycleDependencies
+  deps: PullRequestLifecycleDependencies,
+  candidateRemainingMs = candidateEnrichmentMs
 ): Promise<CiJobDiagnostic[]> {
   const now = deps.now ?? Date.now;
   const started = now();
-  const cutoff = Math.min(started + candidateEnrichmentMs, started + allowance.remainingMs, deadlineMs - admissionReserveMs);
+  const cutoff = Math.min(started + candidateRemainingMs, started + allowance.remainingMs, deadlineMs - admissionReserveMs);
   let records: unknown;
   let missing: CiJobDiagnosticReason = 'unsupported_source';
   if (observation.collectJobDiagnostics) {
@@ -296,7 +308,7 @@ async function reconcileSinglePullRequest(
   const generation = gate ? deps.repairLane?.nextReadGeneration(gate) : undefined;
   const observation = await readPullRequest(run, pr, deps, repair !== undefined || deps.repairLane !== undefined, deadlineMs, gate != null);
   if (observation.kind !== 'observed') {
-    if (gate && generation !== undefined) await deps.repairLane?.accept(run, pr, gate, observation, generation, deadlineMs);
+    if (gate && generation !== undefined) await deps.repairLane?.accept(run, pr, gate, observation, generation, deadlineMs, allowance);
     return observation;
   }
   const { facts, failures, repository } = observation;
@@ -316,15 +328,15 @@ async function reconcileSinglePullRequest(
     }
     if (deps.repairLane) {
       if (gate && generation !== undefined) {
-        const plan = await deps.repairLane.accept(run, pr, gate, observation, generation, deadlineMs);
+        const plan = await deps.repairLane.accept(run, pr, gate, observation, generation, deadlineMs, allowance);
         if (failures === null || observation.repairPending === undefined) {
           repair?.diagnostic?.('repair_ci_unknown', { runId: run.id, pullRequestId: pr.id });
         }
         if (plan) {
           const diagnostics = plan.enrich && failures?.length
-            ? await enrichCiFailure(observation, failures, allowance, deadlineMs, deps) : undefined;
+            ? await enrichCiFailure(observation, failures, allowance, deadlineMs, deps, plan.maxEnrichmentMs) : undefined;
           if ((deps.now ?? Date.now)() < deadlineMs) {
-            await deps.repairLane.admit(run, pr, gate, observation, deadlineMs, diagnostics, generation, plan.timeout);
+            await deps.repairLane.admit(run, pr, gate, observation, deadlineMs, diagnostics, generation, plan.timeout, plan.rerun);
           }
         }
       }

@@ -1,14 +1,26 @@
 import { z } from 'zod';
-import { ciSettleTimeoutSchema, requiredCheckEvidenceSchema, verificationShaSchema, type CreateFeedbackInput, type Feedback, type JsonValue, type NonModelPrincipal, type PullRequest, type Run, type RunStep } from '@autocatalyst/api-contract';
+import { ciRerunStateSchema, ciRerunTimeoutSchema, ciSettleTimeoutSchema, requiredCheckEvidenceSchema, verificationShaSchema, type CreateFeedbackInput, type Feedback, type JsonValue, type NonModelPrincipal, type PullRequest, type Run, type RunStep } from '@autocatalyst/api-contract';
 import { repairLastCheckSchema, repairHandoffSchema, repairOccurrenceSchema, repairPositionSchema, type VerificationRepairHandoff } from './run-verification.js';
 import type { OrchestratedRunResult } from './orchestrator.js';
 import { CI_LANE_EXCERPT_BYTES, ciJobDiagnosticSchema } from './ci-job-diagnostics.js';
+
+import { ciRerunCorrespondenceSchema, ciRerunExecutionSchema } from './ci-repair-rerun.js';
+
+export const repairCiRerunEvidenceSchema = z.object({
+  originals: z.array(ciRerunCorrespondenceSchema.extend({ diagnostic: ciJobDiagnosticSchema.optional() })).max(20),
+  outcome: ciRerunStateSchema,
+  omittedOriginals: z.number().int().nonnegative(),
+  execution: ciRerunExecutionSchema.optional(), successor: z.number().int().positive().optional(),
+  timeout: ciRerunTimeoutSchema.optional(),
+  selection: z.string().min(1)
+}).strict();
 
 export const repairCauseSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('local'), handoff: repairHandoffSchema }).strict(),
   z.object({
     kind: z.literal('ci_failure'), checks: z.array(requiredCheckEvidenceSchema).min(1).max(20),
-    diagnostics: z.array(ciJobDiagnosticSchema).max(20).optional()
+    diagnostics: z.array(ciJobDiagnosticSchema).max(20).optional(),
+    rerun: repairCiRerunEvidenceSchema.optional()
   }).strict(),
   z.object({ kind: z.literal('pr_conflict'), targetSha: verificationShaSchema }).strict(),
   z.object({ kind: z.literal('human_feedback'), items: z.array(z.object({
@@ -25,16 +37,30 @@ export const repairPrBindingSchema = z.object({
 export const repairEvidenceSchema = z.object({
   cause: repairCauseSchema, pr: repairPrBindingSchema.optional()
 }).strict().superRefine(({ cause, pr }, ctx) => {
-  if (cause.kind !== 'ci_failure' || !cause.diagnostics) return;
+  if (cause.kind !== 'ci_failure' || (!cause.diagnostics && !cause.rerun)) return;
   const seen = new Set<string>();
   let bytes = 0;
-  for (const diagnostic of cause.diagnostics) {
+  for (const diagnostic of cause.diagnostics ?? []) {
     const check = cause.checks.find(check => check.id === diagnostic.checkId);
     if (!check || seen.has(diagnostic.checkId) || (diagnostic.status === 'available' && check.kind !== 'check_run')) {
       ctx.addIssue({ code: 'custom', path: ['cause', 'diagnostics'], message: 'Invalid diagnostic check membership.' });
     }
     seen.add(diagnostic.checkId);
     if (diagnostic.status === 'available') bytes += Buffer.byteLength(diagnostic.text, 'utf8');
+  }
+  if (cause.rerun) {
+    const originals = cause.rerun.originals;
+    const ids = new Set<string>();
+    let extra = 0;
+    for (const item of originals) {
+      if (ids.has(item.original.id) || (item.diagnostic && item.diagnostic.checkId !== item.original.id)) {
+        ctx.addIssue({ code: 'custom', path: ['cause', 'rerun'], message: 'Invalid first-attempt evidence membership.' });
+      }
+      ids.add(item.original.id);
+      if (!cause.checks.some(check => check.id === item.original.id || check.id === item.successorId)) extra++;
+      if (item.diagnostic?.status === 'available') bytes += Buffer.byteLength(item.diagnostic.text, 'utf8');
+    }
+    if (extra + cause.checks.length > 20) ctx.addIssue({ code: 'custom', path: ['cause', 'rerun'], message: 'Too many CI evidence slots.' });
   }
   if (!pr || bytes > CI_LANE_EXCERPT_BYTES) {
     ctx.addIssue({ code: 'custom', path: ['cause', 'diagnostics'], message: 'Diagnostics require a PR binding and bounded text.' });

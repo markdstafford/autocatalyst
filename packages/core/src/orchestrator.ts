@@ -1,3 +1,8 @@
+import { requiredCheckEvidenceSchema } from '@autocatalyst/api-contract';
+import type { CiRepairAvailability } from './repair-lane.js';
+import { ciRerunActivity, ciRerunBinding, ciRerunRepairCause, ciRerunDeadline, ciRerunKey, ciRerunRecords, closeCiReruns, isLiveRerun, latestCiReruns,
+  resolveCiRerun, saveCiRerun, type CiRerunRecord } from './ci-repair-rerun.js';
+import type { CiRerunInspection, CodeHostCiObservation, RequiredCheckEvidence } from './code-host.js';
 import { ciSettleRecord, planCiSettle, publishedCiGeneration, stopCiWait, withoutCiSettleMetadata } from './ci-repair-settle.js';
 import {
   CandidateRefusal, candidateAction, candidateFields, candidateFindings, completeExactPrObservation, exactCandidate, publicCandidateCheckpoint,
@@ -42,7 +47,7 @@ import { testEditEvidenceLimits, type TestEditEvidence, type TestEditReason } fr
 import type { RepairMergeProvenance, RepairTestEditComparison } from './pr-publication.js';
 import { loadRepairPromptEvidence } from './repair-prompt-evidence.js';
 import { executeRepair, recoverRepairAttempt, type RepairWorkerDependencies } from './pr-repair-worker.js';
-import { enrichCiFailure, readPullRequest, type PullRequestReadOutcome } from './pr-lifecycle.js';
+import { candidateEnrichmentMs, enrichCiFailure, readPullRequest, type PullRequestReadOutcome } from './pr-lifecycle.js';
 import type { Feedback } from '@autocatalyst/api-contract';
 import { eligibleSpecFinding, publicSpecCheckpoint, type SpecQuestionPause } from './spec-convergence.js';
 import type {
@@ -1168,10 +1173,17 @@ export class DefaultOrchestrator implements Orchestrator {
         ...implementationRevisionMarker,
         ...(revisionDraftReview ? { draftReview: revisionDraftReview } : {})
       } : input.checkpointResult;
-    if (checkpoint !== undefined && (fromStep === 'implementation.human_review' || fromStep === 'pr.human_review')) {
+    if (fromStep === 'implementation.human_review' || fromStep === 'pr.human_review') {
       const gate = await this.#openRunStep(existing);
       const settle = gate && stopCiWait(gate);
-      if (settle) checkpoint = { ...checkpointFields(checkpoint), ciRepairSettle: settle };
+      const reruns = checkpointFields(gate?.checkpointResult)['ciRepairReruns'];
+      if (checkpoint !== undefined || reruns !== undefined) {
+        checkpoint = { ...checkpointFields(checkpoint === undefined ? gate?.checkpointResult : checkpoint),
+          ...(settle ? { ciRepairSettle: settle } : {}), ...(reruns !== undefined ? { ciRepairReruns: reruns } : {}) };
+        const ended = input.directive === 'fail' || input.directive === 'cancel' ||
+          fromStep === 'pr.human_review' && input.directive === 'advance';
+        checkpoint = closeCiReruns(checkpoint, ended ? 'run_ended' : 'binding_changed');
+      }
     }
     if (checkpoint !== undefined && currentPublication) {
       const previous = candidateFields(currentPublication.checkpointResult);
@@ -3962,9 +3974,38 @@ export class DefaultOrchestrator implements Orchestrator {
             (origin.kind === 'ci_failure' && observed.failures === null)) {
           return closeBeforeCommit(retained ? 'repair_workspace_held' : 'repair_remote_changed');
         }
-        if (origin.kind === 'ci_failure' && !observed.failures?.some(check =>
+        const timeout = origin.kind === 'ci_failure' ? origin.rerun?.timeout : undefined;
+        const currentFailure = origin.kind === 'ci_failure' && observed.failures?.some(check =>
           checks.includes(check.name) && (!filter || filter.includes(check.name)) &&
-          origin.checks.some(failure => failure.name === check.name))) {
+          (timeout || origin.checks.some(failure => failure.name === check.name)));
+        let fallbackStillValid = false;
+        if (origin.kind === 'ci_failure' && timeout) {
+          const proof = origin.rerun!;
+          if (proof.selection !== ciRerunBinding(pinned, [checks, filter ?? null]) ||
+              !await this.#ownsDraftOperation(source, transport) || this.#pullRequestOpenDependencies?.repairLane?.ciLimit === 0) {
+            return closeBeforeCommit(retained ? 'repair_workspace_held' : 'repair_remote_changed');
+          }
+          if (!currentFailure) {
+            if (!('rerun' in observed) || !observed.rerun || !proof.execution || typeof observed.repairPending !== 'boolean') {
+              return closeBeforeCommit(retained ? 'repair_workspace_held' : 'repair_remote_unverified');
+            }
+            const latest = await observed.rerun.inspect({ execution: proof.execution, deadlineMs: read.deadlineMs,
+              firstFailures: proof.originals.map(item => item.original) }).catch(() => null);
+            if (latest?.status !== 'verified' || latest.execution.id !== proof.execution.id || latest.baseline !== proof.execution.attempt ||
+                latest.execution.attempt < (proof.successor ?? proof.execution.attempt)) {
+              return closeBeforeCommit(retained ? 'repair_workspace_held' : 'repair_remote_unverified');
+            }
+            fallbackStillValid = latest.execution.attempt > proof.execution.attempt && latest.checks.some(item =>
+              proof.originals.some(prior => prior.original.id === item.original.id && origin.checks.some(check => check.id === item.original.id)) &&
+              (item.successor === 'pending' || item.successor === 'not_reported' && !latest.completed));
+            if (!fallbackStillValid && (observed.repairPending ||
+                !proof.originals.length || !proof.originals.every(prior => latest.checks.some(item =>
+                  item.original.id === prior.original.id && item.successor === 'success')))) {
+              return closeBeforeCommit(retained ? 'repair_workspace_held' : 'repair_remote_unverified');
+            }
+          }
+        }
+        if (origin.kind === 'ci_failure' && !currentFailure && !fallbackStillValid) {
           if (retained) return closeBeforeCommit('repair_workspace_held');
           return commitTransition(async () => {
             await requireOwnership();
@@ -4435,20 +4476,20 @@ export class DefaultOrchestrator implements Orchestrator {
       refreshDraft: async (run, pr) => { await this.#observeDraft(run, pr, Date.now() + 15_000); },
       ...(lane ? { batchCursor: this.#batchCursor, repairLane: {
         nextReadGeneration: gate => this.#nextCiReadGeneration(publishedCiGeneration(gate)),
-        accept: (run, pr, gate, observation, generation, deadlineMs) =>
-          this.#acceptPublishedCi(run, pr, gate, observation, generation, deadlineMs),
-        admit: async (run, pr, gate, observation, deadlineMs, diagnostics, generation, timeout) =>
+        accept: (run, pr, gate, observation, generation, deadlineMs, allowance) =>
+          this.#acceptPublishedCi(run, pr, gate, observation, generation, deadlineMs, allowance),
+        admit: async (run, pr, gate, observation, deadlineMs, diagnostics, generation, timeout, rerun) =>
           this.#withRunMutation(pr, async (_apply, admit) => {
             const current = await this.#publishedCiGate(run, pr, gate);
             if (!current || publishedCiGeneration(current) !== generation || Date.now() >= deadlineMs) return;
             const { facts, failures, repairCheckNames } = observation;
             const { bound } = await this.#publishedCiBinding(run, pr, observation);
-            if (!bound || (!facts.conflictingTargetSha && (typeof observation.repairPending !== 'boolean' || !failures?.length))) return;
+            if (!bound || (!facts.conflictingTargetSha && (typeof observation.repairPending !== 'boolean' || !failures?.length && !rerun?.fallback?.length))) return;
             const result = await lane.store.admit({ run, origin: current, observedPr: pr, cap: lane.cap, ciLimit: lane.ciLimit,
               returnStep: 'pr.finalize', now: this.#repairClock(), deadlineMs, publishedReadGeneration: generation,
               ...(repairCheckNames ? { checkNames: repairCheckNames } : {}), ...(timeout ? { ciSettleTimeout: timeout } : {}),
               evidence: { pr: bound, cause: facts.conflictingTargetSha ? { kind: 'pr_conflict', targetSha: facts.conflictingTargetSha }
-                : { kind: 'ci_failure', checks: [...(failures ?? [])], ...(diagnostics ? { diagnostics } : {}) } } });
+                : ciRerunRepairCause(failures ?? [], diagnostics, rerun) } });
             if (result?.transition) {
               await this.#publishLaneAdmission(run, result.transition, facts.conflictingTargetSha ? 'pr_conflict' : 'ci_failure');
               await admit(result.transition, true);
@@ -4525,17 +4566,33 @@ export class DefaultOrchestrator implements Orchestrator {
     return this.#ciReadGeneration = Math.max(Date.now() * 1000, this.#ciReadGeneration + 1, floor + 1);
   }
 
-  async #prepareCiRepair(run: Run, gate: RunStep, bound: NonNullable<RepairAdmission['evidence']['pr']>, pending: boolean) {
+  async #prepareCiRepair(run: Run, gate: RunStep, bound: NonNullable<RepairAdmission['evidence']['pr']>, pending: boolean,
+    failures: readonly RequiredCheckEvidence[], selection: JsonValue, generation: number) {
     const lane = this.#pullRequestOpenDependencies!.repairLane!;
     const availability = await lane.store.ciAvailability({ run, origin: gate, pr: bound, limit: lane.ciLimit });
-    if (availability !== 'eligible') return { availability, settle: stopCiWait(gate), timeout: undefined };
+    if (availability !== 'eligible' && availability !== 'repair_budget_exhausted') {
+      return { availability, settle: stopCiWait(gate), timeout: undefined, initialRerun: undefined };
+    }
+    const key = ciRerunKey({ pullRequestId: bound.id, headSha: bound.headSha });
     const prior = ciSettleRecord(gate);
-    const history = prior?.pullRequestId === bound.id && prior.headSha === bound.headSha
+    const local = ciRerunRecords(gate.checkpointResult).find(record => ciRerunKey(record) === key);
+    const history = local && prior?.pullRequestId === bound.id && prior.headSha === bound.headSha
       ? [] : await this.#runSteps?.listByRun(run.id) ?? [];
-    const settle = planCiSettle({ gate, history, pullRequestId: bound.id, headSha: bound.headSha, pending, now: this.#repairClock() });
+    const now = this.#repairClock();
+    const settle = planCiSettle({ gate, history, pullRequestId: bound.id, headSha: bound.headSha, pending, now });
     const timeout: RepairAdmission['ciSettleTimeout'] = pending && !settle.waiting
       ? { deadlineAt: settle.deadlineAt, checksStillPending: true } : undefined;
-    return { availability, settle, timeout };
+    const firstFailures = failures.slice(0, 20).flatMap(({ id, name, kind, conclusion }) => {
+      const parsed = requiredCheckEvidenceSchema.safeParse({ id, name, kind, conclusion });
+      return parsed.success ? [parsed.data] : [];
+    });
+    // The first failure snapshot and settle anchor share the accepted-read
+    // checkpoint CAS: a newer read cannot replace the failure between them.
+    const initialRerun: CiRerunRecord | undefined = !local && !latestCiReruns(history).has(key) && firstFailures.length
+      ? { pullRequestId: bound.id, headSha: bound.headSha, originId: gate.id, generation,
+        binding: ciRerunBinding(bound, selection), timestamp: settle.firstObservedAt, settleDeadline: settle.deadlineAt,
+        state: 'prepared', firstFailures } : undefined;
+    return { availability, settle, timeout, initialRerun };
   }
 
   async #publishedCiGate(run: Run, pr: PullRequest, gate: RunStep): Promise<RunStep | undefined> {
@@ -4568,9 +4625,203 @@ export class DefaultOrchestrator implements Orchestrator {
     };
   }
 
+  async #reconcileCiRerun(input: {
+    run: Run; pr: PullRequest; gate: RunStep; bound: NonNullable<RepairAdmission['evidence']['pr']>;
+    generation: number; deadlineMs: number; allowance: { remainingMs: number };
+    observation: Pick<CodeHostCiObservation, 'failures' | 'repairPending' | 'rerun' | 'collectJobDiagnostics'>;
+    selection: JsonValue; settling: boolean; settleTimeout: boolean;
+    conflict?: boolean; validate: () => Promise<RunStep | undefined>; preflight?: () => Promise<boolean>;
+  }): Promise<{ admit: boolean; availability: CiRepairAvailability; maxEnrichmentMs: number; record?: CiRerunRecord } | undefined> {
+    const { run, pr, bound, gate, observation, generation } = input;
+    const steps = this.#runSteps;
+    if (!steps) return;
+    const lane = this.#pullRequestOpenDependencies!.repairLane!;
+    const availabilityFor = (origin: RunStep) => lane.store.ciAvailability({ run, origin, pr: bound, limit: lane.ciLimit });
+    const enabled = (value: CiRepairAvailability) => value === 'eligible' || value === 'repair_budget_exhausted';
+    const key = ciRerunKey({ pullRequestId: pr.id, headSha: bound.headSha });
+    const binding = ciRerunBinding(bound, input.selection);
+    const failures = observation.failures;
+    let origin = gate;
+    let maxEnrichmentMs = candidateEnrichmentMs;
+    let availability: CiRepairAvailability = 'unavailable';
+    let record: CiRerunRecord | undefined;
+    const save = async (current: RunStep, next: CiRerunRecord) => {
+      const written = await steps.updateCheckpoint({
+        runId: run.id, tenant: run.tenant, runStepId: current.id, expectedOpen: true,
+        expectedCheckpoint: current.checkpointResult, checkpointResult: saveCiRerun(current.checkpointResult, next)
+      }).catch(error => { if (!(error instanceof RunTransitionConflictError)) throw error; return null; });
+      if (!written) return false;
+      if (JSON.stringify(record && ciRerunActivity(record)) !== JSON.stringify(ciRerunActivity(next))) {
+        this.#logger?.info?.('CI rerun state changed.', { event: 'repair_ci_rerun', runId: run.id, pullRequestId: pr.id,
+          head: bound.headSha, state: next.state, reason: next.reason, elapsedMs: Date.parse(this.#repairClock()) - Date.parse(next.timestamp) });
+        await this.#invalidateRepairActivity(run);
+      }
+      record = next;
+      origin = written;
+      return true;
+    };
+    const sameCheckpoint = (current: RunStep) => JSON.stringify(current.checkpointResult) === JSON.stringify(origin.checkpointResult);
+    const initialize = await this.#withRunMutation(pr, async () => {
+      const current = await input.validate();
+      if (!current || !sameCheckpoint(current) || Date.now() >= input.deadlineMs) return false;
+      availability = await availabilityFor(current);
+      record = ciRerunRecords(current.checkpointResult).find(item => ciRerunKey(item) === key) ??
+        latestCiReruns(await steps.listByRun(run.id)).get(key);
+      if (record && (input.conflict || !enabled(availability) || record.binding !== binding ||
+          (isLiveRerun(record) && record.originId !== current.id))) {
+        const why = input.conflict ? 'conflict' : record.binding !== binding || record.originId !== current.id
+          ? 'binding_changed' : 'repair_unavailable';
+        if ((isLiveRerun(record) || record.state === 'timed_out' && record.reason === 'verification_unavailable') &&
+            !await save(current, { ...record, generation, state: 'superseded', reason: why, fallback: [] })) return false;
+      }
+      if (input.conflict) return false;
+      if (failures === null || typeof observation.repairPending !== 'boolean') {
+        if (record && isLiveRerun(record) && record.deadline && Date.parse(this.#repairClock()) >= Date.parse(record.deadline)) {
+          await save(current, { ...record, generation, state: 'timed_out', reason: 'verification_unavailable', fallback: [], correspondence: [] });
+        }
+        return false;
+      }
+      return true;
+    });
+    if (!initialize) return;
+    const ordinary = () => ({ admit: !!failures?.length && availability !== 'unavailable' && availability !== 'repair_deduplicated',
+      availability, maxEnrichmentMs, ...(record?.binding === binding && record.generation === generation ? { record } : {}) });
+    if (!record || !enabled(availability)) return ordinary();
+    const live = record;
+    const unresolvedTimeout = (live.state === 'timed_out' || live.state === 'failed_again' || live.state === 'not_cleared' ||
+      live.state === 'bypassed' && !!live.refusal) && live.binding === binding && live.originId === gate.id;
+    const pending = observation.repairPending === true;
+    const persist = (next: CiRerunRecord) => this.#withRunMutation(pr, async () => {
+      const current = await input.validate();
+      if (!current || !sameCheckpoint(current) || Date.now() >= input.deadlineMs) return false;
+      availability = await availabilityFor(current);
+      return enabled(availability) && save(current, { ...next, generation });
+    });
+    if (!isLiveRerun(live) && !unresolvedTimeout) return input.settling && !live.deadline ? undefined : ordinary();
+    if (!live.deadline && pending && !input.settleTimeout && Date.parse(this.#repairClock()) < Date.parse(live.settleDeadline)) return;
+    const collectOriginals = async (checks: readonly RequiredCheckEvidence[], collect: CodeHostCiObservation['collectJobDiagnostics']) => {
+      const before = input.allowance.remainingMs;
+      const logs = await enrichCiFailure({
+        ...observation, kind: 'observed', repository: bound.repository, requiredPending: false,
+        facts: { number: pr.number, provider: pr.provider, url: pr.url, branch: pr.branch, state: 'open' },
+        ...(collect ? { collectJobDiagnostics: collect } : {})
+      }, checks, input.allowance, input.deadlineMs, this.#pullRequestLifecycleDependencies(), maxEnrichmentMs);
+      maxEnrichmentMs = Math.max(0, maxEnrichmentMs - (before - input.allowance.remainingMs));
+      return logs;
+    };
+    const snapshotBypass = async () => observation.rerun && observation.collectJobDiagnostics
+      ? { diagnostics: await collectOriginals(live.firstFailures, observation.collectJobDiagnostics) } : {};
+    const inspect = (): Promise<CiRerunInspection> => observation.rerun?.inspect({
+      deadlineMs: input.deadlineMs, ...(live.execution ? { execution: live.execution } : {}), firstFailures: live.verifiedOriginals ?? live.firstFailures
+    }).catch(() => ({ status: 'unavailable' })) ?? Promise.resolve({ status: 'unsupported', reason: 'unsupported_host' });
+    if (input.settleTimeout && !live.deadline) {
+      if (!await persist({ ...live, state: 'settle_expired' })) return;
+      return ordinary();
+    }
+    const inspected = await inspect();
+    const now = this.#repairClock();
+    if (live.deadline) {
+      // The refusal was saved on an older read. This fresh complete read
+      // includes the bounded attempt reread; verified advancement wins.
+      let resolved = live.refusal && inspected.status !== 'verified' && !live.successor
+        ? { ...live, state: 'bypassed' as const, reason: live.refusal }
+        : resolveCiRerun(live, inspected, pending, !!failures?.length, now, failures ?? []);
+      if (inspected.status !== 'verified' && resolved.state !== 'timed_out' && resolved.state !== 'bypassed') return;
+      if (!isLiveRerun(live) && resolved.state !== 'passed' && isLiveRerun(resolved)) {
+        resolved = { ...live, fallback: [] };
+      }
+      if (!await persist(resolved)) return;
+      if (isLiveRerun(resolved) || resolved.state === 'passed' || resolved.reason === 'verification_unavailable') return;
+      return { ...ordinary(), admit: !!failures?.length || !!resolved.fallback?.length };
+    }
+    if (inspected.status !== 'verified') {
+      if (!failures?.length) {
+        if (live.state === 'waiting_for_workflow') await persist({ ...live, state: 'prepared', reason: undefined });
+        return;
+      }
+      if (!await persist({ ...live, ...await snapshotBypass(), state: 'bypassed', reason: inspected.status === 'unsupported' ? inspected.reason : 'execution_unverified' })) return;
+      return ordinary();
+    }
+    const advanced = inspected.execution.attempt > inspected.baseline;
+    if (!advanced && !inspected.completed) {
+      const waiting = Date.parse(now) < Date.parse(live.settleDeadline);
+      if (!await persist({ ...live, ...(!waiting ? await snapshotBypass() : {}), state: waiting ? 'waiting_for_workflow' : 'bypassed',
+        reason: waiting ? undefined : 'workflow_unfinished' })) return;
+      return waiting ? undefined : ordinary();
+    }
+    if (!advanced && (!failures?.length || pending)) {
+      if (live.state === 'waiting_for_workflow') await persist({ ...live, state: 'prepared', reason: undefined });
+      return;
+    }
+    const collected = await collectOriginals(inspected.checks.slice(0, 20).map(item => item.original),
+      inspected.collectOriginalDiagnostics ?? observation.collectJobDiagnostics);
+    const deadline = ciRerunDeadline(now, live.settleDeadline);
+    const verifiedOriginals = inspected.checks.map(item => item.original);
+    const firstFailures = [...verifiedOriginals, ...live.firstFailures.filter(check =>
+      !verifiedOriginals.some(item => item.id === check.id))].slice(0, 20);
+    const started: CiRerunRecord = {
+      ...live, deadline, execution: { id: inspected.execution.id, attempt: inspected.baseline,
+        ...(inspected.execution.references ? { references: [...inspected.execution.references] } : {}) },
+      verifiedOriginals, firstFailures,
+      state: advanced ? 'running' : 'waiting_for_start', diagnostics: collected,
+      ...(advanced ? { successor: inspected.execution.attempt } : { request: 'request_started' })
+    };
+    if (advanced || Date.parse(this.#repairClock()) >= Date.parse(deadline)) {
+      const resolved = resolveCiRerun(started, inspected, pending, !!failures?.length, this.#repairClock(), failures ?? []);
+      if (!await persist(resolved)) return;
+      if (isLiveRerun(resolved) || resolved.state === 'passed' || resolved.reason === 'verification_unavailable') return;
+      return { ...ordinary(), admit: !!failures?.length || !!resolved.fallback?.length };
+    }
+    if (!await persist(started) || !observation.rerun) return;
+    const stillAuthorized = async () => {
+      return this.#withRunMutation(pr, async () => {
+        const current = await input.validate();
+        return !this.#shuttingDown && !!current && sameCheckpoint(current) && Date.now() < input.deadlineMs &&
+          Date.parse(this.#repairClock()) < Date.parse(deadline) && enabled(await availabilityFor(current));
+      });
+    };
+    if (input.preflight && !await input.preflight() || !await stillAuthorized()) return;
+    const request = await observation.rerun.request({ execution: started.execution!, deadlineMs: input.deadlineMs, stillAuthorized })
+      .catch(() => ({ status: 'delivery_unknown' as const }));
+    const requested: CiRerunRecord = { ...started, request: request.status,
+      ...(request.status === 'refused' ? { refusal: request.reason } : {}) };
+    // Persist the response even if the per-pass read budget expired during POST.
+    // A newer poll of the same claim may already have adopted the attempt.
+    await this.#withRunMutation(pr, async () => {
+      const current = await this.#openRunStep(run);
+      const saved = ciRerunRecords(current?.checkpointResult).find(item => ciRerunKey(item) === key);
+      if (current?.id !== gate.id || !saved || saved.binding !== binding || saved.deadline !== deadline ||
+          saved.request !== 'request_started' || !isLiveRerun(saved)) return;
+      await save(current, { ...saved, request: requested.request, ...(requested.refusal ? { refusal: requested.refusal } : {}) });
+    });
+    // On refusal, check for a manual advancement before displaying the
+    // refusal. If the pass has no room, a later authorized read does this.
+    // These attempt reads can update progress, not admit from a pre-POST rollup.
+    if (Date.now() < input.deadlineMs - 1_000 && Date.parse(this.#repairClock()) < Date.parse(deadline)) {
+      if (request.status === 'stale' && request.advanced?.id === started.execution!.id &&
+          request.advanced.attempt > started.execution!.attempt) {
+        await persist({ ...requested, successor: request.advanced.attempt, state: 'running' });
+      } else if (request.status === 'refused') {
+        const reread = await observation.rerun.inspect({ deadlineMs: input.deadlineMs, execution: started.execution!,
+          firstFailures: started.verifiedOriginals ?? started.firstFailures }).catch(() => null);
+        if (reread?.status === 'verified' && reread.execution.id === started.execution!.id &&
+            reread.baseline === started.execution!.attempt) {
+          if (reread.execution.attempt > reread.baseline) {
+            await persist({ ...requested, successor: reread.execution.attempt, state: 'running' });
+          } else if (reread.execution.attempt === reread.baseline) {
+            await persist({ ...requested, state: 'bypassed', reason: request.reason });
+          }
+        }
+      }
+    }
+    // A later authorized poll uses a fresh check observation. A started claim
+    // never permits another POST, including when acceptance is unknown.
+    return;
+  }
+
   async #acceptPublishedCi(run: Run, pr: PullRequest, gate: RunStep, observation: PullRequestReadOutcome,
-    generation: number, deadlineMs: number) {
-    return this.#withRunMutation(pr, async () => {
+    generation: number, deadlineMs: number, allowance: { remainingMs: number }) {
+    const accepted = await this.#withRunMutation(pr, async () => {
       const current = await this.#publishedCiGate(run, pr, gate);
       if (!current || !this.#runSteps || generation <= publishedCiGeneration(current)) return;
       const { status, bound } = await this.#publishedCiBinding(run, pr, observation);
@@ -4578,25 +4829,50 @@ export class DefaultOrchestrator implements Orchestrator {
       const conflict = withinPass && bound && observation.kind === 'observed' && observation.facts.conflictingTargetSha;
       const plan = withinPass && bound && !conflict && status === 'observed' && observation.kind === 'observed' &&
         observation.failures?.length && typeof observation.repairPending === 'boolean'
-        ? await this.#prepareCiRepair(run, current, bound, observation.repairPending) : undefined;
+        ? await this.#prepareCiRepair(run, current, bound, observation.repairPending,
+          observation.failures, observation.repairCheckNames ?? null, generation) : undefined;
       const fields = checkpointFields(current.checkpointResult);
       const priorHealth = (fields['prRepairHealth'] as { status?: string } | undefined)?.status ?? 'observed';
       const settle = plan?.settle ?? stopCiWait(current);
       const previous = ciSettleRecord(current);
       const waitChanged = (previous?.waiting ? previous.headSha : undefined) !== (settle?.waiting ? settle.headSha : undefined);
       const health = withinPass ? status : 'unavailable';
+      const missingHead = !bound && health === 'unavailable'
+        ? await this.#pullRequestOpenDependencies?.pullRequests.readPublishedHead?.({
+          tenant: pr.tenant, runId: pr.runId, pullRequestId: pr.id
+        }) : undefined;
+      const expired = missingHead && ciRerunRecords(current.checkpointResult).find(item =>
+        item.pullRequestId === pr.id && item.headSha === missingHead && isLiveRerun(item) && item.deadline &&
+        Date.parse(this.#repairClock()) >= Date.parse(item.deadline));
+      const rerun = plan?.initialRerun ?? (expired ? { ...expired, generation, state: 'timed_out' as const,
+        reason: 'verification_unavailable' as const, fallback: [], correspondence: [] } : undefined);
       const saved = await this.#runSteps.updateCheckpoint({ runId: run.id, tenant: run.tenant, runStepId: current.id,
         expectedOpen: true, expectedCheckpoint: current.checkpointResult, checkpointResult: {
-          ...fields, publishedCiGeneration: generation, ...(settle ? { ciRepairSettle: settle } : {}),
+          ...checkpointFields(rerun ? saveCiRerun(current.checkpointResult, rerun) : current.checkpointResult),
+          publishedCiGeneration: generation, ...(settle ? { ciRepairSettle: settle } : {}),
           ...(health !== priorHealth ? { prRepairHealth: { status: health, timestamp: this.#repairClock() } } : {})
         }
       }).catch(error => { if (!(error instanceof RunTransitionConflictError)) throw error; return null; });
       if (!saved) return;
-      if (waitChanged || health !== priorHealth) await this.#invalidateRepairActivity(run);
-      if (conflict) return { enrich: false };
-      if (!plan || plan.settle?.waiting || plan.availability === 'unavailable' || plan.availability === 'repair_deduplicated') return;
-      return { enrich: plan.availability === 'eligible', timeout: plan.timeout };
+      if (expired || waitChanged || health !== priorHealth) await this.#invalidateRepairActivity(run);
+      if (conflict) return { current: saved, bound, conflict: true as const, plan: undefined };
+      return { current: saved, bound, conflict: false as const, plan };
     });
+    if (!accepted?.bound || observation.kind !== 'observed' || Date.now() >= deadlineMs) return;
+    const { bound, conflict, plan } = accepted;
+    const decision = await this.#reconcileCiRerun({
+      run, pr, gate: accepted.current, bound, generation, deadlineMs, allowance, observation, conflict,
+      selection: observation.repairCheckNames ?? null, settling: plan?.settle?.waiting === true, settleTimeout: !!plan?.timeout,
+      preflight: async () => !await this.workspaceHeld(pr) && (await observation.repairBindingCurrent?.() ?? true),
+      validate: async () => {
+        const current = await this.#publishedCiGate(run, pr, gate);
+        const live = await this.#publishedCiBinding(run, pr, observation);
+        return current && publishedCiGeneration(current) === generation && live.bound?.headSha === bound.headSha ? current : undefined;
+      }
+    });
+    if (conflict) return { enrich: false };
+    if (!decision?.admit) return;
+    return { enrich: decision.availability === 'eligible', maxEnrichmentMs: decision.maxEnrichmentMs, timeout: decision.record?.deadline ? undefined : plan?.timeout, ...(decision.record ? { rerun: decision.record } : {}) };
   }
 
   async #observeDraft(run: Run, pr: PullRequest, deadlineMs: number, approve?: { stepId: string; sha: string },
@@ -4672,17 +4948,17 @@ export class DefaultOrchestrator implements Orchestrator {
         checked.observed.failures !== null && Date.now() < deadlineMs && await this.#matchesRepairFilter(run, filter);
       const oldSettle = ciSettleRecord(current);
       const plan = admitRepair && lane && currentSelection && eligible?.length
-        ? await this.#prepareCiRepair(run, current, binding, pending) : undefined;
+        ? await this.#prepareCiRepair(run, current, binding, pending, eligible, [gate.requiredCheckNames, filter ?? null], generation)
+        : undefined;
       const keepWaiting = !admitRepair && lane && currentSelection && eligible?.length && pending && oldSettle?.waiting &&
         oldSettle.pullRequestId === livePr.id && oldSettle.headSha === gate.candidateSha &&
-        await lane.store.ciAvailability({ run, origin: current, pr: binding, limit: lane.ciLimit }) === 'eligible';
+        ['eligible', 'repair_budget_exhausted'].includes(await lane.store.ciAvailability({ run, origin: current, pr: binding, limit: lane.ciLimit }));
       const settle = plan?.settle ?? (keepWaiting ? oldSettle : stopCiWait(current));
       const repair = checked?.state !== 'failed' ? undefined
         : !lane || lane.ciLimit === 0 || plan?.availability === 'repair_disabled' ? 'disabled'
         : !eligible?.length && checked.checks.some(check => check.state === 'non_success' &&
           filter && !filter.includes(check.name)) ? 'excluded'
         : !eligible?.length ? 'ineligible'
-        : plan?.availability === 'repair_budget_exhausted' ? 'budget_exhausted'
         : plan?.availability === 'repair_deduplicated' ? 'already_attempted'
         : latest.ci?.repair === 'budget_exhausted' || latest.ci?.repair === 'already_attempted' ? latest.ci.repair : 'not_requested';
       const review: DraftReview = { ...gate, ci: { generation, checkedSha: gate.candidateSha,
@@ -4694,7 +4970,9 @@ export class DefaultOrchestrator implements Orchestrator {
       const health = checked?.state === 'failed' && !currentSelection ? 'unavailable' : 'observed';
       const savedReview = await this.#runSteps?.updateCheckpoint({
         runId: run.id, tenant: run.tenant, runStepId: current.id, expectedOpen: true, expectedCheckpoint: current.checkpointResult,
-        checkpointResult: { ...fields, draftReview: review, ...(settle ? { ciRepairSettle: settle } : {}),
+        checkpointResult: {
+          ...checkpointFields(plan?.initialRerun ? saveCiRerun(current.checkpointResult, plan.initialRerun) : current.checkpointResult),
+          draftReview: review, ...(settle ? { ciRepairSettle: settle } : {}),
           ...(health !== priorHealth ? { prRepairHealth: { status: health, timestamp: this.#repairClock() } } : {}) }
       }).catch(error => { if (!(error instanceof RunTransitionConflictError)) throw error; return null; });
       if (!savedReview) return;
@@ -4705,15 +4983,31 @@ export class DefaultOrchestrator implements Orchestrator {
         await this.#invalidateRepairActivity(run);
       }
       const proof = transport && liveBinding ? { review, project: transport.binding.project } : undefined;
-      if (!plan || !checked || !eligible?.length || plan.settle?.waiting ||
-          plan.availability === 'unavailable' || plan.availability === 'repair_deduplicated') return { proof };
-      return { proof, admission: { plan, observed: checked.observed, eligible, livePr, binding, filter } };
+      if (!admitRepair || !lane || !liveBinding) return { proof };
+      const rerunObservation = checked && checked.state !== 'unavailable' ? checked.observed : { failures: null };
+      return { proof, admission: { plan, observed: rerunObservation, eligible: eligible ?? [], livePr, binding, filter, savedReview } };
     });
     if (!accepted?.admission || !transport) return accepted?.proof;
-    const { plan, observed, eligible, livePr, binding, filter } = accepted.admission;
-    const diagnostics = plan.availability === 'eligible' && allowance
+    const { plan, observed, eligible, livePr, binding, filter, savedReview } = accepted.admission;
+    const decision = await this.#reconcileCiRerun({
+      run, pr: livePr, gate: savedReview, bound: binding, generation, deadlineMs,
+      allowance: allowance ?? { remainingMs: 0 }, observation: { ...observed, failures: observed.failures === null ? null : eligible },
+      selection: [gate.requiredCheckNames, filter ?? null], settling: plan?.settle?.waiting === true, settleTimeout: !!plan?.timeout,
+      validate: async () => {
+        const current = await this.#openRunStep(run);
+        return current?.id === step.id && draftReview(current)?.ci?.generation === generation &&
+          await this.#ownsDraftOperation({ run, runStep: current }, transport) && await this.#matchesRepairFilter(run, filter)
+          ? current : undefined;
+      },
+      preflight: async () => await transport.git.readCandidate(transport.binding.workspace) === binding.headSha &&
+        await transport.git.readSource(transport.binding.workspace) === binding.headSha &&
+        await transport.git.readTarget(transport.binding.workspace) === gate.targetSha &&
+        !await transport.git.workspaceHeld?.(transport.binding.workspace)
+    });
+    if (!decision?.admit || !('facts' in observed)) return accepted.proof;
+    const diagnostics = decision.availability === 'eligible' && allowance && eligible.length
       ? await enrichCiFailure({ ...observed, kind: 'observed', repository: binding.repository,
-        requiredPending: observed.requiredPending === true }, eligible, allowance, deadlineMs, this.#pullRequestLifecycleDependencies()) : undefined;
+        requiredPending: observed.requiredPending === true }, eligible, allowance, deadlineMs, this.#pullRequestLifecycleDependencies(), decision.maxEnrichmentMs) : undefined;
     await this.#withRunMutation({ runId: run.id, tenant: run.tenant }, async (_apply, admit) => {
       const lane = transport.deps.repairLane;
       const current = await this.#openRunStep(run);
@@ -4722,8 +5016,8 @@ export class DefaultOrchestrator implements Orchestrator {
           !await this.#ownsDraftOperation({ run, runStep: current }, transport) || !await this.#matchesRepairFilter(run, filter)) return;
       const result = await lane.store.admit({ run, origin: current, observedPr: livePr, cap: lane.cap, ciLimit: lane.ciLimit,
         returnStep: 'implementation.testing_guide', now: this.#repairClock(), deadlineMs, draftReadGeneration: generation,
-        ...(filter ? { checkNames: filter } : {}), ...(plan.timeout ? { ciSettleTimeout: plan.timeout } : {}), evidence: {
-          pr: binding, cause: { kind: 'ci_failure', checks: eligible, ...(diagnostics ? { diagnostics } : {}) }
+        ...(filter ? { checkNames: filter } : {}), ...(plan?.timeout && !decision.record?.deadline ? { ciSettleTimeout: plan.timeout } : {}), evidence: {
+          pr: binding, cause: ciRerunRepairCause(eligible, diagnostics, decision.record)
         }
       });
       if (result?.transition) {

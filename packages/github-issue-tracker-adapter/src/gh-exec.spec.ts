@@ -99,6 +99,24 @@ describe('executeGh', () => {
     await expect(executeGh({ ...command, executablePath: timeout, timeoutMs: 50 })).rejects.toMatchObject({ code: 'gh_timeout' });
   });
 
+  it.each([
+    ['401', '', 'Bad credentials', 'gh_access_denied'],
+    ['403', '', 'Resource not accessible by integration', 'gh_access_denied'],
+    ['403', '', 'Rerun not permitted at this time', 'gh_request_refused'],
+    ['403', 'X-RateLimit-Remaining: 0', 'API rate limit exceeded', 'gh_rate_limited'],
+    ['404', '', 'Not Found', 'gh_resource_not_found'],
+    ['429', '', 'Slow down', 'gh_rate_limited'],
+    ['503', '', 'Unavailable', 'gh_provider_unavailable']
+  ])('classifies Actions response %s without carrying its body or headers', async (status, header, message, code) => {
+    const executablePath = await createFakeGh(tmpDir,
+      `printf "HTTP/2.0 ${status}\\n${header}\\n\\nprivate-response\\n"; echo "gh: ${message} (HTTP ${status})" >&2; exit 1`);
+    const result = await executeGh({ args: ['api'], token: 'secret-token', executablePath, responseMode: 'actions_rerun' })
+      .catch((error: unknown) => error);
+    expect(result).toMatchObject({ code });
+    expect(String(result)).not.toContain(message);
+    expect(JSON.stringify(result)).not.toContain('private-response');
+  });
+
   it('reports log download denials and overflow without carrying the output', async () => {
     const input = { args: [], token: 'secret-token', responseMode: 'actions_job_log' } as const;
     const denied = await createFakeGh(tmpDir, 'echo "gh: HTTP 403 raw-message" >&2; exit 1');

@@ -61,7 +61,7 @@ function checkName(value: unknown): string {
   return name;
 }
 
-interface Check {
+export interface ActionsRollupCheck {
   id: string;
   name: string;
   required: boolean;
@@ -77,7 +77,7 @@ const checkStatuses = new Set(['COMPLETED', 'IN_PROGRESS', 'QUEUED', 'PENDING', 
 const conclusions = new Set(['ACTION_REQUIRED', 'CANCELLED', 'FAILURE', 'NEUTRAL', 'SKIPPED', 'STALE', 'STARTUP_FAILURE', 'SUCCESS', 'TIMED_OUT']);
 const statusStates = new Set(['SUCCESS', 'PENDING', 'EXPECTED', 'FAILURE', 'ERROR']);
 
-function parseCheck(raw: unknown, jobLookup: boolean, draft: boolean): Check {
+function parseCheck(raw: unknown, jobLookup: boolean, draft: boolean): ActionsRollupCheck {
   const node = object(raw);
   const id = boundedString(node['id']);
   if (!/^[a-zA-Z0-9_+=/-]{1,180}$/u.test(id)) throw new Error('ci_id_invalid');
@@ -125,6 +125,7 @@ interface CheckReadResult {
   requiredPending: boolean;
   repairPending?: boolean;
   draftChecks?: readonly DraftCheck[];
+  rerun?: { selected: readonly ActionsRollupCheck[]; history: readonly ActionsRollupCheck[] };
   lookups?: ReadonlyMap<string, ActionsCheckLookup>;
 }
 
@@ -136,7 +137,7 @@ function lookupFieldsRejected(errors: unknown): boolean {
   });
 }
 
-function draftChecks(names: readonly string[], checks: readonly Check[]): DraftCheck[] {
+function draftChecks(names: readonly string[], checks: readonly ActionsRollupCheck[]): DraftCheck[] {
   return names.map(name => {
     const outcomes = [...new Set(checks.filter(check => check.name === name).map(check => check.value.toLowerCase()))].sort();
     const state = outcomes.length === 0 ? 'missing'
@@ -163,9 +164,9 @@ async function readPages(input: CheckReadInput, jobLookup: boolean): Promise<Che
   const filter = input.checkNames && new Set(input.checkNames);
   const expected = input.draftCheckNames && new Set(input.draftCheckNames);
   const selectedName = (name: string) => (!filter || filter.has(name)) && (!expected || expected.has(name));
-  const included = (check: Check) => (input.allChecks || check.required) && selectedName(check.name);
-  const isPending = (check: Check) => check.value === 'PENDING' || check.value === 'EXPECTED';
-  const repairPending = (checks: readonly Check[]) => {
+  const included = (check: ActionsRollupCheck) => (input.allChecks || check.required) && selectedName(check.name);
+  const isPending = (check: ActionsRollupCheck) => check.value === 'PENDING' || check.value === 'EXPECTED';
+  const repairPending = (checks: readonly ActionsRollupCheck[]) => {
     const reported = new Set(checks.map(check => check.name));
     return checks.some(check => included(check) && isPending(check)) ||
       input.draftCheckNames?.some(name => selectedName(name) && !reported.has(name)) === true;
@@ -173,7 +174,8 @@ async function readPages(input: CheckReadInput, jobLookup: boolean): Promise<Che
   const draft = input.draftCheckNames !== undefined;
   const document = jobLookup ? jobLookupQuery : query;
   const checksQuery = draft ? document.replace(', $number: Int!', '').replaceAll(' isRequired(pullRequestNumber: $number)', '') : document;
-  const effective = new Map<string, Check>();
+  const history: ActionsRollupCheck[] = [];
+  const effective = new Map<string, ActionsRollupCheck>();
   const seen = new Set<string>();
   const uncertainScopes = new Map<string, string>();
   const cursors = new Set<string>();
@@ -192,7 +194,7 @@ async function readPages(input: CheckReadInput, jobLookup: boolean): Promise<Che
     const commit = object(object(object(response['data'])['repository'])['object']);
     if (commit['oid'] !== input.oid) throw new Error('ci_head_changed');
     if (commit['statusCheckRollup'] === null && page === 0) return { failures: [], requiredPending: false,
-      ...(input.allChecks ? { repairPending: repairPending([]) } : {}),
+      ...(input.allChecks ? { repairPending: repairPending([]), rerun: { selected: [], history: [] } } : {}),
       ...(input.draftCheckNames ? { draftChecks: draftChecks(input.draftCheckNames, []) } : {}) };
     const contexts = object(object(commit['statusCheckRollup'])['contexts']);
     const total = contexts['totalCount'];
@@ -205,6 +207,7 @@ async function readPages(input: CheckReadInput, jobLookup: boolean): Promise<Che
       const check = parseCheck(raw, jobLookup, draft);
       if (seen.has(check.id)) throw new Error('ci_page_changed');
       seen.add(check.id);
+      if (included(check)) history.push(check);
       if (check.incompleteGrouping !== undefined && (included(check) || input.draftCheckNames?.includes(check.name))) {
         const known = uncertainScopes.get(check.incompleteGrouping);
         if (known !== undefined && known !== check.key) throw new Error('ci_rerun_ambiguous');
@@ -218,23 +221,17 @@ async function readPages(input: CheckReadInput, jobLookup: boolean): Promise<Che
     const info = object(contexts['pageInfo']);
     if (info['hasNextPage'] === false) {
       if (seen.size !== count) throw new Error('ci_response_partial');
-      const failures: RequiredCheckEvidence[] = [];
-      for (const check of effective.values()) {
-        const conclusion = check.value.toLowerCase();
-        if (!included(check)) continue;
-        if (check.kind === 'check_run' && (conclusion === 'failure' || conclusion === 'timed_out' || conclusion === 'action_required' ||
-            (input.allChecks === true && conclusion === 'startup_failure'))) {
-          failures.push({ kind: 'check_run', id: check.id, name: safeName(check.name), conclusion });
-        } else if (check.kind === 'legacy_status' && (conclusion === 'failure' || conclusion === 'error')) {
-          failures.push({ kind: 'legacy_status', id: check.id, name: safeName(check.name), conclusion });
-        }
-      }
+      const failures = [...effective.values()].filter(included).flatMap(check => {
+        const evidence = actionsFailure(check, input.allChecks === true);
+        return evidence ? [evidence] : [];
+      });
       const selected = failures.sort((a, b) => a.id.localeCompare(b.id)).slice(0, maxEvidence);
       const selectedIds = new Set(selected.map(check => check.id));
       const lookups = new Map([...effective.values()].flatMap(check =>
         check.lookup && selectedIds.has(check.id) ? [[check.id, check.lookup] as const] : []));
       return {
         failures: selected,
+        ...(input.allChecks ? { rerun: { selected: [...effective.values()].filter(included), history } } : {}),
         ...(input.draftCheckNames ? { draftChecks: draftChecks(input.draftCheckNames, [...effective.values()]) } : {}),
         ...(lookups.size > 0 ? { lookups } : {}),
         ...(input.allChecks ? { repairPending: repairPending([...effective.values()]) } : {}),
@@ -247,4 +244,16 @@ async function readPages(input: CheckReadInput, jobLookup: boolean): Promise<Che
     cursors.add(after);
   }
   throw new Error('ci_response_partial');
+}
+
+
+export function actionsFailure(check: ActionsRollupCheck, allChecks = true): RequiredCheckEvidence | undefined {
+  const conclusion = check.value.toLowerCase();
+  const metadata = { id: check.id, name: safeName(check.name) };
+  if (check.kind === 'check_run' && (conclusion === 'failure' || conclusion === 'timed_out' || conclusion === 'action_required' ||
+      (allChecks && conclusion === 'startup_failure'))) return { ...metadata, kind: 'check_run', conclusion };
+  if (check.kind === 'legacy_status' && (conclusion === 'failure' || conclusion === 'error')) {
+    return { ...metadata, kind: 'legacy_status', conclusion };
+  }
+  return undefined;
 }

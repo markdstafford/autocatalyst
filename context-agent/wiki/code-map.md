@@ -857,3 +857,19 @@ Use the established initial tags as examples:
   retirement. Focused coverage includes `verification-place.spec.ts` and `verification-lease.spec.ts`
   for host custody, `fake/fake-mode.integration.spec.ts` for real contention, gate stops and build
   pauses, and `publication-git.spec.ts` for waiting exact and repair claims at restart.
+
+### One failed-jobs rerun before automatic CI repair (#282)
+
+- `packages/core/src/ci-repair-rerun.ts` owns private review checkpoint records, fixed deadlines,
+  verified outcome classification and bounded linked lane evidence. Both gates call
+  `DefaultOrchestrator.#reconcileCiRerun` after accepting a read and before lane admission.
+  A committed request claim never permits replay; the repair budget is not reserved by the claim.
+- `packages/github-code-host-adapter/src/github-ci-rerun.ts` binds exact check-run URLs to complete
+  workflow attempt listings and verifies the open PR and expected completed attempt before POST.
+  `github-required-checks.ts` retains uncapped selection separately from the capped public evidence.
+- `packages/persistence/src/repair-lane-repository.ts` validates rerun timeout evidence against the
+  accepted generation and current binding in the existing decision transaction. Draft pre-edit
+  revalidation uses fresh provider evidence without rewriting the human gate's actual check state.
+- `pr-system-activity.ts` projects one safe entry per PR/head. `withoutCiSettleMetadata` strips the
+  private rerun checkpoint from generic responses and events. Web draft evidence and Activity
+  render the same live status; only Activity discloses redacted first-attempt excerpts.

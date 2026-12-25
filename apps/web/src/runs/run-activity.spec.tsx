@@ -3,6 +3,7 @@ import { deriveUsageTotals, type UsageGroup } from '@autocatalyst/api-contract';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
+import { PrSystemActivity } from './pr-system-activity.js';
 import { RunActivity } from './run-activity.js';
 import { RunActivityBuffer } from './run-activity-buffer.js';
 import { assistant, at, attempt, workflow } from './run-activity.test-helper.js';
@@ -182,4 +183,22 @@ it('keeps the timed-out trigger and failures on a historical review without a li
   expect(note.querySelector('time')?.dateTime).toBe(deadlineAt);
   expect(screen.getByText('Tests · failure')).toBeTruthy();
   expect(screen.queryByText(/CI repair is waiting for checks/u)).toBeNull();
+});
+
+it('keeps escaped rerun evidence when a review no longer owns the live wait', () => {
+  const step = attempt('pr.human_review', 0, 1, null);
+  const log = '<img src=x onerror=alert(1)>';
+  const withEvidence: typeof step = { ...step, systemActivity: [{
+    kind: 'repair_ci_rerun', key: 'rerun', headSha: 'a'.repeat(40), state: 'running', timestamp: at(1), deadlineAt: at(30),
+    firstFailures: [{ id: 'test', name: 'Tests', kind: 'check_run', conclusion: 'failure',
+      output: { status: 'available', text: log, truncated: false } }]
+  }] };
+  const { rerender } = render(<PrSystemActivity step={withEvidence} />);
+  expect(screen.getByText(/CI rerun in progress/u)).toBeTruthy();
+  fireEvent.click(screen.getByText('First CI failures'));
+  expect(screen.getByText(log)).toBeTruthy();
+  expect(screen.queryByRole('img')).toBeNull();
+  rerender(<PrSystemActivity step={withEvidence} hideCiWait />);
+  expect(screen.queryByText(/CI rerun in progress/u)).toBeNull();
+  expect(screen.getByText(log)).toBeTruthy();
 });

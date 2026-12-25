@@ -2,7 +2,7 @@ import { verificationShaSchema, type JsonValue, type RunStep } from '@autocataly
 import { z } from 'zod';
 import { checkpointFields } from './early-draft.js';
 
-const settleWindowMs = 30 * 60 * 1000;
+export const settleWindowMs = 30 * 60 * 1000;
 
 const settleSchema = z.object({
   pullRequestId: z.string().min(1), headSha: verificationShaSchema,
@@ -22,8 +22,8 @@ export function publishedCiGeneration(step: RunStep): number {
 
 export function withoutCiSettleMetadata(checkpoint: JsonValue): JsonValue {
   const fields = checkpointFields(checkpoint);
-  if (!Object.hasOwn(fields, 'ciRepairSettle') && !Object.hasOwn(fields, 'publishedCiGeneration')) return checkpoint;
-  const { ciRepairSettle: _settle, publishedCiGeneration: _generation, ...rest } = fields;
+  if (!Object.hasOwn(fields, 'ciRepairSettle') && !Object.hasOwn(fields, 'publishedCiGeneration') && !Object.hasOwn(fields, 'ciRepairReruns')) return checkpoint;
+  const { ciRepairSettle: _settle, publishedCiGeneration: _generation, ciRepairReruns: _reruns, ...rest } = fields;
   return rest;
 }
 

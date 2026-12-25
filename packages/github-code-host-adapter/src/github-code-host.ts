@@ -1,3 +1,4 @@
+import { githubCiRerun } from './github-ci-rerun.js';
 import { readGitHubRequiredChecks } from './github-required-checks.js';
 import { collectGitHubJobLogs, type GitHubJobLogMeasurement } from './github-job-logs.js';
 import { GhExecError, executeGh as defaultExecuteGh } from '@autocatalyst/github-issue-tracker-adapter';
@@ -157,16 +158,31 @@ class GitHubCodeHostAdapter implements CodeHostPort {
     const { failures, requiredPending, repairPending, lookups, draftChecks } = checks;
     const token = input.credential.token;
     const head = first.headSha;
+    const safeRepo = !repo.split('/').some(part => part === '.' || part === '..') && !last.conflictingTargetSha;
+    const collect = (selected: typeof failures, bindings: NonNullable<typeof lookups>, deadlineMs: number,
+      verifiedAttempt?: { runId: string; attempt: number }) => collectGitHubJobLogs({
+      repo, head, token, checks: selected, deadlineMs: Math.min(deadlineMs, input.deadlineMs), lookups: bindings,
+      ...(verifiedAttempt ? { verifiedAttempt } : {}),
+      ...(this.options.measureJobLogRead ? { measure: this.options.measureJobLogRead } : {}),
+      read: (args, remaining, jobLog) => this.execute(args, token, remaining, jobLog ? 'actions_job_log' : undefined)
+    });
     return { facts: last, failures, requiredPending, ...(repairPending !== undefined ? { repairPending } : {}),
       ...(draftChecks ? { draftChecks } : {}),
-      ...(lookups && !last.conflictingTargetSha && !repo.split('/').some(part => part === '.' || part === '..') ? {
-        collectJobDiagnostics: deadlineMs => collectGitHubJobLogs({
-          repo, head, token, checks: failures, deadlineMs: Math.min(deadlineMs, input.deadlineMs),
-          lookups,
-          ...(this.options.measureJobLogRead ? { measure: this.options.measureJobLogRead } : {}),
-          read: (args, remaining, jobLog) => this.execute(args, token, remaining, jobLog ? 'actions_job_log' : undefined)
-        })
-      } : {})
+      ...(lookups && safeRepo ? { collectJobDiagnostics: (deadlineMs: number) => collect(failures, lookups, deadlineMs) } : {}),
+      ...(checks.rerun && safeRepo ? { rerun: githubCiRerun({ ...checks.rerun, repo, head, collect,
+        stillOpen: async deadline => {
+          const facts = await this.readWithDeadline(input, deadline, true);
+          validateIdentity(facts);
+          return facts.state === 'open' && facts.headSha === head && facts.headRepository === last.headRepository &&
+            facts.branch === last.branch && facts.baseBranch === last.baseBranch && facts.draft === last.draft &&
+            !facts.conflictingTargetSha;
+        },
+        read: (args, deadline, write) => {
+          const remaining = Math.min(deadline, input.deadlineMs) - Date.now();
+          if (remaining <= 0) throw new Error('actions_deadline_elapsed');
+          return this.execute(args, token, remaining, write ? 'actions_rerun' : undefined);
+        }
+      }) } : {})
     };
   }
 
