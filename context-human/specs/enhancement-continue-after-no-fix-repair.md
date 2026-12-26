@@ -176,31 +176,55 @@ Keeping `failed` and adding a recovery mode would treat actionable work as termi
 
 #### Human-owned contract passages for approval
 
-The owner approves the wording below before the build. The build copies the passages verbatim to the named files. No changes to ADRs, indexes, frozen parent specs, or the central overview are proposed.
+The owner approved the wording below on 2026-12-26. The build copies the passages verbatim to the named files. No changes to ADRs, indexes, frozen parent specs, or the central overview are proposed.
 
-Review notes on the supplied wording: the HITL guidance bullet describes the completed-check path but does not mention the existing-lane exception for valid blocking review findings on a verified replacement. Keep that exception in this spec. The CI sentence does not grant a rerun: the detailed design retains the unchanged #282 eligibility decision for any still-unused opportunity. The native timeout sentence applies to the integration-backed verification slots named in this spec, not timeout evidence attached to a build-convergence pause. The Resume sentences describe the existing native recheck; they do not broaden it to other executor-specific recovery paths. The passages below are unchanged from the owner's wording.
+Review notes on the supplied wording: the HITL guidance bullet describes the completed-check path but does not mention the existing-lane exception for valid blocking review findings on a verified replacement. Keep that exception in this spec. The CI sentence does not grant a rerun: the detailed design retains the unchanged #282 eligibility decision for any still-unused opportunity. The native timeout sentence applies to the integration-backed verification slots named in this spec, not timeout evidence attached to a build-convergence pause. The Resume sentences describe the existing native recheck; they do not broaden it to other executor-specific recovery paths. The passages below are the owner's approved wording. Remove the quote markers when copying them.
 
 Append under **The pause flavors** in `context-human/concepts/hitl.md`:
 
-> **Repair recovery.** A run pauses at `implementation.awaiting_input` when a repair leaves the code that failed a check unchanged, or when verification times out and the workspace is safe to use. A human can:
+> A **repair recovery pause** stops a run at `implementation.awaiting_input` in two cases:
 >
-> - **Verify the current branch**, including commits added by hand on top of the recorded commit. If the target branch has moved, the run integrates it first.
-> - **Send it to repair with guidance**, which starts one attempt. This needs a completed failure that still applies. A timeout alone isn't enough.
+> - A repair finishes without changing the code that failed a check.
+> - Verification times out, and its processes stop cleanly.
+>
+> The operator chooses what happens next:
+>
+> - **Verify the current branch.** The branch can include commits the operator added on top of the recorded commit. If the target branch has moved, the run integrates it first.
+> - **Send the run to repair with guidance.** This starts one repair attempt. It needs a check that finished and failed on the current code. A timeout doesn't count.
 > - **Cancel the run.**
 >
-> None of these approves the work. Changed code is verified and reviewed again before the run moves on. If the failure came from CI and nothing has changed, verifying reads the CI result again and doesn't add another automatic rerun. While CI is pending, only Cancel is available. The pause and the CI wait survive a restart and don't hold a dispatch slot.
+> None of these choices approves the work. If the code changed, Autocatalyst verifies and reviews it again before the run continues.
+>
+> If CI reported the failure and neither branch has changed, Verify reads the CI result again. It doesn't start another automatic rerun. While CI is pending, the operator can only cancel.
+>
+> The pause and the CI wait both survive a restart. Neither one holds a dispatch slot.
 
 In `context-human/concepts/run.md` under the recovery policy, replace the two sentences starting “If native verification timed out or was interrupted” with:
 
-> If native verification times out and the workspace is safe to use, the run pauses for repair recovery (see `hitl`). If a timeout or an interruption is recorded as a failure, Resume verifies the same commit again without an AI edit. The usual integration and workspace checks still apply.
+> If native verification times out and its processes stop cleanly, the run pauses for repair recovery (see `hitl`). If the run fails because of a timeout or an interruption, Resume verifies the same commit again without an AI edit. Resume still makes the usual integration and workspace checks.
 
 In `context-human/concepts/api.md` under **Operator actions and feedback**, replace the paragraph starting “If native verification timed out or was interrupted” with:
 
-> At a repair recovery pause (see `hitl`), a human replies with `verify_current_branch`, or with `guidance` and a body. Both need the current `pauseStepId` and return `200` with `classification.pauseKind: repair_recovery`. A stale or ineligible choice returns `409` with the reason. If a timeout or an interruption is recorded as a failure, Resume verifies the same commit again without an AI edit. The usual integration and workspace checks still apply.
+> At a repair recovery pause (see `hitl`), the operator sends one of two replies:
+>
+> - `verify_current_branch`
+> - `guidance`, with a `body` that isn't blank
+>
+> Both replies include `pauseStepId`, the ID of the current pause. An accepted reply returns `200` with `classification.pauseKind: repair_recovery`. If the pause is out of date or the choice isn't available, the reply returns `409` with the reason.
+>
+> If a run fails because of a timeout or an interruption, Resume verifies the same commit again without an AI edit. Resume still makes the usual integration and workspace checks.
 
-In the same file under **Reads and streaming**, append to the `GET /runs/{id}/steps` bullet:
+In the same file under **Reads and streaming**, append to the `GET /runs/{id}/steps` bullet, indented as part of it:
 
-> A repair recovery step can include `repairRecovery`: its phase (`decision` or `ci_check_pending`), the reason, the recorded commit, evidence references, and the available actions or why each is blocked. If guidance would use an earlier failure than the latest result, that failure is listed separately.
+> A repair recovery step can include `repairRecovery`, which contains:
+>
+> - the phase: `decision` or `ci_check_pending`
+> - the reason for the pause
+> - the recorded commit
+> - references to the evidence
+> - the available actions, and why any others are blocked
+>
+> If guidance would use an earlier failure instead of the latest result, `repairRecovery` lists that failure separately.
 
 ## Task list
 
