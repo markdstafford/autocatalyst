@@ -91,7 +91,14 @@ the current spec — moved quotes come back with repaired offsets, a vanished qu
 response-only `stale: true` that a client never sends back (`feedback`). A run's testing guide and the
 results of a test pass, per item and general, are read and written through the run (`acceptance-testing`).
 
-If native verification timed out or was interrupted, Resume can verify the run again without an AI edit. The usual integration and workspace checks still apply.
+At a repair recovery pause (see `hitl`), the operator sends one of two replies:
+
+- `verify_current_branch`
+- `guidance`, with a `body` that isn't blank
+
+Both replies include `pauseStepId`, the ID of the current pause. An accepted reply returns `200` with `classification.pauseKind: repair_recovery`. If the pause is out of date or the choice isn't available, the reply returns `409` with the reason.
+
+If a run fails because of a timeout or an interruption, Resume verifies the same commit again without an AI edit. Resume still makes the usual integration and workspace checks.
 
 ## Reads and streaming
 
@@ -112,6 +119,16 @@ Reads are ordinary REST:
   reported pending checks at or after the deadline. Omit this field from other triggers. No route,
   authorization, or SSE event type changes.
   Native verification reports when a run is `waiting`. Its result lists every attempt at each command, numbered from 1, so a command that failed and then passed shows both. A command that was running when the service stopped is `interrupted`. Each attempt has its own log.
+
+  A repair recovery step can include `repairRecovery`, which contains:
+
+  - the phase: `decision` or `ci_check_pending`
+  - the reason for the pause
+  - the recorded commit
+  - references to the evidence
+  - the available actions, and why any others are blocked
+
+  If guidance would use an earlier failure instead of the latest result, `repairRecovery` lists that failure separately.
 - `GET /v1/runs/{id}/sessions` returns ordered sessions, normalized usage where present, and
   API list-price amounts, selected revision IDs, typed gaps, and logical step and run totals
   ([ADR-034](../adrs/adr-034-cache-aware-session-pricing.md)). Amounts are integer nano-dollars. With no sessions, the run subtotal

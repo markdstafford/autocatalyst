@@ -287,7 +287,10 @@ export function useRunActions(options: Options) {
 
   function menuItems(run: Run): MenuItem[] {
     const state = context(run);
-    return RUN_ACTIONS.filter(action => actionApplies(action, state)).map(action => ({
+    const pendingCi = run.currentStep === 'implementation.awaiting_input' &&
+      (run.waitingOn === 'system' || stepsFor(run.id)?.some(step =>
+        step.endedAt === null && step.repairRecovery?.phase === 'ci_check_pending'));
+    return RUN_ACTIONS.filter(action => (!pendingCi || action.id === 'cancel-run') && actionApplies(action, state)).map(action => ({
       label: action.name, keys: action.keys, opensDialog: action.takesFocus === true,
       onSelect: (opener) => start(action.id, run.id, opener)
     }));

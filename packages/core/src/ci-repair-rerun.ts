@@ -1,3 +1,4 @@
+import { readRepairRecovery } from './repair-recovery-record.js';
 import { ciRerunBypassSchema, ciRerunStateSchema, ciRerunSupersededSchema, ciRerunTimeoutReasonSchema,
   ciRerunTimeoutSchema, requiredCheckEvidenceSchema, verificationShaSchema, type JsonValue, type RunStep } from '@autocatalyst/api-contract';
 import { z } from 'zod';
@@ -43,10 +44,15 @@ export function ciRerunKey(record: Pick<CiRerunRecord, 'pullRequestId' | 'headSh
 
 export function latestCiReruns(steps: readonly RunStep[]): Map<string, CiRerunRecord> {
   const records = new Map<string, CiRerunRecord>();
-  for (const step of steps) {
-    if (step.step !== 'implementation.human_review' && step.step !== 'pr.human_review') continue;
+  for (const step of [...steps].sort((a, b) => a.occurrence.index - b.occurrence.index)) {
+    const pause = readRepairRecovery(step);
+    const pending = pause?.phase === 'ci_check_pending';
+    if (!pending && step.step !== 'implementation.human_review' && step.step !== 'pr.human_review') continue;
     for (const record of ciRerunRecords(step.checkpointResult)) {
       const key = ciRerunKey(record);
+      if (pending && (pause.pending?.key !== key || pause.pr?.id !== record.pullRequestId || pause.pr.headSha !== record.headSha ||
+          pause.ci?.selection !== record.binding || record.originId !== step.id ||
+          record.generation > (pause.pending?.generation ?? 0))) continue;
       if ((records.get(key)?.generation ?? -1) <= record.generation) records.set(key, record);
     }
   }

@@ -186,7 +186,7 @@ workspace, orchestrator, and `hitl` cite (ADR-015, ADR-021):
 | `done` | Terminal | — | — | — |
 
 A spec-phase failure starts over because little durable work precedes it; an implementation, docs, or
-pr failure resumes from the failed step over the committed branch. An operator starts every recovery. If native verification timed out or was interrupted, Resume verifies the run again without an AI edit. The usual integration and workspace checks still apply.
+pr failure resumes from the failed step over the committed branch. An operator starts every recovery. If native verification times out and its processes stop cleanly, the run pauses for repair recovery (see `hitl`). If the run fails because of a timeout or an interruption, Resume verifies the same commit again without an AI edit. Resume still makes the usual integration and workspace checks.
 
 This table is the **default** the operator confirmation applies when no mode is given. The operator can
 override it at the point of recovery by choosing a mode: `resume` continues from the failed step on the

@@ -1,9 +1,10 @@
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { and, eq, isNull } from 'drizzle-orm';
 import { z } from 'zod';
 import { ciRerunTimeoutSchema, ciSettleTimeoutSchema, draftPullRequestBindingSchema, draftReviewSchema, earlyDraftPullRequestPolicySchema, convergenceCheckpointSchema, feedbackThreadSchema, repairCheckNamesSchema, type JsonValue, type Run, type RunStep } from '@autocatalyst/api-contract';
 import { ciRerunBinding, ciRerunRecords, buildEntryRunStep, fullGitSha, getRunStepDefinition, initialPullRequestBase, publicationAttestationSchema, publicationPushReceiptSchema,
-  repairEvidenceSchema, repairFailureSchema, repairSessionFailureEvidenceSchema, repairHandoff,
+  readRepairRecovery, repairEvidenceSchema, repairFailureSchema, repairSessionFailureEvidenceSchema, repairHandoff,
   repairIntegrationStep, repairOccurrence, repairReturnSchema, verificationCheckpoint,
   type CiRepairAvailability, type RepairAdmission, type RepairAttempt, type RepairAttemptState, type RepairLaneStore, type RepairPosition } from '@autocatalyst/core';
 import { buildRunStepInsideTransaction, DrizzleRunRepository, insertFeedback } from './domain-repositories.js';
@@ -108,7 +109,7 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
     if (!this.#matchesPr(this.#db, run, bound, pr) || !Number.isSafeInteger(limit) || limit < 0) return 'unavailable';
     return this.#ciDecision(pr.id, pr.headSha, limit).code;
   }
-  #matchesPr(db: Pick<Tx, 'select'>, run: Run, pr: typeof pullRequests.$inferSelect | undefined,
+  #matchesPr(db: Pick<Tx, 'select'>, run: Pick<Run, 'id' | 'tenant'>, pr: typeof pullRequests.$inferSelect | undefined,
     bound: NonNullable<RepairAdmission['evidence']['pr']>, observed?: RepairAdmission['observedPr']) {
     const draft = pr?.publicationStage === 'draft' && pr.draftJson ? draftPullRequestBindingSchema.parse(JSON.parse(pr.draftJson)) : null;
     return pr && pr.id === bound.id && pr.state === 'open' && pr.tenant === run.tenant &&
@@ -280,6 +281,23 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
       return insertFeedback(tx,comment,'fb_' + randomUUID());
     }, { behavior: 'immediate' });
   }
+  async moveRecovery(input: Parameters<NonNullable<RepairLaneStore['moveRecovery']>>[0]) {
+    const { run, source, now } = input;
+    const next = this.#db.transaction(tx => {
+      const current = open(tx, run.id, source.id);
+      if (!current || current.run.tenant !== run.tenant || this.#read(run.id) ||
+          current.step.checkpointResultJson !== (source.checkpointResult === null ? null : JSON.stringify(source.checkpointResult))) return null;
+      const pr = tx.select().from(pullRequests).where(eq(pullRequests.runId, run.id)).get();
+      if (input.pr && !this.#matchesPr(tx, run, pr, input.pr)) return null;
+      if (input.terminalPr) {
+        if (!pr || !input.pr) return null;
+        tx.update(pullRequests).set({ state: input.terminalPr, updatedAt: now }).where(eq(pullRequests.id, pr.id)).run();
+      }
+      return advance(tx, current.step, input.nextStep, now, input.checkpoint, input.initial, input.reason);
+    }, { behavior: 'immediate' });
+    return next ? this.#result(next) : null;
+  }
+
   async admit(input: RepairAdmission): ReturnType<RepairLaneStore['admit']> {
     const { run, evidence, origin, returnStep, now, cap } = input;
     repairEvidenceSchema.parse(evidence);
@@ -287,17 +305,27 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
     if (!Number.isSafeInteger(cap) || cap <= 0 || !['feature','enhancement','bug','chore'].includes(run.workKind)) return null;
     const saved = this.#db.transaction(tx => {
       if (input.deadlineMs !== undefined && Date.now() >= input.deadlineMs) return null;
-      const current = open(tx, run.id, origin.id);
+      const decision = input.recoveryDecision;
+      const current = open(tx, run.id, decision?.id ?? origin.id);
       if (!current || current.run.tenant !== run.tenant || this.#read(run.id) || this.#held(run.id)) return null;
       const bound = evidence.pr;
       const cause = evidence.cause;
+      if (decision) {
+        const pause = readRepairRecovery(decision);
+        const closed = tx.select().from(runSteps).where(and(eq(runSteps.id, origin.id), eq(runSteps.runId, run.id))).get();
+        if (!pause || pause.phase !== 'decision' || pause.lane || pause.basis?.kind !== 'host' ||
+            !input.guidance?.trim() || pause.basis.stepId !== origin.id || !closed?.endedAt ||
+            current.step.checkpointResultJson !== JSON.stringify(decision.checkpointResult) ||
+            closed.checkpointResultJson !== JSON.stringify(origin.checkpointResult) ||
+            cause.kind !== 'local' || cause.handoff.trigger !== 'verification_failed') return null;
+      }
       const remote = cause.kind === 'ci_failure' || cause.kind === 'pr_conflict';
       const pr = tx.select().from(pullRequests).where(eq(pullRequests.runId, run.id)).get();
       if (pr && this.#legacyBusy(pr.id)) return null;
       if (bound && !this.#matchesPr(tx, run, pr, bound, input.observedPr)) return null;
       if (cause.kind === 'local') {
         if (pr && !bound) return null;
-        const closed = { ...origin, endedAt: now, checkpointResult: input.checkpoint ?? null };
+        const closed = decision ? origin : { ...origin, endedAt: now, checkpointResult: input.checkpoint ?? null };
         if (JSON.stringify(repairHandoff(closed)) !== JSON.stringify(cause.handoff) || verificationCheckpoint(closed)?.workspaceHold ||
             (cause.handoff.trigger === 'merge_conflict' && (cause.handoff.cleanup !== 'restored' || cause.handoff.paths.length === 0))) return null;
       } else if (!bound || (bound.draft
@@ -412,8 +440,15 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
       if (!lane) return { code };
       const candidate = cause.kind === 'local' ? (cause.handoff.trigger === 'verification_failed'
         ? cause.handoff.candidateSha : cause.handoff.sourceSha) : bound?.headSha;
+      const decisionPause = decision && readRepairRecovery(decision);
       const step = advance(tx,current.step,repairIntegrationStep({ returnStep }),now,input.checkpoint,marker(lane,1,'before'));
-      this.#queue(lane,1,run.id,bound?.id ?? null,step.id,candidate ?? null,now);
+      this.#queue(lane,1,run.id,bound?.id ?? null,step.id,decisionPause?.candidateSha ?? candidate ?? null,now);
+      if (decisionPause) {
+        this.#sql.prepare('UPDATE repair_attempts SET operator_resume=1 WHERE lane_id=? AND ordinal=1').run(lane);
+        this.#sql.prepare('UPDATE repair_lanes SET last_failure_json=? WHERE id=?').run(JSON.stringify({
+          reason: decisionPause.reason, guidance: input.guidance, ...(cause.kind === 'local' ? { evidence: cause.handoff } : {})
+        }), lane);
+      }
       return { code, step };
     }, { behavior: 'immediate' });
     return saved && 'step' in saved && saved.step ? { code: saved.code, transition: await this.#result(saved.step) } : saved;
@@ -501,7 +536,24 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
       const source = open(tx,expected.runId,expected.stepId);
       if (!source || !current || current.laneId !== expected.laneId || current.ordinal !== expected.ordinal ||
           current.stepId !== expected.stepId || current.state !== expected.state || current.ownerEpoch !== expected.ownerEpoch) return null;
-      if (input.retry && (!input.failure || current.state !== 'claimed' || current.ordinal >= current.cap ||
+      if (input.expectedRecovery && (source.step.checkpointResultJson !== JSON.stringify(input.expectedRecovery.checkpointResult) ||
+          input.expectedRecovery.id !== source.step.id || !readRepairRecovery(input.expectedRecovery))) return null;
+      if (input.expectedRecovery && current.evidence.pr &&
+          !this.#matchesPr(tx, { id: expected.runId, tenant: source.run.tenant },
+            tx.select().from(pullRequests).where(eq(pullRequests.runId, expected.runId)).get(), current.evidence.pr)) return null;
+      if (input.guided) {
+        const decision = readRepairRecovery(input.expectedRecovery);
+        if (!input.retry || current.state !== 'awaiting_human' || decision?.phase !== 'decision' ||
+            decision.lane?.id !== current.laneId || decision.lane.ordinal !== current.ordinal ||
+            decision.candidateSha !== input.candidateSha || !input.failure?.guidance?.trim()) return null;
+        if (decision.basis?.kind === 'host') {
+          const origin = tx.select().from(runSteps).where(and(eq(runSteps.id, decision.basis.stepId), eq(runSteps.runId, expected.runId))).get();
+          const handoff = origin?.checkpointResultJson && JSON.parse(origin.checkpointResultJson)?.repairHandoff;
+          if (!origin?.endedAt || !handoff || !isDeepStrictEqual(handoff, input.failure.evidence)) return null;
+        } else if (decision.basis?.kind === 'ci' ? !input.failure.ciFailure?.length :
+            decision.reason !== 'review_blocked' || !input.failure.reviewFindings?.length) return null;
+      }
+      if (input.retry && (!input.failure || current.state !== (input.guided ? 'awaiting_human' : 'claimed') || current.ordinal >= current.cap ||
           (current.evidence.cause.kind === 'ci_failure' && !this.#sql.prepare(
             'SELECT 1 FROM repair_pr_observations WHERE lane_id=? AND ci_lifetime_ordinal IS NOT NULL').get(current.laneId)))) return null;
       const pr = current.evidence.pr;
@@ -570,7 +622,11 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
         now,current.laneId,current.ordinal);
       this.#sql.prepare(`UPDATE repair_lanes SET state=?,last_failure_json=coalesce(?,last_failure_json),updated_at=? WHERE id=?`)
         .run(input.retry ? 'queued' : state,input.failure ? JSON.stringify(input.failure) : null,now,current.laneId);
-      if (input.retry) this.#queue(current.laneId,current.ordinal+1,current.runId,pr?.id ?? null,next.id,candidate,now);
+      if (input.retry) {
+        this.#queue(current.laneId,current.ordinal+1,current.runId,pr?.id ?? null,next.id,candidate,now);
+        if (input.guided) this.#sql.prepare('UPDATE repair_attempts SET operator_resume=1 WHERE lane_id=? AND ordinal=?')
+          .run(current.laneId, current.ordinal + 1);
+      }
       return next;
     }, { behavior: 'immediate' });
     return step ? this.#result(step) : null;

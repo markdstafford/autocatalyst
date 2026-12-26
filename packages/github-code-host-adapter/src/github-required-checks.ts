@@ -116,7 +116,7 @@ function parseCheck(raw: unknown, jobLookup: boolean, draft: boolean): ActionsRo
 
 interface CheckReadInput {
   owner: string; name: string; oid: string; number: number;
-  allChecks?: true; checkNames?: readonly string[]; draftCheckNames?: readonly string[]; jobLookup?: true;
+  allChecks?: true; checkNames?: readonly string[]; draftCheckNames?: readonly string[]; recoveryCheckNames?: readonly string[]; jobLookup?: true;
   read: (args: readonly string[], jobLookup: boolean) => Promise<string>;
 }
 
@@ -125,6 +125,7 @@ interface CheckReadResult {
   requiredPending: boolean;
   repairPending?: boolean;
   draftChecks?: readonly DraftCheck[];
+  recoveryChecks?: CodeHostCiObservation['recoveryChecks'];
   rerun?: { selected: readonly ActionsRollupCheck[]; history: readonly ActionsRollupCheck[] };
   lookups?: ReadonlyMap<string, ActionsCheckLookup>;
 }
@@ -145,6 +146,14 @@ function draftChecks(names: readonly string[], checks: readonly ActionsRollupChe
       : outcomes.some(value => value !== 'success') ? 'pending' : 'success';
     // Values have already been validated against the provider outcome allowlists.
     return { name, state, outcomes: outcomes as DraftCheck['outcomes'] };
+  });
+}
+
+function recoveryChecks(names: readonly string[], checks: readonly ActionsRollupCheck[]): NonNullable<CodeHostCiObservation['recoveryChecks']> {
+  const selected = checks.filter(check => check.required || names.includes(check.name));
+  return (['check_run', 'legacy_status'] as const).flatMap(kind => {
+    const typed = selected.filter(check => check.kind === kind);
+    return draftChecks([...new Set(typed.map(check => check.name))], typed).map(row => ({ ...row, kind }));
   });
 }
 
@@ -195,7 +204,8 @@ async function readPages(input: CheckReadInput, jobLookup: boolean): Promise<Che
     if (commit['oid'] !== input.oid) throw new Error('ci_head_changed');
     if (commit['statusCheckRollup'] === null && page === 0) return { failures: [], requiredPending: false,
       ...(input.allChecks ? { repairPending: repairPending([]), rerun: { selected: [], history: [] } } : {}),
-      ...(input.draftCheckNames ? { draftChecks: draftChecks(input.draftCheckNames, []) } : {}) };
+      ...(input.draftCheckNames ? { draftChecks: draftChecks(input.draftCheckNames, []) } : {}),
+      ...(input.recoveryCheckNames ? { recoveryChecks: [] } : {}) };
     const contexts = object(object(commit['statusCheckRollup'])['contexts']);
     const total = contexts['totalCount'];
     if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0 || total > maxPages * 100 ||
@@ -208,7 +218,7 @@ async function readPages(input: CheckReadInput, jobLookup: boolean): Promise<Che
       if (seen.has(check.id)) throw new Error('ci_page_changed');
       seen.add(check.id);
       if (included(check)) history.push(check);
-      if (check.incompleteGrouping !== undefined && (included(check) || input.draftCheckNames?.includes(check.name))) {
+      if (check.incompleteGrouping !== undefined && (included(check) || input.draftCheckNames?.includes(check.name) || input.recoveryCheckNames?.includes(check.name))) {
         const known = uncertainScopes.get(check.incompleteGrouping);
         if (known !== undefined && known !== check.key) throw new Error('ci_rerun_ambiguous');
         uncertainScopes.set(check.incompleteGrouping, check.key);
@@ -234,6 +244,7 @@ async function readPages(input: CheckReadInput, jobLookup: boolean): Promise<Che
         ...(input.allChecks ? { rerun: { selected: [...effective.values()].filter(included), history } } : {}),
         ...(input.draftCheckNames ? { draftChecks: draftChecks(input.draftCheckNames, [...effective.values()]) } : {}),
         ...(lookups.size > 0 ? { lookups } : {}),
+        ...(input.recoveryCheckNames ? { recoveryChecks: recoveryChecks(input.recoveryCheckNames, [...effective.values()]) } : {}),
         ...(input.allChecks ? { repairPending: repairPending([...effective.values()]) } : {}),
         requiredPending: [...effective.values()].some(check => check.required && isPending(check))
       };

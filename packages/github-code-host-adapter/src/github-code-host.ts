@@ -121,7 +121,7 @@ class GitHubCodeHostAdapter implements CodeHostPort {
     return this.readWithDeadline(input, input.deadlineMs);
   }
 
-  async observeCi(input: ReadCodeHostPullRequestInput & { readonly deadlineMs: number; readonly allChecks?: true; readonly checkNames?: readonly string[]; readonly draftCheckNames?: readonly string[] }): Promise<CodeHostCiObservation> {
+  async observeCi(input: ReadCodeHostPullRequestInput & { readonly deadlineMs: number; readonly allChecks?: true; readonly checkNames?: readonly string[]; readonly draftCheckNames?: readonly string[]; readonly recoveryCheckNames?: readonly string[] }): Promise<CodeHostCiObservation> {
     const repo = repositorySlug(input.target);
     if (input.target.provider !== 'github' || !/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/iu.test(repo) ||
         !Number.isSafeInteger(input.number) || input.number <= 0) {
@@ -141,6 +141,7 @@ class GitHubCodeHostAdapter implements CodeHostPort {
       ...(input.allChecks ? { allChecks: input.allChecks, jobLookup: true } : {}),
       ...(input.checkNames ? { checkNames: input.checkNames } : {}),
       ...(input.draftCheckNames ? { draftCheckNames: input.draftCheckNames } : {}),
+      ...(input.recoveryCheckNames ? { recoveryCheckNames: input.recoveryCheckNames } : {}),
       read: (args, jobLookup) => this.runGh(args, input.credential.token, { provider: 'github', repository: repo, number: input.number },
         input.deadlineMs, jobLookup ? 'graphql_validation' : undefined)
     }).catch(() => null);
@@ -155,7 +156,7 @@ class GitHubCodeHostAdapter implements CodeHostPort {
     const unchanged = last.state === 'open' && first.headSha === last.headSha && first.branch === last.branch &&
       first.headRepository === last.headRepository && first.baseBranch === last.baseBranch && first.draft === last.draft;
     if (!unchanged || Date.now() >= input.deadlineMs || checks === null) return { facts: last, failures: null };
-    const { failures, requiredPending, repairPending, lookups, draftChecks } = checks;
+    const { failures, requiredPending, repairPending, lookups, draftChecks, recoveryChecks } = checks;
     const token = input.credential.token;
     const head = first.headSha;
     const safeRepo = !repo.split('/').some(part => part === '.' || part === '..') && !last.conflictingTargetSha;
@@ -167,7 +168,7 @@ class GitHubCodeHostAdapter implements CodeHostPort {
       read: (args, remaining, jobLog) => this.execute(args, token, remaining, jobLog ? 'actions_job_log' : undefined)
     });
     return { facts: last, failures, requiredPending, ...(repairPending !== undefined ? { repairPending } : {}),
-      ...(draftChecks ? { draftChecks } : {}),
+      ...(draftChecks ? { draftChecks } : {}), ...(recoveryChecks ? { recoveryChecks } : {}),
       ...(lookups && safeRepo ? { collectJobDiagnostics: (deadlineMs: number) => collect(failures, lookups, deadlineMs) } : {}),
       ...(checks.rerun && safeRepo ? { rerun: githubCiRerun({ ...checks.rerun, repo, head, collect,
         stillOpen: async deadline => {

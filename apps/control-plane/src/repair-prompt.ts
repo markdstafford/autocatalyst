@@ -173,7 +173,8 @@ export function renderRepairPrompt(input: Pick<RunRoleWorkInput, 'role' | 'revie
   const requiredIds = (input.reviewContext?.requiredDispositions ?? []).map(item => item.feedbackId);
   const { evidence, promptEvidence, launchId: _launchId, diff, lastFailure, ...candidate } = input.repair;
   const { cause, pr } = evidence;
-  const ci = cause.kind === 'ci_failure' ? cause : undefined;
+  const ci = lastFailure?.ciFailure ? { kind: 'ci_failure' as const, checks: lastFailure.ciFailure, rerun: undefined, diagnostics: undefined }
+    : cause.kind === 'ci_failure' ? cause : undefined;
   // Keep the bounded check list ahead of the optional candidate diff in the existing brief.
   const scope = cause.kind === 'local' && cause.handoff.trigger === 'verification_failed'
     ? { kind: cause.kind, trigger: cause.handoff.trigger, candidateSha: cause.handoff.candidateSha }
@@ -185,7 +186,9 @@ export function renderRepairPrompt(input: Pick<RunRoleWorkInput, 'role' | 'revie
         : earlier ? { ...check, firstAttempt: { conclusion: earlier.original.conclusion }, successor: earlier.successor } : check;
     }) } : cause;
   const brief = { evidence: { cause: scope, pr }, ...candidate,
-    ...(lastFailure ? { lastFailure: { reason: lastFailure.reason, lastReason: lastFailure.lastReason } } : {}) };
+    ...(lastFailure ? { lastFailure: { reason: lastFailure.reason, lastReason: lastFailure.lastReason,
+      ...(lastFailure.reviewFindings ? { blockingReviewFindings: lastFailure.reviewFindings } : {}),
+      ...(lastFailure.guidance ? { operatorGuidance: lastFailure.guidance } : {}) } } : {}) };
   const localLogs = renderLocalLogs(promptEvidence);
   const checkFailure = ci || (cause.kind === 'local' && cause.handoff.trigger === 'verification_failed') || localLogs;
   return [

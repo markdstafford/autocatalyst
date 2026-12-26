@@ -888,3 +888,18 @@ Use the established initial tags as examples:
   repair accounting across rerun claim and admission recovery, gate changes, and draft pre-edit
   validation. In the draft timeout cases the fixture restarts after queueing so the real lane
   claim and pre-edit inspection run against the saved proof.
+
+### Repair recovery (#284)
+
+- `packages/core/src/repair-recovery-record.ts` validates versioned decisions and rechecks;
+  `repair-recovery.ts` projects safe step evidence. `orchestrator.ts` pins each edit's failure basis, validates the operator reply,
+  and routes local verification, replacement review, or provider-only observation.
+- `packages/persistence/src/repair-lane-repository.ts`: closes and opens occurrences with
+  lane/PR changes; guided admission debits one ordinal under the same SQLite guards.
+- `packages/core/src/ci-repair-rerun.ts` reads a single PR/head history across review gates
+  and recovery waits. `pr-lifecycle.ts` routes both background and targeted observations
+  through recovery before ordinary gate logic.
+- `apps/web/src/runs/use-run-detail.ts` owns occurrence-scoped replies. `run-detail-pane.tsx`
+  shows the recovery decision or CI wait and links to existing verification evidence.
+- Deterministic tests: `apps/control-plane/src/publication-git.spec.ts` shared-repair recovery
+  cases, `packages/core/src/ci-repair-rerun.spec.ts`, and `apps/web/src/runs/run-detail-pane.spec.tsx`.

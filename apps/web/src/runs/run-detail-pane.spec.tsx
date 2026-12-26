@@ -204,3 +204,42 @@ it('requires explicit reviewed-head confirmation and keeps finding reasons after
   expect((reason as HTMLTextAreaElement).value).toBe('Reason for accepting');
   expect((submit as HTMLButtonElement).disabled).toBe(true);
 });
+
+it('keeps recovery guidance on refusal and submits Verify for the displayed occurrence', async () => {
+  const user = userEvent.setup();
+  const { scripted } = renderPane({ ...makeRun({ id: 'run-1' }), currentStep: 'implementation.awaiting_input' });
+  const step = attempt('implementation.awaiting_input', 3, 3, null);
+  const candidateSha = 'a'.repeat(40);
+  scripted.setSteps([{ ...step, repairRecovery: { phase: 'decision', reason: 'ci_recheck_unresolved',
+    pauseStepId: step.id, candidateSha, headSha: candidateSha, targetSha: 'b'.repeat(40),
+    actions: ['verify_current_branch', 'guidance', 'cancel'], rerunSpent: true, attempt: 1,
+    guidanceBasis: { kind: 'ci', stepId: 'failed-ci', candidateSha, checks: [{ name: 'Tests', output: 'Check failed' }] }
+  } }]);
+  scripted.setReplyError(new ControlPlaneClientError(409, { error: {
+    code: 'conflict', message: 'The target branch could not be checked.', details: { code: 'target_unavailable' }
+  } }));
+  const verify = await screen.findByRole('button', { name: 'Check CI again' });
+  expect(screen.getByText('Earlier completed failure available for repair')).toBeDefined();
+  expect(screen.getByText(/No automatic rerun remains/)).toBeDefined();
+  const guidance = screen.getByRole('textbox', { name: 'Repair guidance' });
+  await user.type(guidance, 'Keep this text');
+  await user.click(verify);
+  expect((await screen.findByRole('alert')).textContent).toContain('The target branch could not be checked.');
+  expect((guidance as HTMLTextAreaElement).value).toBe('Keep this text');
+  expect(scripted.replyCalls).toEqual([{ kind: 'verify_current_branch', pauseStepId: step.id }]);
+  expect(screen.queryByRole('button', { name: /approve|accept reviewed/i })).toBeNull();
+  await user.click(screen.getByRole('button', { name: 'Send to repair' }));
+  expect(scripted.replyCalls.at(-1)).toEqual({ kind: 'guidance', pauseStepId: step.id, body: 'Keep this text' });
+});
+
+it('renders a reloaded provider wait without reply shortcuts', async () => {
+  const { scripted } = renderPane({ ...makeRun({ id: 'run-1', waitingOn: 'system' }), currentStep: 'implementation.awaiting_input' });
+  const step = attempt('implementation.awaiting_input', 3, 3, null);
+  scripted.setSteps([{ ...step, repairRecovery: { phase: 'ci_check_pending', reason: 'repair_no_change',
+    pauseStepId: step.id, candidateSha: 'a'.repeat(40), headSha: 'a'.repeat(40), targetSha: 'b'.repeat(40),
+    actions: ['cancel'], deadlineAt: '2026-12-26T15:30:00.000Z', rerunSpent: true
+  } }]);
+  expect(await screen.findByText('Waiting for CI')).toBeDefined();
+  expect(screen.getByText('2026-12-26T15:30:00.000Z')).toBeDefined();
+  expect(screen.queryByRole('button', { name: /verify|check CI again|send to repair|approve/i })).toBeNull();
+});

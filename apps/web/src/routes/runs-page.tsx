@@ -128,7 +128,7 @@ export function RunsPage(): ReactNode {
     return () => setDetailActionState({});
   }, [setDetailActionState, selectedRun, implementationDecision]);
   const actions = useRunActions({
-    client, list: state, selectedRun, selectedSteps: detail.actionSteps, startRunOpen, candidateBusy: detail.candidateBusy === true,
+    client, list: state, selectedRun, selectedSteps: detail.actionSteps, startRunOpen, candidateBusy: detail.candidateBusy === true || detail.guidanceBusy === true,
     revealPane: revealDetailPane, refreshDetail: detail.reloadSpec,
     fallbackFocus: () => mainRef.current?.querySelector<HTMLElement>('[data-run-id][aria-selected="true"]') ?? mainRef.current
   });

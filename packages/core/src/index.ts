@@ -422,3 +422,5 @@ export * from './repair-lane.js';
 
 export { ExactCandidateDecisionConflictError, type ExactCandidateCas } from './domain-repositories.js';
 export { ciRerunBinding, ciRerunRecords } from './ci-repair-rerun.js';
+
+export { readRepairRecovery } from './repair-recovery.js';
