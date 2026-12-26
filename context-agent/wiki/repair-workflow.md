@@ -122,6 +122,10 @@
   wait; a moved target uses the local integrate / verify / review / publish path. Pending CI and
   ordinary review gates share PR/head rerun history. Terminal PR observations fence the current
   wait, including when repair admission is disabled.
+- A tree-equal commit at a different SHA still needs a host recheck. If it times out without
+  changing the candidate or bindings, the new decision carries the earlier CI binding, failed
+  checks, diagnostics, and rerun status. The timeout stays the latest evidence and the next
+  Verify still uses the host.
 - Query the scoped steps/log endpoints for evidence; private checkpoints and rerun claims are
   not browser data. Use the shared repair scenarios in `publication-git.spec.ts` and the
   `ci-repair-rerun.spec.ts` journal tests for deterministic checks.

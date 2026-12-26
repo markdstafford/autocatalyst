@@ -4105,20 +4105,28 @@ export class DefaultOrchestrator implements Orchestrator {
     }
     const returnStep = lane?.returnStep ?? recheck?.returnStep ?? (placement === 'pr_finalization' ? 'pr.finalize' : 'implementation.testing_guide');
     if (!(await this.#requireWorkflow({ kind: 'existing_run', run })).steps.includes(returnStep)) return;
-    const rerun = basis?.kind === 'ci' && pr && latestCiReruns(history).get(ciRerunKey({ pullRequestId: pr.id, headSha: pr.headSha }));
+    let ciEvidence: Pick<RepairRecoveryRecord, 'ci' | 'ciFailure' | 'checks' | 'rerunSpent'> = {};
+    if (basis?.kind === 'ci') {
+      if (reason === 'repair_no_change' && lane?.evidence.cause.kind === 'ci_failure') {
+        const cause = lane.evidence.cause;
+        const ciFailure = lane.lastFailure?.ciFailure ?? cause.checks;
+        const rerun = pr && latestCiReruns(history).get(ciRerunKey({ pullRequestId: pr.id, headSha: pr.headSha }));
+        ciEvidence = { ci: basis, ciFailure, rerunSpent: !rerun || !isLiveRerun(rerun) || !!(rerun.request || rerun.successor),
+          checks: ciFailure.map(check => {
+            const diagnostic = cause.diagnostics?.find(row => row.checkId === check.id);
+            return { name: check.name.slice(0, 250), ...(diagnostic?.status === 'available'
+              ? { output: diagnostic.text.slice(0, 8192) } : {}) };
+          }) };
+      } else if (recheck?.ciFailure) {
+        // Keep the evidence that supplied the retained basis, not the timeout's result.
+        ciEvidence = { ci: basis, ciFailure: recheck.ciFailure, checks: recheck.checks, rerunSpent: recheck.rerunSpent };
+      }
+    }
     const pause: RepairRecoveryRecord = {
       version: 1, phase: 'decision', runId: run.id, originStepId: step.id, reason: reason as RepairRecoveryRecord['reason'],
       candidateSha, targetSha, declarationDigest, repository, branch, base, placement, returnStep,
       workspaceBinding: buildPauseBinding(binding.project.id, workspace),
-      ...(pr ? { pr } : {}), ...(basis ? { basis } : {}), ...(reason === 'repair_no_change' && basis?.kind === 'ci' ? { ci: basis,
-        rerunSpent: !rerun || !isLiveRerun(rerun) || !!(rerun.request || rerun.successor) } : {}),
-      ...(reason === 'repair_no_change' && basis?.kind === 'ci' && lane?.evidence.cause.kind === 'ci_failure'
-        ? { ciFailure: lane.lastFailure?.ciFailure ?? lane.evidence.cause.checks,
-          checks: (lane.lastFailure?.ciFailure ?? lane.evidence.cause.checks).map(check => {
-          const diagnostic = lane.evidence.cause.kind === 'ci_failure' && lane.evidence.cause.diagnostics?.find(row => row.checkId === check.id);
-          return { name: check.name.slice(0, 250), ...(diagnostic && diagnostic.status === 'available'
-            ? { output: diagnostic.text.slice(0, 8192) } : {}) };
-        }) } : {}),
+      ...(pr ? { pr } : {}), ...(basis ? { basis } : {}), ...ciEvidence,
       ...(lane ? { lane: { id: lane.laneId, ordinal: lane.ordinal, cap: lane.cap } } : {}),
       ...(edit || recheck?.editStepId ? { editStepId: edit?.id ?? recheck?.editStepId } : {}),
       ...(verified.lastCheck?.reviewRequired || recheck?.reviewRequired ? { reviewRequired: true } : {}),

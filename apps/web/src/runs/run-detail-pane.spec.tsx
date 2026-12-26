@@ -232,6 +232,23 @@ it('keeps recovery guidance on refusal and submits Verify for the displayed occu
   expect(scripted.replyCalls.at(-1)).toEqual({ kind: 'guidance', pauseStepId: step.id, body: 'Keep this text' });
 });
 
+it('offers a host recheck when a timeout retains earlier CI evidence', async () => {
+  const { scripted } = renderPane({ ...makeRun({ id: 'run-1' }), currentStep: 'implementation.awaiting_input' });
+  const step = attempt('implementation.awaiting_input', 3, 3, null);
+  const candidateSha = 'a'.repeat(40);
+  scripted.setSteps([{ ...step, repairRecovery: { phase: 'decision', reason: 'verification_timeout',
+    pauseStepId: step.id, candidateSha, headSha: candidateSha, targetSha: 'b'.repeat(40),
+    actions: ['verify_current_branch', 'guidance', 'cancel'], rerunSpent: true,
+    evidence: { kind: 'host', stepId: 'recheck', candidateSha },
+    guidanceBasis: { kind: 'ci', stepId: 'failed-ci', candidateSha, checks: [{ name: 'Tests' }] }
+  } }]);
+  expect(await screen.findByRole('button', { name: 'Verify current branch' })).toBeDefined();
+  expect(screen.queryByRole('button', { name: 'Check CI again' })).toBeNull();
+  expect(screen.queryByText(/No automatic rerun remains/)).toBeNull();
+  expect(screen.getByText('Earlier completed failure available for repair')).toBeDefined();
+  expect(screen.getByRole('button', { name: 'Send to repair' })).toBeDefined();
+});
+
 it('renders a reloaded provider wait without reply shortcuts', async () => {
   const { scripted } = renderPane({ ...makeRun({ id: 'run-1', waitingOn: 'system' }), currentStep: 'implementation.awaiting_input' });
   const step = attempt('implementation.awaiting_input', 3, 3, null);

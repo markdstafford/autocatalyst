@@ -23,7 +23,7 @@ export function guidanceBlocker(pause: RepairRecoveryRecord) {
   if (pause.reason === 'review_blocked') return pause.lane ? undefined : 'review_changes_required';
   if (!pause.basis || (!pause.lane && (pause.basis.kind !== 'host' ||
       pause.pr && pause.returnStep !== 'pr.finalize')) ||
-      pause.basis.kind === 'ci' && pause.basis.targetSha !== pause.targetSha) return 'repair_not_eligible';
+      pause.basis.kind === 'ci' && (!pause.ci || !pause.ciFailure || pause.basis.targetSha !== pause.targetSha)) return 'repair_not_eligible';
   return undefined;
 }
 

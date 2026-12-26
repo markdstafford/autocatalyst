@@ -436,6 +436,7 @@ function RepairRecoveryPanel({ pause, detail, canReply, disabled }: {
   }
   const pending = pause.phase === 'ci_check_pending';
   const ci = pause.rerunSpent !== undefined;
+  const checkCiAgain = ci && pause.reason !== 'verification_timeout' && pause.candidateSha === pause.headSha;
   const canGuide = canReply && pause.actions.includes('guidance') && detail.answerGuidance;
   const canVerify = canReply && pause.actions.includes('verify_current_branch') && detail.verifyCurrentBranch;
   return <section aria-label="Repair recovery" className="mt-2 space-y-2 text-sm">
@@ -463,10 +464,9 @@ function RepairRecoveryPanel({ pause, detail, canReply, disabled }: {
     {error ? <p role="alert" className="text-red">{error}</p> : null}
     {canVerify || canGuide ? <fieldset disabled={disabled || busy || detail.guidanceBusy} className="space-y-2">
       {canVerify ? <div className="space-y-1">
-        <Button type="button" onClick={() => void submit('verify_current_branch')}>{ci && pause.candidateSha === pause.headSha
-          ? 'Check CI again' : 'Verify current branch'}</Button>
+        <Button type="button" onClick={() => void submit('verify_current_branch')}>{checkCiAgain ? 'Check CI again' : 'Verify current branch'}</Button>
         {ci ? <p>If the target branch has moved, Autocatalyst integrates it and verifies the updated branch before updating this pull request.</p> : null}
-        {ci && pause.rerunSpent && pause.candidateSha === pause.headSha ? <p>No automatic rerun remains for this commit. If nothing has changed, checking again will show the same failure unless someone reruns the job on the code host.</p> : null}
+        {checkCiAgain && pause.rerunSpent ? <p>No automatic rerun remains for this commit. If nothing has changed, checking again will show the same failure unless someone reruns the job on the code host.</p> : null}
       </div> : null}
       {canGuide ? <form className="space-y-2" onSubmit={event => { event.preventDefault(); if (guidance.trim()) void submit('guidance'); }}>
         <Textarea aria-label="Repair guidance" rows={2} value={guidance} onChange={event => setGuidance(event.target.value)} />
