@@ -1,3 +1,6 @@
+import { redactReviewedEvidence } from './reviewed-handoff.js';
+import { guidanceBlocker, hostFailureBasis, readRepairRecheck, readRepairRecovery, recoveryBasisSchema,
+  sameVerificationBinding, type RecoveryBasis, type RepairRecoveryRecord } from './repair-recovery.js';
 import { requiredCheckEvidenceSchema } from '@autocatalyst/api-contract';
 import type { CiJobDiagnostic } from './ci-job-diagnostics.js';
 import type { CiRepairAvailability } from './repair-lane.js';
@@ -114,7 +117,7 @@ import { handlePullRequestOpen, matchesPublication } from './pr-open-handler.js'
 import { admitVerification, declarationPinSchema, pendingVerificationExecution, pinDeclaration, priorOccurrence, recordVerificationExecution, verificationExecutorMatches, phaseAttempt, isNativeRecheckReason, interruptedPhases, verificationPhaseResults, repairHandoff, repairLastCheck, verificationCheckpoint, verificationRecovery, verificationRecoverySchema, verificationReference,
   verificationSatisfied, verificationSlot, unstartedPhases, type VerificationCheckpoint, type VerificationExecutionPort,
   type VerificationRepairHandoff, type RepairLastCheck } from './run-verification.js';
-import { fullGitSha, initialPullRequestBase, publicationAttestation, publicationAttestationSchema, publicationEpoch, resolveIntegrationBinding, resolvePublicationBinding, resolvePublicationProject, type PublicationGitPort } from './pr-publication.js';
+import { fullGitSha, initialPullRequestBase, publicationAttestation, publicationAttestationSchema, publicationEpoch, resolveIntegrationBinding, resolvePublicationBinding, resolvePublicationProject, type PublicationGitPort, type PublicationWorkspace } from './pr-publication.js';
 import { buildCumulativeImplementationSummary, buildImplementationSummaryRoundInputs, hasFreshBuildIntent,
   normalBuildHistory, publicBuildCheckpoint, readBuildHandoffOccurrence, readStoredBuildSummary } from './implementation-summary.js';
 import {
@@ -200,6 +203,7 @@ export interface RunWorkInput {
   readonly testingGuideCorrection?: string;
   readonly repairReapproval?: string;
   readonly publicationReview?: import('./pr-finalize.js').PublicationReviewSnapshot;
+  readonly recoveryReviewStep?: 'implementation.verify';
   readonly exactCandidateSummary?: import('./implementation-summary.js').CumulativeImplementationSummary;
 }
 
@@ -829,6 +833,9 @@ export class DefaultOrchestrator implements Orchestrator {
     return this.#withRunMutation(input, async (_apply, admit) => {
       const run = await this.#requireOperatorRun(input);
       await this.#requireNoDocsOperation(input);
+      if (readRepairRecovery(await this.#openRunStep(run))) {
+        return this.#recoveryConflict('repair_recovery_required', 'Resolve or cancel the repair recovery decision before setting the step.');
+      }
       if (run.currentStep === 'docs.human_review') {
         if (input.step !== 'implementation.human_review') throw this.#docsConflict('stale_docs_review');
         try {
@@ -1027,6 +1034,10 @@ export class DefaultOrchestrator implements Orchestrator {
     const finalizerReturn = draftPr?.publicationStage === 'draft' && fromStep === 'pr.finalize' &&
       input.directive === 'revise' && !input.refreshPublication;
     const lanes = this.#pullRequestOpenDependencies?.repairLane;
+    if (fromStep === 'implementation.awaiting_input' && input.directive !== 'cancel' &&
+        readRepairRecovery(await this.#openRunStep(existing))) {
+      return this.#recoveryConflict('repair_recovery_required', 'Use a reply to the current repair recovery decision.');
+    }
     if (lanes) {
       const active = await lanes.store.active(existing.id);
       const editClaim = input[repairEditClaim];
@@ -1044,6 +1055,8 @@ export class DefaultOrchestrator implements Orchestrator {
         if (input.directive === 'cancel') {
           const possiblyWriting = active.state === 'claimed' || occurrence.step === 'repair';
           const moved = await this.#moveLane(existing, { attempt: active, state: 'superseded', nextStep: 'canceled',
+            ...(readRepairRecovery(occurrence)?.phase === 'ci_check_pending'
+              ? { expectedRecovery: occurrence, checkpoint: closeCiReruns(occurrence.checkpointResult, 'run_ended') } : {}),
             ...(possiblyWriting ? { hold: true } : {}) }, 'cancel');
           this.#signalCommittedCancellation(input);
           if (possiblyWriting) this.#scheduleLaneDrain(existing);
@@ -1077,7 +1090,12 @@ export class DefaultOrchestrator implements Orchestrator {
         }
         return this.#settleLane(existing, occurrence, editClaim ?? active, input);
       }
-      if (canAdmitLocalRepair && occurrence && input.expectedStepId === occurrence.id && !repairOccurrence(occurrence)) {
+      if (canAdmitLocalRepair && occurrence && occurrence.id === input.expectedStepId) {
+        const recovery = await this.#settleVerificationRecovery(existing, occurrence, input);
+        if (recovery) return recovery;
+      }
+      if (canAdmitLocalRepair && occurrence && input.expectedStepId === occurrence.id && !repairOccurrence(occurrence) &&
+          !readRepairRecheck({ ...occurrence, checkpointResult: input.checkpointResult ?? occurrence.checkpointResult })) {
         const handoff = repairHandoff({ ...occurrence, endedAt: this.#repairClock(), checkpointResult: input.checkpointResult ?? null });
         if (handoff && (handoff.trigger === 'verification_failed' || handoff.cleanup === 'restored')) {
           const continuation = repairReturn(handoff);
@@ -2087,6 +2105,7 @@ export class DefaultOrchestrator implements Orchestrator {
 
     const prDeps = this.#pullRequestOpenDependencies;
     const publication = run.currentStep === 'pr.finalize' ? prDeps?.publicationGit : undefined;
+    const replacementReview = readRepairRecheck(source.runStep);
     const exactFinalize = run.currentStep === 'pr.finalize' ? exactCandidate(source.runStep, run) : undefined;
     let verifiedForPublication: string | undefined;
     let integrated: { workspace: Awaited<ReturnType<typeof resolvePublicationBinding>>['workspace']; sourceSha: string; targetSha: string; headSha: string } | undefined;
@@ -2122,7 +2141,8 @@ export class DefaultOrchestrator implements Orchestrator {
         const binding = docsPublicationSchema.safeParse(gate?.checkpointResult);
         const refresh = (current?.checkpointResult as { kind?: string; docsPublication?: unknown } | null);
         const carried = docsPublicationSchema.safeParse(refresh?.kind === 'docs_publication_refresh'
-          ? refresh.docsPublication : current?.checkpointResult);
+          ? refresh.docsPublication : replacementReview ? candidateFields(current?.checkpointResult)['docsPublication'] ??
+            verificationCheckpoint(priorOccurrence(history, current!))?.publicationInput : current?.checkpointResult);
         const previousPublication = this.#verification
           ? previous.find(row => !verificationSlot(row.step)) : previous[0];
         if (!publication || !binding.success || !carried.success ||
@@ -2147,7 +2167,8 @@ export class DefaultOrchestrator implements Orchestrator {
       } catch {
         return publicationStop('pr_target_verification_failed', { safeReason: 'binding_unavailable' });
       }
-      const workspace = claimed?.evidence.pr ? { ...binding.workspace, base: claimed.evidence.pr.base } : binding.workspace;
+      const reviewPr = claimed?.evidence.pr ?? replacementReview?.pr;
+      const workspace = reviewPr ? { ...binding.workspace, base: reviewPr.base } : binding.workspace;
       const evidence = { branch: workspace.branch, repository: workspace.repository };
       const refresh = current.checkpointResult as { kind?: string; refreshSourceSha?: string } | null;
       const docsRefresh = refresh?.kind === 'docs_publication_refresh';
@@ -2164,8 +2185,13 @@ export class DefaultOrchestrator implements Orchestrator {
             verified.base !== workspace.base || verified.branch !== workspace.branch || !verified.sourceSha || !verified.targetSha || !verified.candidateSha ||
             (claimed && (verificationReference(current) !== prior.id || laneReceipt?.laneId !== claimed.laneId ||
               laneReceipt.attempt !== claimed.ordinal || laneReceipt.position !== 'verify' || verified.candidateSha !== claimed.candidateSha))) {
+          if (replacementReview) return publicationStop('pr_publication_candidate_changed', { safeReason: 'attestation_missing' });
           return apply({ ...input, expectedStepId: current.id, origin: 'system', directive: 'revise', refreshPublication: true,
             ...(current.checkpointResult !== null ? { destinationCheckpointResult: current.checkpointResult } : {}) });
+        }
+        if (replacementReview && (await publication.readTarget(workspace) !== verified.targetSha ||
+            !await this.#recoveryPrCurrent(run, replacementReview, workspace))) {
+          return publicationStop('pr_target_verification_failed', { safeReason: 'candidate_changed' });
         }
         if (claimed && await publication.readTarget(workspace) !== verified.targetSha) {
           return apply({ ...input, expectedStepId: current.id, origin: 'system', directive: 'revise', refreshPublication: true });
@@ -2222,7 +2248,7 @@ export class DefaultOrchestrator implements Orchestrator {
         ...(treeSha ? { treeSha } : {})
       } } : {})
     };
-    const repairReapproval = claimed && run.currentStep === 'pr.finalize' ?
+    const repairReapproval = claimed && !replacementReview && run.currentStep === 'pr.finalize' ?
       [...await this.#runSteps?.listByRun(run.id) ?? []].sort((a, b) => b.occurrence.index - a.occurrence.index).find(row => row.step === 'implementation.human_review' &&
         repairOccurrence(row)?.laneId === claimed.laneId &&
         (row.checkpointResult as { repairReapproval?: string } | null)?.repairReapproval === row.id)?.id : undefined;
@@ -2286,7 +2312,9 @@ export class DefaultOrchestrator implements Orchestrator {
           });
         }
         const parsed = finalized.value;
-        const invalidateCandidate = () => exactFinalize
+        const invalidateCandidate = () => replacementReview
+          ? publicationStop('pr_target_verification_failed', { safeReason: 'candidate_changed' })
+          : exactFinalize
           ? apply({ ...input, directive: 'fail', origin: 'system', reason: 'candidate_changed',
             checkpointResult: { kind: 'exact_candidate_stop', code: 'candidate_changed' } })
           : apply({
@@ -2307,6 +2335,19 @@ export class DefaultOrchestrator implements Orchestrator {
         }
 
         if (parsed.directive === 'revise') {
+          if (replacementReview && source.runStep && integrated && verifiedForPublication) {
+            const findings = parsed.findings.filter(item => item.severity !== 'info')
+              .map(item => redactReviewedEvidence(item.summary).slice(0, 4096)).slice(0, 50);
+            if (findings.length === 0) return publicationStop('repair_review_required', { safeReason: 'attestation_missing' });
+            const { basis: _basis, ci: _ci, checks: _checks, consumed: _consumed, ...prior } = replacementReview;
+            const pause: RepairRecoveryRecord = { ...prior, phase: 'decision', reason: 'review_blocked',
+              originStepId: source.runStep.id, candidateSha: integrated.headSha, targetSha: integrated.targetSha,
+              verificationStepId: verifiedForPublication, reviewRequired: true, findings };
+            const moved = await this.#openRepairRecovery(run, source.runStep, pause, claimed,
+              buildPullRequestFinalizeCheckpoint(parsed, this.#clock !== undefined ? { clock: this.#clock } : {}));
+            if (!moved) throw new StaleDispatchError();
+            return moved;
+          }
           const finalReviewFeedbackIds: string[] = [];
           if (this.#feedbackLifecycleDependencies !== undefined) {
             const feedbackInputs = feedbackInputsFromPullRequestFinalizeFindings(
@@ -2355,7 +2396,7 @@ export class DefaultOrchestrator implements Orchestrator {
           }
         }
         const isSpecBearingWorkflow = run.workKind === 'feature' || run.workKind === 'enhancement';
-        if ((!claimed?.evidence.pr || claimed.evidence.pr.draft) && isSpecBearingWorkflow && this.#specFreezeDependencies !== undefined) {
+        if ((!(claimed?.evidence.pr ?? replacementReview?.pr) || (claimed?.evidence.pr ?? replacementReview?.pr)?.draft) && isSpecBearingWorkflow && this.#specFreezeDependencies !== undefined) {
           if (this.#resolveWorkspaceContext === undefined) {
             this.#logger?.warn('Spec freeze configured without workspace context resolver.', { runId: input.runId });
             return apply({
@@ -2780,6 +2821,7 @@ export class DefaultOrchestrator implements Orchestrator {
     const lastStopped = previous?.step === 'failed' ? priorOccurrence(history, previous) : undefined;
     const exact = exactCandidate(step, run);
     const existing = verificationCheckpoint(step);
+    const recheck = readRepairRecheck(step) ?? (!slot.integrate ? readRepairRecheck(previous) : undefined);
     const recovery = verificationRecoverySchema.safeParse(existing?.recovery ?? (step.checkpointResult as { recovery?: unknown } | null)?.recovery ?? step.checkpointResult);
     const position = repairOccurrence(step);
     const lastCheck = lane && repairLastCheck(step.checkpointResult);
@@ -2790,7 +2832,8 @@ export class DefaultOrchestrator implements Orchestrator {
       row.occurrence.index <= lastEdit.occurrence.index && repairOccurrence(row)?.laneId === lane?.laneId &&
       repairOccurrence(row)?.position === 'edit' && repairHostCommits(row.checkpointResult).at(-1)?.sha === lastCheck?.expectedSha);
     const publicationInput = !exact && !lane && slot.placement === 'pr_finalization'
-      ? existing?.publicationInput ?? (slot.integrate ? step.checkpointResult : verificationCheckpoint(previous)?.publicationInput ?? step.checkpointResult)
+      ? existing?.publicationInput ?? (slot.integrate ? (recheck ? checkpointFields(step.checkpointResult)['publicationInput'] : step.checkpointResult)
+        : verificationCheckpoint(previous)?.publicationInput ?? step.checkpointResult)
       : undefined;
     const draftInput = checkpointFields(step.checkpointResult);
     const draftSource = fullGitSha.safeParse(draftInput['draftSource']);
@@ -2802,9 +2845,10 @@ export class DefaultOrchestrator implements Orchestrator {
       ...(exact ? { exactCandidate: exact } : {}),
       ...(position ? { repair: position } : {}),
       ...(lastCheck ? { lastCheck } : {}),
+      ...(recheck ? { repairRecheck: recheck } : {}),
       ...(publicationInput != null ? { publicationInput } : {}),
       ...(draftSource.success ? { draftSource: draftSource.data } : {}),
-      ...(existing?.forceNativeRecheck || draftInput['forceNativeRecheck'] === true ||
+      ...(recheck || existing?.forceNativeRecheck || draftInput['forceNativeRecheck'] === true ||
         slot.integrate && lastStopped && isNativeRecheckReason(verificationCheckpoint(lastStopped)?.activity.reason)
         ? { forceNativeRecheck: true } : {}),
       ...(draftInput['draftEpochReset'] === true ? { draftEpochReset: true } : {}),
@@ -2841,6 +2885,9 @@ export class DefaultOrchestrator implements Orchestrator {
         ...(!stopped && !slot.integrate && upgradeDocs.success ? {
           reopenVerifiedDocs: true,
           destinationCheckpointResult: { ...upgradeDocs.data, verificationStepId: step.id }
+        } : !stopped && recheck && !slot.integrate && slot.placement === 'pr_finalization' ? {
+          destinationCheckpointResult: { ...checkpointFields(publicationInput as JsonValue | undefined),
+            repairRecheck: recheck, verificationStepId: step.id } as JsonValue
         } : !stopped && publicationInput != null ? { destinationCheckpointResult: publicationInput as JsonValue } : {})
       });
     };
@@ -2904,7 +2951,12 @@ export class DefaultOrchestrator implements Orchestrator {
     } catch { return block('verification_workspace_unavailable'); }
     const binding = await this.#verificationBinding(run).catch(() => null);
     if (!binding || binding.project.id !== project.id) return block('verification_binding_unavailable');
-    const workspace = lane?.evidence.pr ? { ...binding.workspace, base: lane.evidence.pr.base } : binding.workspace;
+    const prPin = lane?.evidence.pr ?? recheck?.pr;
+    const workspace = prPin ? { ...binding.workspace, base: prPin.base } : binding.workspace;
+    if (recheck && (recheck.repository !== workspace.repository || recheck.branch !== workspace.branch ||
+        recheck.base !== workspace.base || recheck.workspaceBinding !== buildPauseBinding(project.id, workspace) ||
+        recheck.declarationDigest !== pin.digest ||
+        !await this.#recoveryPrCurrent(run, recheck, workspace))) return block('verification_candidate_changed');
     const checkExactPr = async () => {
       const pinned = lane?.evidence.pr;
       if (!pinned || (!lastCheck && !pinned.draft)) return true;
@@ -3008,7 +3060,8 @@ export class DefaultOrchestrator implements Orchestrator {
         if (returned?.kind === 'docs_pr_return' && fullGitSha.safeParse(returned.head).success) expectedSource = returned.head;
       }
       if (exact) expectedSource = exact.currentSha;
-      if (!exact && !lane && slot.placement === 'pr_finalization') {
+      if (recheck) expectedSource = recheck.consumed!.sourceSha;
+      if (!recheck && !exact && !lane && slot.placement === 'pr_finalization') {
         try { expectedSource = (await expectedForPr()) ?? expectedSource; }
         catch { return block('verification_publication_custody_unavailable'); }
       }
@@ -3030,13 +3083,25 @@ export class DefaultOrchestrator implements Orchestrator {
           ...(lane.ordinal === 1 && lane.evidence.cause.kind === 'local' && lane.evidence.cause.handoff.trigger === 'merge_conflict'
             ? { pinnedTarget: lane.evidence.cause.handoff.targetSha } : {})
         } : {}),
-        async pin(sourceSha, targetSha) {
+        pin: async (sourceSha, targetSha) => {
           if (signal.aborted) return false;
           if (exact) {
             const live = await git.observeExactRefs?.(workspace);
             pinRefusal = !live ? 'publication_unproved' : live.target !== exact.targetSha || targetSha !== exact.targetSha
               ? 'target_changed' : live.source !== exact.remoteSha ? 'remote_head_changed' : undefined;
             if (pinRefusal || sourceSha !== exact.currentSha) return false;
+          }
+          if (recheck) {
+            const baseline = recheck.ci?.targetSha ?? recheck.targetSha;
+            if (sourceSha !== recheck.consumed!.sourceSha || targetSha !== recheck.consumed!.targetSha ||
+                (targetSha !== baseline && await git.isAncestor?.(workspace, baseline, targetSha) !== true)) {
+              pinRefusal = 'target_changed';
+              return false;
+            }
+            if (!await this.#recoveryPrCurrent(run, recheck, workspace)) {
+              pinRefusal = 'remote_head_changed';
+              return false;
+            }
           }
           Object.assign(activity, { sourceSha, targetSha });
           if (exact) {
@@ -3113,6 +3178,7 @@ export class DefaultOrchestrator implements Orchestrator {
         !integration.sourceSha || !integration.targetSha) {
       if (workspaceHeld) return block('verification_workspace_held', true);
       if (exact) return block('candidate_unproved');
+      if (recheck) return block('verification_integration_stale');
       return apply({ ...scope, expectedStepId: step.id, origin: 'system', directive: 'revise',
         checkpointResult: { ...state, activity: { ...activity, outcome: 'blocked', reason: 'verification_integration_stale' } } as JsonValue,
         ...(publicationInput != null ? { destinationCheckpointResult: publicationInput as JsonValue } : {})
@@ -3128,17 +3194,78 @@ export class DefaultOrchestrator implements Orchestrator {
       if (await git.readTarget(workspace) !== targetSha) return block('verification_target_changed');
     }
     if (await git.readCandidate(workspace) !== candidateSha) return block('verification_candidate_changed');
-    if (lane?.evidence.cause.kind === 'ci_failure' && lane.evidence.pr &&
-        await git.sameTree(workspace, lane.evidence.pr.headSha, candidateSha)) {
-      return finish('failed', 'repair_no_change');
+    if (recheck && (targetSha !== recheck.consumed!.targetSha ||
+        await git.readTarget(workspace) !== targetSha)) return block('verification_target_changed');
+    if (lane && !lastCheck && !recheck && await git.readTarget(workspace) === targetSha) {
+      const edit = [...history].reverse().find(row => row.endedAt !== null && row.step === 'repair' &&
+        repairOccurrence(row)?.laneId === lane.laneId && repairOccurrence(row)?.attempt === lane.ordinal);
+      const journal = checkpointFields(edit?.checkpointResult);
+      const basis = recoveryBasisSchema.safeParse(journal['attemptFailureBasis']);
+      if (basis.success && convergenceCheckpointSchema.safeParse(journal['convergence']).data?.outcome === 'converged') {
+        const ref = basis.data;
+        const failed = history.find(row => row.id === ref.stepId);
+        const compatible = ref.kind === 'host'
+          ? hostFailureBasis(failed)?.candidateSha === ref.candidateSha &&
+            !!verificationCheckpoint(failed) && sameVerificationBinding(verificationCheckpoint(failed)!.activity, activity)
+          : !!lane.evidence.pr && ref.candidateSha === lane.evidence.pr.headSha &&
+            this.#ciRecoverySelection(lane.evidence.pr, history, project) === ref.selection &&
+            await this.#recoveryPrCurrent(run, { pr: lane.evidence.pr }, workspace, true);
+        if (compatible && await git.sameTree(workspace, ref.candidateSha, candidateSha) &&
+            await git.readCandidate(workspace) === candidateSha && !await git.workspaceHeld?.(workspace)) {
+          return finish('failed', 'repair_no_change');
+        }
+      }
     }
     if (upgradeInput?.kind === 'docs_verification_upgrade' &&
         (!upgradeDocs.success || candidateSha !== upgradeDocs.data.basis.baseline)) {
       return block('verification_publication_custody_unavailable');
     }
+    const alreadyReviewed = () => history.some(row => {
+      if (row.endedAt === null) return false;
+      const fields = checkpointFields(row.checkpointResult);
+      if (row.step === 'repair' || row.step === 'implementation.build') {
+        const review = convergenceCheckpointSchema.safeParse(row.step === 'repair' ? fields['convergence'] : row.checkpointResult);
+        return review.success && review.data.outcome === 'converged' &&
+          (row.step === 'repair' ? fields['candidateSha'] : review.data.rounds.at(-1)?.implementerCommitSha) === candidateSha;
+      }
+      const receipt = verificationCheckpoint(row);
+      return receipt?.recoveryReview?.findings.length === 0 && receipt.activity.candidateSha === candidateSha &&
+        verificationSatisfied(receipt.activity) && sameVerificationBinding(receipt.activity, activity);
+    });
+    const reviewReplacement = async (outcome: 'passed' | 'skipped', custodyCurrent: () => Promise<boolean>) => {
+      if (!recheck || slot.placement !== 'after_build' ||
+          (candidateSha === recheck.candidateSha && !recheck.reviewRequired && alreadyReviewed())) {
+        return finish(outcome, outcome === 'skipped' ? 'verification_not_declared' : undefined);
+      }
+      // The executor has returned and released its lock. Review only a scoped,
+      // immutable snapshot, and record the exact check receipt before launching the reader.
+      if (await executor?.workspaceHeld?.(workspace.workspaceRepoRoot)) return block('verification_workspace_held', true);
+      const treeSha = await git.readTree?.(workspace, candidateSha);
+      if (!this.#unitOfWork || !treeSha || !await custodyCurrent()) return block('repair_review_required');
+      activity.outcome = outcome;
+      activity.timestamp = this.#repairClock();
+      await recordRunning();
+      const work = await this.#unitOfWork.run({ ...scope, run: { ...run, currentStep: 'pr.finalize' }, signal,
+        toolPolicyMode: 'read_only', recoveryReviewStep: 'implementation.verify',
+        publicationReview: { occurrenceId: step.id, candidateSha, targetSha, treeSha } });
+      if (signal.aborted || !await this.#dispatchSourceMatches(source)) throw new StaleDispatchError();
+      if (!await custodyCurrent()) return block('verification_candidate_changed');
+      const verdict = work.directive === 'advance' && await validatePullRequestFinalizeResult({ runId: run.id, rawResult: work.result });
+      if (!verdict || verdict.status !== 'valid') return block('repair_review_required');
+      if (verdict.value.directive === 'revise') {
+        state.recoveryReview = { findings: verdict.value.findings.filter(item => item.severity !== 'info')
+          .map(item => redactReviewedEvidence(item.summary).slice(0, 4096)).slice(0, 50) };
+        return apply({ ...scope, origin: 'system', expectedStepId: step.id, directive: 'fail', reason: 'repair_review_required',
+          checkpointResult: state as JsonValue });
+      }
+      state.recoveryReview = { findings: [] };
+      return finish(outcome, outcome === 'skipped' ? 'verification_not_declared' : undefined);
+    };
     if (!declaration) {
       activity.executionMode = 'none';
-      return finish('skipped', 'verification_not_declared');
+      return reviewReplacement('skipped', async () => await git.readCandidate(workspace) === candidateSha &&
+        !await git.workspaceHeld?.(workspace) && await git.readTarget(workspace) === targetSha &&
+        (!recheck || await this.#recoveryPrCurrent(run, recheck, workspace)));
     }
     if (existing?.nativeIntent?.phase === 'waiting' &&
         (existing.nativeIntent.binding !== buildPauseBinding(project.id, workspace) ||
@@ -3198,6 +3325,8 @@ export class DefaultOrchestrator implements Orchestrator {
             currentLane.laneId !== lane.laneId) return false;
         if (lastCheck && (await git.readTarget(workspace) !== targetSha || !await checkExactPr())) return false;
       }
+      if (recheck && (await git.readTarget(workspace) !== targetSha ||
+          !await this.#recoveryPrCurrent(run, recheck, workspace))) return false;
       const current = await this.#verificationBinding(run).catch(() => null);
       return current?.project.id === project.id && current.workspace.remote === workspace.remote &&
         current.workspace.repository === workspace.repository && current.workspace.base === binding.workspace.base &&
@@ -3281,9 +3410,14 @@ export class DefaultOrchestrator implements Orchestrator {
     // settled receipt: cleanup or custody can still block after a phase passes.
     delete activity.testedSha;
     if (selected.executor.kind === 'native' && (result.outcome === 'blocked' && result.reason === 'verification_timeout' ||
-        result.phases.some(phase => phase.termination === 'timeout'))) {
+        result.phases.some(phase => phase.termination === 'timeout')) || selected.executor.kind === 'local_ubuntu_vm' &&
+        result.outcome === 'blocked' && result.reason === 'verification_timeout' && result.executorCleanup === 'vm_stopped') {
       activity.testedSha = candidateSha;
-      return block('verification_timeout', result.hold);
+      const hold = result.hold || result.executorCleanup === 'inspection_required' ||
+        result.phases.some(phase => phase.status === 'running' || phase.termination === 'cleanup_unproved') ||
+        !!await executor.workspaceHeld?.(workspace.workspaceRepoRoot);
+      if (!hold && await custodyCurrent()) state.safeRecoveryTimeout = true;
+      return block('verification_timeout', hold);
     }
     if (result.hold) return block(result.outcome === 'blocked' && result.reason === 'verification_cleanup_failed'
       ? result.reason : 'verification_process_state_unknown', true);
@@ -3320,7 +3454,8 @@ export class DefaultOrchestrator implements Orchestrator {
         returnSlot: slot.placement === 'pr_finalization' ? 'pr.integrate' : 'implementation.integrate'
       });
     }
-    return effective?.passed ? finish('passed') : block('verification_evidence_unavailable');
+    if (!effective?.passed) return block('verification_evidence_unavailable');
+    return reviewReplacement('passed', custodyCurrent);
   }
 
   #draftConflict(): OrchestratorError {
@@ -3731,6 +3866,7 @@ export class DefaultOrchestrator implements Orchestrator {
   async #settleLane(run: Run, step: RunStep, attempt: RepairAttempt, directive: ApplyOrchestratedDirectiveInput) {
     const stored = directive.checkpointResult ?? step.checkpointResult;
     const position = repairOccurrence(step)?.position;
+    const recheck = readRepairRecheck({ ...step, checkpointResult: stored });
     if (!position) throw new OrchestratorError('persistence_failed', 'Missing repair placement.');
     const repair = { laneId: attempt.laneId, attempt: attempt.ordinal, position };
     const checkpoint = { ...(stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {}), repair };
@@ -3769,8 +3905,13 @@ export class DefaultOrchestrator implements Orchestrator {
     if (directive.directive === 'fail') {
       const reason = normalizeFailureReasonForPublicSurface(directive.reason) ?? 'repair_blocked';
       const hold = verification?.workspaceHold === true || edit?.workspaceHold === true || reason === 'repair_workspace_held';
-      const codeOutcome = reason === 'repair_rounds_exhausted' || reason === 'repair_no_change';
-      const retryable = !hold && (codeOutcome || (failure !== undefined &&
+      if (!hold) {
+        const recovery = await this.#settleVerificationRecovery(run, step, directive, attempt);
+        if (recovery) return recovery;
+      }
+      // A no-change result with lost custody is a technical stop, not grounds for another edit.
+      const codeOutcome = reason === 'repair_rounds_exhausted';
+      const retryable = !hold && !recheck && (codeOutcome || (failure !== undefined &&
         (!pending || (position === 'verify' && activity?.testedSha === pending.expectedSha))));
       const exhausted = attempt.operatorResume || attempt.ordinal >= attempt.cap;
       if (edit?.cleanup === 'restored' && !hold && candidateSha && edit.candidateOriginStepId &&
@@ -3828,7 +3969,7 @@ export class DefaultOrchestrator implements Orchestrator {
           if (priorCheck) return settleOriginal(pending, priorCheck.id);
         }
         return queue(attempt.returnStep === 'pr.finalize' ? 'pr.verify' : 'implementation.verify', 'verify',
-          pending ? { lastCheck: pending } : undefined);
+          { ...(pending ? { lastCheck: pending } : {}), ...(recheck ? { repairRecheck: recheck } : {}) });
       }
       case 'verify':
         if (pending) {
@@ -3838,7 +3979,8 @@ export class DefaultOrchestrator implements Orchestrator {
           if (pending.reviewRequired) return stop('repair_review_required');
         }
         if (!verificationSatisfied(activity)) return stop('repair_verification_unavailable');
-        if (attempt.returnStep === 'pr.finalize') return queue('pr.finalize', 'finalize', { verificationStepId: step.id });
+        if (attempt.returnStep === 'pr.finalize') return queue('pr.finalize', 'finalize',
+          { verificationStepId: step.id, ...(recheck ? { repairRecheck: recheck } : {}) });
         return this.#moveLane(run, { ...common, state: 'succeeded', nextStep: attempt.returnStep,
           initial: { verificationStepId: step.id } }, 'advance');
       case 'finalize': {
@@ -3858,6 +4000,156 @@ export class DefaultOrchestrator implements Orchestrator {
             ...(verificationReference(step) ? { verificationStepId: verificationReference(step)! } : {}) } }, 'advance');
       default: return stop('repair_transition_blocked');
     }
+  }
+
+  #ciRecoverySelection(pr: NonNullable<RepairRecoveryRecord['pr']>, history: readonly RunStep[], project: Project) {
+    const draft = pr.draft && [...history].reverse().map(draftReview).find(gate =>
+      gate?.pullRequestId === pr.id && gate.candidateSha === pr.headSha);
+    return ciRerunBinding(pr, pr.draft
+      ? [project.earlyDraftPullRequest?.requiredCheckNames ?? draft?.requiredCheckNames ?? null, project.repairCheckNames ?? null]
+      : project.repairCheckNames ?? null);
+  }
+
+  #publishedRecoveryReceipt(pr: NonNullable<RepairRecoveryRecord['pr']>, workspace: PublicationWorkspace, history: readonly RunStep[]) {
+    if (pr.draft) {
+      const gate = [...history].reverse().map(draftReview).find(row => row?.pullRequestId === pr.id && row.candidateSha === pr.headSha);
+      const activity = verificationCheckpoint(history.find(row => row.id === gate?.verificationStepId))?.activity;
+      return gate && verificationSatisfied(activity) && activity?.candidateSha === gate.candidateSha &&
+        activity.targetSha === gate.targetSha && activity.branch === workspace.branch &&
+        activity.base === workspace.base && activity.repository === workspace.repository
+        ? { targetSha: gate.targetSha, verificationStepId: gate.verificationStepId, draftReview: gate } : undefined;
+    }
+    const attestation = [...history].reverse().filter(row => row.endedAt !== null)
+      .map(row => publicationAttestation(row, workspace)).find(value => value?.publishSha === pr.headSha);
+    if (!attestation) return undefined;
+    const activity = verificationCheckpoint(history.find(row => row.id === attestation.verificationStepId))?.activity;
+    const verified = verificationSatisfied(activity) && activity?.candidateSha === attestation.reviewedSha &&
+      activity.targetSha === attestation.targetSha && activity.branch === workspace.branch &&
+      activity.base === workspace.base && activity.repository === workspace.repository;
+    return { targetSha: attestation.targetSha, verificationStepId: verified ? attestation.verificationStepId : undefined };
+  }
+
+  async #recoveryPrCurrent(run: Run, pause: Pick<RepairRecoveryRecord, 'pr'>, workspace: PublicationWorkspace, checkProvider = false) {
+    const deps = this.#pullRequestOpenDependencies;
+    const pr = await deps?.pullRequests.findByRun(run.id);
+    const pinned = pause.pr;
+    if (!pinned) return !pr;
+    if (!pr || pr.id !== pinned.id || pr.tenant !== run.tenant || pr.state !== 'open' ||
+        pr.branch !== pinned.branch || Boolean(pr.publicationStage === 'draft') !== Boolean(pinned.draft) ||
+        workspace.repository !== pinned.repository || workspace.branch !== pinned.branch || workspace.base !== pinned.base) return false;
+    const head = pinned.draft ? pr.draft?.headSha : await deps?.pullRequests.readPublishedHead?.({
+      runId: run.id, tenant: run.tenant, pullRequestId: pr.id
+    });
+    if (head !== pinned.headSha || await deps?.publicationGit?.readSource(workspace) !== head) return false;
+    if (!checkProvider) return true;
+    const observed = await readPullRequest(run, pr, this.#pullRequestLifecycleDependencies(), true, Date.now() + 15_000);
+    return observed.kind === 'observed' && observed.facts.state === 'open' && this.#matchesRecoveryObservation(pr, pinned, observed);
+  }
+
+  async #standaloneRecoveryPr(run: Run, workspace: PublicationWorkspace) {
+    const repo = this.#pullRequestOpenDependencies?.pullRequests;
+    const pr = await repo?.findByRun(run.id);
+    if (!pr) return undefined;
+    const head = pr.publicationStage === 'draft' ? pr.draft?.headSha :
+      await repo?.readPublishedHead?.({ runId: run.id, tenant: run.tenant, pullRequestId: pr.id });
+    if (!head || pr.state !== 'open' || pr.branch !== workspace.branch || pr.tenant !== run.tenant) return null;
+    return { id: pr.id, headSha: head, branch: workspace.branch, base: workspace.base, repository: workspace.repository,
+      ...(pr.publicationStage === 'draft' ? { draft: true as const } : {}) };
+  }
+
+  async #settleVerificationRecovery(run: Run, step: RunStep, directive: ApplyOrchestratedDirectiveInput, lane?: RepairAttempt) {
+    if (step.step !== 'implementation.verify' && step.step !== 'pr.verify') return;
+    const checkpoint = directive.checkpointResult ?? step.checkpointResult;
+    const closed = { ...step, checkpointResult: checkpoint, endedAt: this.#repairClock() };
+    const verified = verificationCheckpoint(closed);
+    const activity = verified?.activity;
+    const recheck = readRepairRecheck(closed);
+    // Exact-candidate acceptance carries a separate approval/pin contract. A
+    // timeout there cannot widen that contract into descendant adoption.
+    if (exactCandidate(closed, run) && !recheck) return;
+    const blocking = recheck && verified?.recoveryReview?.findings;
+    const reason = blocking?.length ? 'review_blocked' : directive.reason;
+    const failure = hostFailureBasis(closed);
+    if (!activity || verified.workspaceHold || (reason === 'verification_timeout' ? !verified.safeRecoveryTimeout :
+        reason === 'repair_no_change' ? !lane :
+        reason === 'verification_failed' ? !failure || (!recheck && !lane?.lastFailure?.guidance) :
+        reason !== 'review_blocked')) return;
+    const { candidateSha, targetSha, declarationDigest, repository, branch, base, placement } = activity;
+    if (!candidateSha || !targetSha || !declarationDigest || !repository || !branch || !base ||
+        (placement !== 'after_build' && placement !== 'pr_finalization')) return;
+    const history = await this.#runSteps?.listByRun(run.id) ?? [];
+    const edit = lane && [...history].sort((a,b) => b.occurrence.index-a.occurrence.index).find(row =>
+      row.step === 'repair' && row.endedAt !== null && repairOccurrence(row)?.laneId === lane.laneId &&
+      repairOccurrence(row)?.attempt === lane.ordinal);
+    const binding = await this.#verificationBinding(run).catch(() => null);
+    if (!binding) return;
+    const workspace = { ...binding.workspace, base };
+    const pr = lane?.evidence.pr ?? recheck?.pr ?? await this.#standaloneRecoveryPr(run, workspace);
+    if (pr === null || !await this.#recoveryPrCurrent(run, { pr }, workspace)) return;
+    const savedBasis = recoveryBasisSchema.safeParse(checkpointFields(edit?.checkpointResult)['attemptFailureBasis']).data;
+    let basis: RecoveryBasis | undefined;
+    if (reason === 'repair_no_change') {
+      if (!savedBasis) return;
+      if (savedBasis.kind === 'ci' && pr) {
+        const receipt = this.#publishedRecoveryReceipt(pr, workspace, history);
+        basis = { ...savedBasis, ...(receipt ? { targetSha: receipt.targetSha } : {}) };
+      } else basis = savedBasis;
+    } else if (reason === 'verification_failed') {
+      basis = failure;
+    } else if (recheck?.basis && candidateSha === recheck.candidateSha && sameVerificationBinding(recheck, activity)) {
+      const retained = recheck.basis;
+      const prior = history.find(row => row.id === retained.stepId);
+      if (retained.kind === 'host' ? hostFailureBasis(prior)?.candidateSha === retained.candidateSha &&
+          !!verificationCheckpoint(prior) && sameVerificationBinding(verificationCheckpoint(prior)!.activity, activity)
+        : pr && retained.targetSha === targetSha && this.#ciRecoverySelection(pr, history, binding.project) === retained.selection) basis = retained;
+    }
+    const returnStep = lane?.returnStep ?? recheck?.returnStep ?? (placement === 'pr_finalization' ? 'pr.finalize' : 'implementation.testing_guide');
+    if (!(await this.#requireWorkflow({ kind: 'existing_run', run })).steps.includes(returnStep)) return;
+    let ciEvidence: Pick<RepairRecoveryRecord, 'ci' | 'ciFailure' | 'checks' | 'rerunSpent'> = {};
+    if (basis?.kind === 'ci') {
+      if (reason === 'repair_no_change' && lane?.evidence.cause.kind === 'ci_failure') {
+        const cause = lane.evidence.cause;
+        const ciFailure = lane.lastFailure?.ciFailure ?? cause.checks;
+        const rerun = pr && latestCiReruns(history).get(ciRerunKey({ pullRequestId: pr.id, headSha: pr.headSha }));
+        ciEvidence = { ci: basis, ciFailure, rerunSpent: !rerun || !isLiveRerun(rerun) || !!(rerun.request || rerun.successor),
+          checks: ciFailure.map(check => {
+            const diagnostic = cause.diagnostics?.find(row => row.checkId === check.id);
+            return { name: check.name.slice(0, 250), ...(diagnostic?.status === 'available'
+              ? { output: diagnostic.text.slice(0, 8192) } : {}) };
+          }) };
+      } else if (recheck?.ciFailure) {
+        // Keep the evidence that supplied the retained basis, not the timeout's result.
+        ciEvidence = { ci: basis, ciFailure: recheck.ciFailure, checks: recheck.checks, rerunSpent: recheck.rerunSpent };
+      }
+    }
+    const pause: RepairRecoveryRecord = {
+      version: 1, phase: 'decision', runId: run.id, originStepId: step.id, reason: reason as RepairRecoveryRecord['reason'],
+      candidateSha, targetSha, declarationDigest, repository, branch, base, placement, returnStep,
+      workspaceBinding: buildPauseBinding(binding.project.id, workspace),
+      ...(pr ? { pr } : {}), ...(basis ? { basis } : {}), ...ciEvidence,
+      ...(lane ? { lane: { id: lane.laneId, ordinal: lane.ordinal, cap: lane.cap } } : {}),
+      ...(edit || recheck?.editStepId ? { editStepId: edit?.id ?? recheck?.editStepId } : {}),
+      ...(verified.lastCheck?.reviewRequired || recheck?.reviewRequired ? { reviewRequired: true } : {}),
+      ...(blocking?.length ? { findings: blocking, verificationStepId: step.id } : {})
+    };
+    return this.#openRepairRecovery(run, step, pause, lane, checkpoint);
+  }
+
+  async #openRepairRecovery(run: Run, step: RunStep, pause: RepairRecoveryRecord, attempt: RepairAttempt | undefined, checkpoint: JsonValue) {
+    this.#logger?.info?.('Repair recovery decision opened.', { event: 'repair_recovery_decision', runId: run.id,
+      runStepId: step.id, candidateSha: pause.candidateSha, reason: pause.reason });
+    const initial = { repairRecovery: pause } as JsonValue;
+    if (attempt) return this.#moveLane(run, { attempt, state: 'awaiting_human', nextStep: 'implementation.awaiting_input',
+      checkpoint, initial, candidateSha: pause.candidateSha,
+      ...(pause.basis?.kind === 'host' && pause.basis.stepId === step.id && repairHandoff({ ...step, endedAt: this.#repairClock(), checkpointResult: checkpoint })
+        ? { failure: { reason: pause.reason, evidence: repairHandoff({ ...step, endedAt: this.#repairClock(), checkpointResult: checkpoint }) } } : {})
+    }, 'needs_input');
+    const moved = await this.#pullRequestOpenDependencies?.repairLane?.store.moveRecovery?.({
+      run, source: await this.#runSteps?.findById(step.id) ?? step, now: this.#repairClock(),
+      nextStep: 'implementation.awaiting_input', initial, checkpoint, ...(pause.pr ? { pr: pause.pr } : {})
+    });
+    if (moved) return this.#publishLaneMove(run, moved, 'needs_input');
+    return undefined;
   }
 
   #repairCommittedHead(checkpoint: JsonValue): string | undefined {
@@ -3925,6 +4217,14 @@ export class DefaultOrchestrator implements Orchestrator {
       .find(sha => sha !== undefined) ?? candidateSha;
     const sessionFailures: JsonValue[] = [];
     let lastSessionReason: string | undefined;
+    const originalFailure = lane.evidence.cause.kind === 'local' ? lane.evidence.cause.handoff : undefined;
+    const effectiveFailure = lane.lastFailure?.evidence ?? originalFailure;
+    const attemptFailureBasis: RecoveryBasis | undefined = effectiveFailure?.trigger === 'verification_failed'
+      ? { kind: 'host', stepId: effectiveFailure.occurrenceId, candidateSha: effectiveFailure.candidateSha }
+      : !effectiveFailure && !lane.lastFailure?.reviewFindings && lane.evidence.cause.kind === 'ci_failure' && lane.evidence.pr
+        ? { kind: 'ci', stepId: lane.lastFailure?.ciStepId ?? lane.originStepId, candidateSha: lane.evidence.pr.headSha,
+          selection: lane.evidence.ciSelection ?? lane.evidence.cause.rerun?.selection ?? this.#ciRecoverySelection(lane.evidence.pr, history, binding.project) }
+        : undefined;
     const heldByVerifier = () => this.#verification?.executor.workspaceHeld?.(workspace.workspaceRepoRoot);
     const checkClean = async () => !await git.workspaceHeld?.(workspace) && !await heldByVerifier() &&
       await git.readCandidate(workspace) === candidateSha;
@@ -3941,6 +4241,7 @@ export class DefaultOrchestrator implements Orchestrator {
     const priorBlockers = lastReview?.success ? lastReview.data.rounds.at(-1)?.findings.filter(finding => finding.blocking) ?? [] : [];
     const snapshot = () => ({
       kind: 'repair_edit', repair: marker, candidateSha, hostCommits, sessionFailures,
+      ...(attemptFailureBasis ? { attemptFailureBasis } : {}),
       ...(candidateOriginStepId ? { candidateOriginStepId } : {}),
       ...(lastSessionReason ? { lastSessionReason } : {}), ...(convergence ? { convergence } : {})
     });
@@ -4043,6 +4344,7 @@ export class DefaultOrchestrator implements Orchestrator {
         const workflow = await this.#requireWorkflow({ kind: 'existing_run', run });
         const result = await wiring.engine.run({ ...args, run, runStep, workflow, stepDefinition: getRunStepDefinition('repair')!,
           signal, commitResult: commit, stillOwns, priorRepairBlockers: priorBlockers,
+          ...(lane.lastFailure?.guidance ? { humanGuidance: lane.lastFailure.guidance } : {}),
           workspace: { workspaceRepoRoot: workspace.workspaceRepoRoot, workspaceHandle: workspace.branch },
           repair: { occurrenceId: runStep.id, evidence: lane.evidence, candidateSha,
             promptEvidence: { ...promptEvidence, ...(preRepairDiff ? { preRepairDiff } : {}) },
@@ -4407,7 +4709,7 @@ export class DefaultOrchestrator implements Orchestrator {
     }
     const git = deps?.publicationGit;
     const binding = await this.#verificationBinding(run).catch(() => null);
-    if (!binding || !git) throw new OrchestratorError('conflict', 'Repair workspace is unavailable.');
+    if (!binding || !git) return this.#recoveryConflict('workspace_unavailable', 'Repair workspace is unavailable.');
     const pr = attempt.evidence.pr;
     const workspace = pr ? { ...binding.workspace, base: pr.base } : binding.workspace;
     const failedVerification = verificationCheckpoint(priorOccurrence(await this.#runSteps?.listByRun(run.id) ?? [], stopped));
@@ -4415,22 +4717,22 @@ export class DefaultOrchestrator implements Orchestrator {
       isNativeRecheckReason(failedVerification?.activity.reason);
     const candidate = await git.readCandidate(workspace);
     if (recheck && candidate !== failedVerification?.activity.candidateSha) {
-      throw new OrchestratorError('conflict', 'Resume requires the clean retained repair candidate at its recorded commit.');
+      return this.#recoveryConflict('candidate_changed', 'Resume requires the clean retained repair candidate at its recorded commit.');
     }
     if (recheck && attempt.lastFailure?.lastCheck &&
         await git.readTarget(workspace) !== failedVerification?.activity.targetSha) {
-      throw new OrchestratorError('conflict', 'The target changed after the pinned repair check.');
+      return this.#recoveryConflict('target_changed', 'The target changed after the pinned repair check.');
     }
     if (!candidate || await git.workspaceHeld?.(workspace) ||
         await this.#verification?.executor.workspaceHeld?.(workspace.workspaceRepoRoot) ||
         !attempt.candidateSha || await git.isAncestor?.(workspace, attempt.candidateSha, candidate) !== true) {
-      throw new OrchestratorError('conflict', 'Host inspection must leave a clean branch descended from the recorded repair candidate.');
+      return this.#recoveryConflict('repair_workspace_unverified', 'Host inspection must leave a clean branch descended from the recorded repair candidate.');
     }
     if (pr) {
       const recorded = await deps?.pullRequests.findByRun(run.id);
       if (!recorded || recorded.id !== pr.id || recorded.state !== 'open' || workspace.branch !== pr.branch ||
           workspace.repository.toLowerCase() !== pr.repository.toLowerCase() || await git.readSource(workspace) !== pr.headSha) {
-        throw new OrchestratorError('conflict', 'The existing PR is no longer at the recorded published head.');
+        return this.#recoveryConflict('remote_head_changed', 'The existing PR is no longer at the recorded published head.');
       }
       const read = await readPullRequest(run, recorded, this.#pullRequestLifecycleDependencies(), true);
       if (read.kind !== 'observed' || read.facts.state !== 'open' || read.facts.headSha !== pr.headSha ||
@@ -4438,12 +4740,12 @@ export class DefaultOrchestrator implements Orchestrator {
           read.facts.headRepository?.toLowerCase() !== pr.repository.toLowerCase() ||
           (pr.draft && (read.facts.draft !== true || recorded.publicationStage !== 'draft' ||
             attempt.returnStep !== 'pr.finalize' && !sameDraftPolicy(run, binding.project)))) {
-        throw new OrchestratorError('conflict', 'The existing PR is no longer at the recorded published head.');
+        return this.#recoveryConflict('remote_head_changed', 'The existing PR is no longer at the recorded published head.');
       }
     }
     return this.#withRunMutation(input, async (_apply, admit) => {
       const result = await store.resume({ attempt, candidateSha: candidate, now: this.#repairClock(), ...(recheck ? { recheck } : {}) });
-      if (!result) throw new OrchestratorError('conflict', 'The stopped repair changed before Resume.');
+      if (!result) return this.#recoveryConflict('stale_pause', 'The stopped repair changed before Resume.');
       await this.#publishLaneMove(run, result, 'revise');
       await admit(result,true);
       return result;
@@ -4473,6 +4775,7 @@ export class DefaultOrchestrator implements Orchestrator {
     const { repair, repairLane: lane, ...lifecycleDeps } = deps;
     return {
       ...lifecycleDeps,
+      reconcileRecovery: (run, pr, deadline, allowance) => this.#reconcileRepairRecovery(run, pr, deadline, allowance),
       reconcileDraft: (run, pr, deadline, admit, allowance) => this.#reconcileDraft(run, pr, deadline, admit, allowance),
       refreshDraft: async (run, pr) => { await this.#observeDraft(run, pr, Date.now() + 15_000); },
       ...(lane ? { batchCursor: this.#batchCursor, repairLane: {
@@ -4489,7 +4792,7 @@ export class DefaultOrchestrator implements Orchestrator {
             const result = await lane.store.admit({ run, origin: current, observedPr: pr, cap: lane.cap, ciLimit: lane.ciLimit,
               returnStep: 'pr.finalize', now: this.#repairClock(), deadlineMs, publishedReadGeneration: generation,
               ...(repairCheckNames ? { checkNames: repairCheckNames } : {}), ...(timeout ? { ciSettleTimeout: timeout } : {}),
-              evidence: { pr: bound, cause: facts.conflictingTargetSha ? { kind: 'pr_conflict', targetSha: facts.conflictingTargetSha }
+              evidence: { pr: bound, ciSelection: ciRerunBinding(bound, repairCheckNames ?? null), cause: facts.conflictingTargetSha ? { kind: 'pr_conflict', targetSha: facts.conflictingTargetSha }
                 : ciRerunRepairCause(failures ?? [], diagnostics, rerun) } });
             if (result?.transition) {
               await this.#publishLaneAdmission(run, result.transition, facts.conflictingTargetSha ? 'pr_conflict' : 'ci_failure');
@@ -4631,14 +4934,14 @@ export class DefaultOrchestrator implements Orchestrator {
     generation: number; deadlineMs: number; allowance: { remainingMs: number };
     observation: Pick<CodeHostCiObservation, 'failures' | 'repairPending' | 'rerun' | 'collectJobDiagnostics'>;
     selection: JsonValue; settling: boolean; settleTimeout: boolean;
-    conflict?: boolean; validate: () => Promise<RunStep | undefined>; preflight?: () => Promise<boolean>;
+    conflict?: boolean; recovery?: boolean; validate: () => Promise<RunStep | undefined>; preflight?: () => Promise<boolean>;
   }): Promise<{ admit: boolean; availability: CiRepairAvailability; maxEnrichmentMs: number;
     record?: CiRerunRecord; diagnostics?: CiJobDiagnostic[] } | undefined> {
     const { run, pr, bound, gate, observation, generation } = input;
     const steps = this.#runSteps;
     if (!steps) return;
     const lane = this.#pullRequestOpenDependencies!.repairLane!;
-    const availabilityFor = (origin: RunStep) => lane.store.ciAvailability({ run, origin, pr: bound, limit: lane.ciLimit });
+    const availabilityFor = (origin: RunStep) => input.recovery ? Promise.resolve('repair_budget_exhausted' as const) : lane.store.ciAvailability({ run, origin, pr: bound, limit: lane.ciLimit });
     const enabled = (value: CiRepairAvailability) => value === 'eligible' || value === 'repair_budget_exhausted';
     const key = ciRerunKey({ pullRequestId: pr.id, headSha: bound.headSha });
     const binding = ciRerunBinding(bound, input.selection);
@@ -4669,6 +4972,9 @@ export class DefaultOrchestrator implements Orchestrator {
       availability = await availabilityFor(current);
       record = ciRerunRecords(current.checkpointResult).find(item => ciRerunKey(item) === key) ??
         latestCiReruns(await steps.listByRun(run.id)).get(key);
+      if (input.recovery && record?.binding === binding && record.originId !== current.id) {
+        return save(current, { ...record, originId: current.id });
+      }
       if (record && (input.conflict || !enabled(availability) || record.binding !== binding ||
           (isLiveRerun(record) && record.originId !== current.id))) {
         const why = input.conflict ? 'conflict' : record.binding !== binding || record.originId !== current.id
@@ -4748,6 +5054,7 @@ export class DefaultOrchestrator implements Orchestrator {
       if (isLiveRerun(resolved) || resolved.state === 'passed' || resolved.reason === 'verification_unavailable') return;
       return { ...ordinary(), admit: !!failures?.length || !!resolved.fallback?.length };
     }
+    if (live.request || live.successor) return;
     if (inspected.status !== 'verified') {
       if (!failures?.length) {
         if (live.state === 'waiting_for_workflow') await persist({ ...live, state: 'prepared', reason: undefined });
@@ -5031,7 +5338,8 @@ export class DefaultOrchestrator implements Orchestrator {
       const result = await lane.store.admit({ run, origin: current, observedPr: livePr, cap: lane.cap, ciLimit: lane.ciLimit,
         returnStep: 'implementation.testing_guide', now: this.#repairClock(), deadlineMs, draftReadGeneration: generation,
         ...(filter ? { checkNames: filter } : {}), ...(plan?.timeout && !decision.record?.deadline ? { ciSettleTimeout: plan.timeout } : {}), evidence: {
-          pr: binding, cause: ciRerunRepairCause(eligible, diagnostics, decision.record)
+          pr: binding, ciSelection: ciRerunBinding(binding, [gate.requiredCheckNames, filter ?? null]),
+          cause: ciRerunRepairCause(eligible, diagnostics, decision.record)
         }
       });
       if (result?.transition) {
@@ -5055,6 +5363,154 @@ export class DefaultOrchestrator implements Orchestrator {
   async #matchesRepairFilter(run: Run, observed: readonly string[] | undefined): Promise<boolean> {
     const live = await resolvePublicationProject(run, this.#pullRequestOpenDependencies!).catch(() => null);
     return !!live && JSON.stringify(live.repairCheckNames ?? null) === JSON.stringify(observed ?? null);
+  }
+
+  async #reconcileRepairRecovery(run: Run, pr: PullRequest, deadlineMs: number, allowance: { remainingMs: number }) {
+    if (run.currentStep !== 'implementation.awaiting_input') return;
+    const gate = await this.#openRunStep(run);
+    const pause = readRepairRecovery(gate);
+    if (!gate || !pause) return;
+    if (pause.pr?.id !== pr.id) return { kind: 'open' } as const;
+    const pin = pause.pr;
+    const deps = this.#pullRequestOpenDependencies!;
+    const store = deps.repairLane?.store;
+    const git = deps.publicationGit;
+    const history = await this.#runSteps?.listByRun(run.id) ?? [];
+    const binding = await this.#verificationBinding(run).catch(() => null);
+    const workspace = binding && { ...binding.workspace, base: pin.base };
+    const receipt = workspace && this.#publishedRecoveryReceipt(pin, workspace, history);
+    const draft = receipt?.draftReview;
+    const originals = pause.ciFailure ?? [];
+    const originalNames = [...new Set([...originals.map(check => check.name), ...draft?.requiredCheckNames ?? []])];
+    const pending = pause.phase === 'ci_check_pending' ? pause.pending : undefined;
+    const record = pending && latestCiReruns(history).get(pending.key);
+    const generation = pending ? this.#nextCiReadGeneration(Math.max(record?.generation ?? 0, pending.generation)) : 0;
+    const observation = await readPullRequest(run, pr, this.#pullRequestLifecycleDependencies(), true, deadlineMs,
+      !!pending, pending ? originalNames : undefined, draft?.requiredCheckNames);
+    const exact = observation.kind === 'observed' && this.#matchesRecoveryObservation(pr, pin, observation);
+    const samePause = async () => {
+      const live = await this.#runs.findById(run.id);
+      const current = live && !live.terminal && live.currentStep === gate.step ? await this.#openRunStep(live) : null;
+      return current?.id === gate.id && readRepairRecovery(current) ? current : undefined;
+    };
+    // A terminal state concerns the bound PR, not approval of the local
+    // candidate or success on the previously published head.
+    const terminalIdentity = observation.kind === 'observed' &&
+      observation.repository.toLowerCase() === pin.repository.toLowerCase() &&
+      exactRepairBinding(observation.facts, pr, pin.repository) &&
+      (!pin.draft || observation.facts.branch === pin.branch && observation.facts.baseBranch === pin.base &&
+        observation.facts.headRepository?.toLowerCase() === pin.repository.toLowerCase());
+    if (terminalIdentity && observation.facts.state !== 'open') {
+      const terminalPr = observation.facts.state;
+      const terminal = await this.#withRunMutation(pr, async () => {
+        const current = await samePause();
+        if (!current) return;
+        const lane = await store?.active(run.id);
+        const nextStep = pin.draft || terminalPr === 'closed' ? 'failed' : 'done';
+        const reason = pin.draft ? 'draft_no_longer_open' : 'pull_request_closed_without_merge';
+        const moved = lane ? await this.#moveLane(run, { attempt: lane, expectedRecovery: current, state: 'superseded', terminalPr, nextStep,
+          ...(pending ? { checkpoint: closeCiReruns(current.checkpointResult, 'run_ended') } : {}),
+          ...(nextStep === 'failed' ? { failure: { reason } } : {}) }, nextStep === 'failed' ? 'fail' : 'advance')
+          : await store?.moveRecovery?.({ run, source: current, nextStep, terminalPr, pr: pin, now: this.#repairClock(), reason });
+        if (!lane && moved) await this.#publishLaneMove(run, moved, nextStep === 'failed' ? 'fail' : 'advance');
+        if (moved) this.#signalCommittedCancellation(pr);
+        return !!moved;
+      });
+      return { kind: terminal ? terminalPr : 'open' } as const;
+    }
+    if (!pending || !pause.ci) return observation.kind === 'observed' ? { kind: 'open' } as const : observation;
+    const lane = await store?.active(run.id);
+    const steps = this.#runSteps;
+    if (!steps || !lane || lane.stepId !== gate.id || lane.state !== 'awaiting_human') return { kind: 'open' } as const;
+    const accepted = await this.#withRunMutation(pr, async () => {
+      const current = await samePause();
+      const prior = readRepairRecovery(current);
+      if (!current || prior?.phase !== 'ci_check_pending' || !prior.pending || prior.pending.generation >= generation) return;
+      return steps.updateCheckpoint({
+        runId: run.id, tenant: run.tenant, runStepId: current.id, expectedOpen: true, expectedCheckpoint: current.checkpointResult,
+        checkpointResult: { ...checkpointFields(current.checkpointResult), repairRecovery: {
+          ...prior, pending: { ...prior.pending, generation }
+        } } as JsonValue
+      }).catch(error => { if (!(error instanceof RunTransitionConflictError)) throw error; return undefined; });
+    });
+    if (!accepted) return { kind: 'open' } as const;
+    const currentRead = async () => {
+      const current = await samePause();
+      return readRepairRecovery(current)?.pending?.generation === generation ? current : undefined;
+    };
+    const ci = pause.ci;
+    const localCurrent = async () => {
+      if (!binding || !workspace || !git || buildPauseBinding(binding.project.id, workspace) !== pause.workspaceBinding ||
+          (await git.readTarget(workspace).catch(() => null)) !== ci.targetSha ||
+          await git.workspaceHeld?.(workspace) || await this.#verification?.executor.workspaceHeld?.(workspace.workspaceRepoRoot) ||
+          await git.readCandidate(workspace) !== pause.candidateSha || !await this.#recoveryPrCurrent(run, pause, workspace)) return false;
+      const project = await resolvePublicationProject(run, deps).catch(() => null);
+      return !!project && project.id === binding.project.id &&
+        JSON.stringify(project.hostRepository) === JSON.stringify(binding.project.hostRepository) &&
+        JSON.stringify(project.codeHostSetting) === JSON.stringify(binding.project.codeHostSetting) &&
+        this.#ciRecoverySelection(pin, history, project) === ci.selection;
+    };
+    const local = await localCurrent();
+    const activeDeadline = record?.deadline ?? pending.deadlineAt;
+    const inWindow = !!activeDeadline && Date.parse(this.#repairClock()) < Date.parse(activeDeadline);
+    const currentBinding = exact && local && !observation.facts.conflictingTargetSha &&
+      await observation.repairBindingCurrent?.() !== false;
+    const names = binding?.project.repairCheckNames ?? null;
+    const selection = pin.draft && draft ? [draft.requiredCheckNames, names] : names;
+    if (currentBinding && record?.binding === ci.selection &&
+        (isLiveRerun(record) && (inWindow || record.deadline) || record.execution && record.deadline && record.state !== 'passed')) {
+      await this.#reconcileCiRerun({ run, pr, bound: pin, gate: accepted, observation, generation, deadlineMs, allowance,
+        selection, recovery: true, settling: false, settleTimeout: false,
+        validate: async () => await localCurrent() && await observation.repairBindingCurrent?.() !== false ? currentRead() : undefined,
+        preflight: localCurrent });
+    }
+    const live = await currentRead();
+    if (!live) return { kind: 'open' } as const;
+    const updated = ciRerunRecords(live.checkpointResult).find(row => ciRerunKey(row) === pending.key) ?? record;
+    const usable = currentBinding && await localCurrent();
+    const corresponds = !updated?.execution || !updated.deadline || updated.state === 'passed' ||
+      (updated.generation === generation && ['failed_again', 'not_cleared', 'bypassed'].includes(updated.state));
+    const checks = usable ? observation.failures : null;
+    const observedChecks = usable ? observation.recoveryChecks : undefined;
+    const checksCleared = !!observedChecks && originals.length > 0 && originals.every(check => observedChecks.some(row =>
+      row.kind === check.kind && row.name === check.name && row.state === 'success'));
+    const allPassed = checksCleared && observedChecks.every(row => row.state === 'success') &&
+      originalNames.every(name => observedChecks.some(row => row.name === name));
+    const cleared = allPassed && corresponds && checks?.length === 0 &&
+      observation.kind === 'observed' && observation.repairPending === false && !observation.requiredPending;
+    const settledFailure = !!checks && checks.length > 0 && corresponds && observation.kind === 'observed' && observation.repairPending === false;
+    const waitDeadline = updated?.deadline ?? activeDeadline;
+    if (!cleared && !settledFailure && waitDeadline && Date.parse(this.#repairClock()) < Date.parse(waitDeadline) &&
+        local && (observation.kind !== 'observed' || currentBinding && (!updated || isLiveRerun(updated)))) {
+      return { kind: 'open' } as const;
+    }
+    await this.#withRunMutation(pr, async () => {
+      const current = await currentRead();
+      if (!current || JSON.stringify(current.checkpointResult) !== JSON.stringify(live.checkpointResult)) return;
+      const stillLocal = local && await localCurrent();
+      const canContinue = cleared && stillLocal && !!receipt?.verificationStepId;
+      const nextStep = canContinue ? pin.draft ? 'implementation.human_review' : 'pr.human_review' : 'implementation.awaiting_input';
+      const retain = stillLocal && (!checksCleared || !corresponds || settledFailure) && (exact || observation.kind !== 'observed');
+      const { pending: _pending, consumed: _consumed, basis: oldBasis, notice: _notice, ...prior } = pause;
+      const liveTarget = workspace && await git?.readTarget(workspace).catch(() => null);
+      const notice = cleared && stillLocal ? 'ci_provenance_unavailable' : liveTarget && liveTarget !== ci.targetSha ? 'target_changed'
+        : checksCleared && corresponds && !settledFailure ? 'failure_cleared' : undefined;
+      const next: RepairRecoveryRecord = { ...prior, phase: 'decision',
+        reason: settledFailure && stillLocal ? 'verification_failed' : 'ci_recheck_unresolved',
+        ...(notice ? { notice } : {}),
+        ...(settledFailure && stillLocal ? { basis: { ...ci, stepId: current.id }, ci: { ...ci, stepId: current.id }, ciFailure: [...checks],
+          checks: checks.map(check => ({ name: check.name.slice(0, 250) })) }
+          : retain && oldBasis ? { basis: oldBasis } : {}),
+        rerunSpent: !updated || !isLiveRerun(updated) || !!(updated.request || updated.successor) };
+      const initial = canContinue ? { verificationStepId: receipt.verificationStepId!, confirmedHeadSha: pin.headSha,
+        ...(draft ? { draftReview: { ...draft, ci: { generation, checkedSha: pin.headSha,
+          state: 'passed', observedAt: this.#repairClock(), checks: draft.requiredCheckNames.map(name =>
+            ({ name, state: 'success', outcomes: ['success'] })) } } } : {}) }
+        : { repairRecovery: next };
+      await this.#moveLane(run, { attempt: lane, expectedRecovery: current, state: canContinue ? 'succeeded' : 'awaiting_human',
+        nextStep, initial: initial as JsonValue }, canContinue ? 'advance' : 'needs_input');
+    });
+    return { kind: 'open' } as const;
   }
 
   async #reconcileDraft(run: Run, pr: PullRequest, deadline: number, admitRepair: boolean, allowance: { remainingMs: number }) {
@@ -5418,7 +5874,8 @@ export class DefaultOrchestrator implements Orchestrator {
   }
 
   async candidateOffer(run: Run, steps: readonly RunStep[]): Promise<Pick<RunStep, 'candidateAction' | 'candidateUnavailable'>> {
-    if (run.currentStep !== 'implementation.awaiting_input' && run.currentStep !== 'failed') return {};
+    if (run.currentStep !== 'implementation.awaiting_input' && run.currentStep !== 'failed' ||
+        steps.some(step => step.endedAt === null && readRepairRecovery(step))) return {};
     try {
       const selection = await this.#candidateSelection(run, steps, run.currentStep === 'failed' ? 'resume_candidate' : 'accept_candidate');
       const meta = await this.#runWorkspaceMetadata?.findByRunId(run.id);
@@ -5628,10 +6085,215 @@ export class DefaultOrchestrator implements Orchestrator {
     return undefined;
   }
 
+  #recoveryConflict(code: string, message: string): never {
+    throw new OrchestratorError('conflict', message, { details: { code } });
+  }
+
+  async #replyRepairRecovery(input: ReplyToRunInput): Promise<ReplyToRunResult> {
+    if (input.principal.kind !== 'human') throw new OrchestratorError('forbidden', 'Only human operators may reply to repair recovery.');
+    return this.#withRunMutation(input, async (_apply, admit) => {
+      const run = await this.#runs.findById(input.runId);
+      if (!run || run.tenant !== input.tenant) throw new OrchestratorError('missing_run', 'Run not found.');
+      if (run.terminal) return this.#recoveryConflict('stale_pause', 'The recovery decision has already settled.');
+      const step = await this.#openRunStep(run);
+      const pause = readRepairRecovery(step);
+      const request = input.request;
+      if (!step || !pause || !('pauseStepId' in request) || request.pauseStepId !== step.id) {
+        return this.#recoveryConflict('stale_pause', 'This recovery choice is out of date. Refresh the run.');
+      }
+      if (pause.phase !== 'decision') return this.#recoveryConflict('ci_check_in_progress', 'CI is still being checked. You can cancel the run.');
+      if (request.kind !== 'verify_current_branch' && request.kind !== 'guidance') {
+        return this.#recoveryConflict('repair_not_eligible', 'Choose Verify current branch, Send to repair, or Cancel.');
+      }
+      const body = request.kind === 'guidance' ? request.body.trim() : undefined;
+      const deps = this.#pullRequestOpenDependencies;
+      const wiring = deps?.repairLane;
+      const git = deps?.publicationGit;
+      const binding = await this.#verificationBinding(run).catch(() => null);
+      if (!wiring || !git || !binding || !deps) return this.#recoveryConflict('workspace_held', 'The retained workspace is unavailable.');
+      const workspace = pause.pr ? { ...binding.workspace, base: pause.pr.base } : binding.workspace;
+      if (workspace.branch !== pause.branch || workspace.base !== pause.base || workspace.repository !== pause.repository ||
+          pause.workspaceBinding !== buildPauseBinding(binding.project.id, workspace) ||
+          await wiring.store.held(run.id) || await this.#docs?.store.pending(input) || await git.workspaceHeld?.(workspace) ||
+          await this.#verification?.executor.workspaceHeld?.(workspace.workspaceRepoRoot)) {
+        return this.#recoveryConflict('workspace_held', 'The workspace is held or its binding changed. Inspect the run before continuing.');
+      }
+      const inspection = await git.inspectExactWorkspace?.(workspace);
+      if (inspection && inspection.kind !== 'clean') return this.#recoveryConflict(inspection.kind,
+        'Leave the owned run branch clean with no Git operation in progress.');
+      const candidate = inspection?.sha ?? await git.readCandidate(workspace);
+      if (!candidate || !fullGitSha.safeParse(candidate).success) {
+        return this.#recoveryConflict('workspace_dirty', 'Leave the owned run branch clean with no Git operation in progress.');
+      }
+      if (candidate !== pause.candidateSha && await git.isAncestor?.(workspace, pause.candidateSha, candidate) !== true) {
+        return this.#recoveryConflict('candidate_not_descendant', 'The run branch must descend from the recorded candidate.');
+      }
+      if (request.kind === 'verify_current_branch' && candidate === pause.candidateSha && pause.reason === 'review_blocked') {
+        return this.#recoveryConflict('review_changes_required', 'Commit a revision addressing the review findings before verifying again.');
+      }
+      const target = await git.readTarget(workspace).catch(() => null);
+      if (!target || !fullGitSha.safeParse(target).success) {
+        return this.#recoveryConflict('target_unavailable', 'The target branch could not be checked. Try again when it is available.');
+      }
+      if (pause.pr) {
+        const pr = await deps.pullRequests.findByRun(run.id);
+        if (!pr || pr.state !== 'open') return this.#recoveryConflict('pull_request_not_open', 'The bound pull request is no longer open.');
+        const observed = await readPullRequest(run, pr, this.#pullRequestLifecycleDependencies(), true, Date.now() + 15_000);
+        if (observed.kind === 'observed' && observed.facts.state !== 'open') {
+          return this.#recoveryConflict('pull_request_not_open', 'The bound pull request is no longer open.');
+        }
+        if (observed.kind !== 'observed' || !this.#matchesRecoveryObservation(pr, pause.pr, observed) ||
+            !await this.#recoveryPrCurrent(run, pause, workspace)) {
+          return this.#recoveryConflict('remote_head_changed', 'The published pull request head or its binding no longer matches this decision.');
+        }
+      } else if (!await this.#recoveryPrCurrent(run, pause, workspace)) {
+        return this.#recoveryConflict('remote_head_changed', 'A pull request now owns this branch. Refresh the run.');
+      }
+      const history = await this.#runSteps?.listByRun(run.id) ?? [];
+      const source = history.find(row => row.id === pause.originStepId);
+      const originalReceipt = verificationCheckpoint(source) ?? verificationCheckpoint(history.find(row => row.id === pause.verificationStepId));
+      if (checkpointFields(originalReceipt?.publicationInput as JsonValue | undefined)['kind'] === 'docs_verification_upgrade' &&
+          (candidate !== pause.candidateSha || target !== pause.targetSha)) {
+        return this.#recoveryConflict('review_changes_required', 'This verification is bound to the reviewed documentation candidate.');
+      }
+      const pin = history.map(verificationCheckpoint).find(row => row?.pin)?.pin;
+      if (pin?.digest !== pause.declarationDigest || await deps.projects.hasCorruptVerification?.(run.tenant, binding.project.id)) {
+        return this.#recoveryConflict('repair_not_eligible', 'The pinned verification declaration is unavailable.');
+      }
+      const ciBasis = pause.pr ? pause.ci : undefined;
+      const baseline = ciBasis && pause.pr ? this.#publishedRecoveryReceipt(pause.pr, workspace, history) : undefined;
+      if (ciBasis && request.kind === 'verify_current_branch' && pause.reason !== 'verification_timeout' &&
+          (!ciBasis.targetSha || baseline?.targetSha !== ciBasis.targetSha)) {
+        return this.#recoveryConflict('target_baseline_unavailable', 'The target integrated into the failed published head could not be proved.');
+      }
+      const baselineTarget = ciBasis?.targetSha ?? pause.targetSha;
+      if (request.kind === 'verify_current_branch' && target !== baselineTarget &&
+          await git.isAncestor?.(workspace, target, baselineTarget)) {
+        return this.#recoveryConflict('target_changed', 'The target was rewound. Inspect the target before continuing.');
+      }
+      const lane = await wiring.store.active(run.id) ?? undefined;
+      if (pause.lane ? !lane || lane.laneId !== pause.lane.id || lane.ordinal !== pause.lane.ordinal ||
+          lane.stepId !== step.id || lane.state !== 'awaiting_human' : !!lane) {
+        return this.#recoveryConflict('stale_pause', 'The repair occurrence changed. Refresh the run.');
+      }
+      if (await git.readCandidate(workspace) !== candidate) {
+        return this.#recoveryConflict('stale_pause', 'The local candidate changed. Refresh the run before continuing.');
+      }
+      const accepted: RepairRecoveryRecord = { ...pause, consumed: { stepId: step.id, kind: request.kind, sourceSha: candidate, targetSha: target } };
+      const closed = { ...checkpointFields(step.checkpointResult), repairRecovery: accepted } as JsonValue;
+      let moved: OrchestratedRunResult | null | undefined;
+      if (request.kind === 'guidance') {
+        const blocker = guidanceBlocker(pause);
+        if (blocker) return this.#recoveryConflict(blocker, blocker === 'repair_attempts_exhausted'
+          ? 'This lane has no repair attempts left.' : 'There is no eligible failure or review for repair.');
+        if (!body) return this.#recoveryConflict('repair_not_eligible', 'Enter nonblank guidance for the repair.');
+        if (candidate !== pause.candidateSha || target !== pause.targetSha ||
+            pinDeclaration(binding.project.verification ?? null).digest !== pause.declarationDigest) {
+          return this.#recoveryConflict('repair_not_eligible', 'Verify the changed branch or check binding before using repair.');
+        }
+        const basisStep = history.find(row => row.id === pause.basis?.stepId && row.endedAt !== null);
+        const handoff = basisStep && repairHandoff(basisStep);
+        if (pause.basis?.kind === 'host' && (handoff?.trigger !== 'verification_failed' ||
+            handoff.candidateSha !== pause.basis.candidateSha ||
+            !verificationCheckpoint(basisStep) || !sameVerificationBinding(pause, verificationCheckpoint(basisStep)!.activity))) {
+          return this.#recoveryConflict('repair_not_eligible', 'The completed check no longer matches this decision.');
+        }
+        if (pause.basis?.kind === 'ci' && (!ciBasis || !pause.pr || target !== ciBasis.targetSha ||
+            this.#ciRecoverySelection(pause.pr, history, binding.project) !== ciBasis.selection)) {
+          return this.#recoveryConflict('repair_not_eligible', 'The earlier CI failure no longer matches the live check binding.');
+        }
+        let ciFailure = pause.basis?.kind === 'ci' ? pause.ciFailure : undefined;
+        if (ciFailure && pause.pr) {
+          const recorded = await deps.pullRequests.findByRun(run.id);
+          if (!recorded) return this.#recoveryConflict('pull_request_not_open', 'The bound pull request is no longer open.');
+          const current = await readPullRequest(run, recorded, this.#pullRequestLifecycleDependencies(), true,
+            Date.now() + 15_000, true, [...new Set(ciFailure.map(check => check.name))], baseline?.draftReview?.requiredCheckNames);
+          if (current.kind === 'observed') {
+            if (current.facts.state !== 'open' || !this.#matchesRecoveryObservation(recorded, pause.pr, current) ||
+                current.facts.conflictingTargetSha || await current.repairBindingCurrent?.() === false) {
+              return this.#recoveryConflict('remote_head_changed', 'The published check binding changed. Refresh the run.');
+            }
+            if (current.failures?.length && current.repairPending === false) ciFailure = [...current.failures];
+            else if (ciFailure.every(check => current.recoveryChecks?.some(row =>
+              row.kind === check.kind && row.name === check.name && row.state === 'success'))) {
+              return this.#recoveryConflict('repair_not_eligible', 'CI cleared the earlier failure. Check CI again to continue.');
+            }
+          }
+          if (await git.readTarget(workspace) !== target || await git.readCandidate(workspace) !== candidate) {
+            return this.#recoveryConflict('stale_pause', 'The candidate or target changed during the check.');
+          }
+        }
+        if (lane) {
+          moved = await wiring.store.move({ attempt: lane, state: 'queued', nextStep: repairIntegrationStep(lane), position: 'before',
+            checkpoint: closed, expectedRecovery: step, retry: true, guided: true, now: this.#repairClock(), candidateSha: candidate,
+            failure: { reason: pause.reason, guidance: body, ...(handoff ? { evidence: handoff } : {}),
+              ...(pause.findings ? { reviewFindings: pause.findings } : {}),
+              ...(ciFailure ? { ciFailure, ciStepId: pause.basis!.stepId } : {}),
+              ...(pause.reviewRequired ? { reviewRequired: true } : {}) } });
+        } else if (basisStep && handoff?.trigger === 'verification_failed') {
+          const result = await wiring.store.admit({ run, origin: basisStep, recoveryDecision: step, guidance: body,
+            evidence: { cause: { kind: 'local', handoff }, ...(pause.pr ? { pr: pause.pr } : {}) }, returnStep: pause.returnStep,
+            cap: wiring.cap, now: this.#repairClock(), checkpoint: closed });
+          moved = result?.transition;
+        }
+        if (!moved) return this.#recoveryConflict('repair_not_eligible', 'A repair could not be admitted from this decision. Verify again or cancel.');
+      } else {
+        const pr = pause.pr;
+        const sameHead = ciBasis && pr && target === ciBasis.targetSha && candidate === pause.candidateSha &&
+          candidate === pr.headSha && pause.reason !== 'verification_timeout';
+        if (sameHead) {
+          if (this.#ciRecoverySelection(pr, history, binding.project) !== ciBasis.selection) {
+            return this.#recoveryConflict('repair_not_eligible', 'The selected CI checks changed. Verify a revised branch or cancel.');
+          }
+          const key = ciRerunKey({ pullRequestId: pr.id, headSha: pr.headSha });
+          const rerun = latestCiReruns(history).get(key);
+          const live = rerun && isLiveRerun(rerun) && rerun.binding === ciBasis.selection;
+          const deadlineAt = live ? rerun.deadline ?? rerun.settleDeadline : undefined;
+          const pending: RepairRecoveryRecord = { ...accepted, phase: 'ci_check_pending', pending: {
+            key, generation: this.#nextCiReadGeneration(rerun?.generation ?? 0), rerunSpent: !live || !!(rerun.request || rerun.successor),
+            ...(deadlineAt ? { deadlineAt } : {})
+          } };
+          moved = lane && await wiring.store.move({ attempt: lane, state: 'awaiting_human', nextStep: 'implementation.awaiting_input',
+            checkpoint: closed, expectedRecovery: step, initial: { repairRecovery: pending } as JsonValue, now: this.#repairClock() });
+        } else {
+          const nextStep = repairIntegrationStep(pause);
+          const initial = { repairRecheck: accepted,
+            ...(originalReceipt?.publicationInput !== undefined ? { publicationInput: originalReceipt.publicationInput } : {}) } as JsonValue;
+          moved = lane ? await wiring.store.move({ attempt: lane, state: 'queued', nextStep, position: 'after',
+            checkpoint: closed, expectedRecovery: step, initial, candidateSha: candidate, now: this.#repairClock() })
+            : await wiring.store.moveRecovery?.({ run, source: step, nextStep, checkpoint: closed, initial,
+              now: this.#repairClock(), ...(pr ? { pr } : {}) });
+        }
+        if (!moved) return this.#recoveryConflict('stale_pause', 'The recovery occurrence changed. Refresh and try again.');
+      }
+      const directive = body === undefined ? 'advance' : 'revise';
+      await this.#publishLaneMove(run, moved, directive);
+      await admit(moved, true);
+      return { ...moved, classification: { directive, pauseKind: 'repair_recovery' } };
+    });
+  }
+
+  #matchesRecoveryObservation(pr: PullRequest, pin: NonNullable<RepairRecoveryRecord['pr']>,
+    observation: Extract<PullRequestReadOutcome, { kind: 'observed' }>) {
+    const { facts, repository } = observation;
+    return facts.url === pr.url && facts.number === pr.number && facts.provider === pr.provider &&
+      facts.branch === pin.branch && facts.baseBranch === pin.base && facts.headSha === pin.headSha &&
+      repository.toLowerCase() === pin.repository.toLowerCase() &&
+      facts.headRepository?.toLowerCase() === pin.repository.toLowerCase() &&
+      (pin.draft ? facts.draft === true : facts.draft !== true);
+  }
+
   async replyToRun(input: ReplyToRunInput): Promise<ReplyToRunResult> {
+    const before = await this.#runs.findById(input.runId);
+    const relevant = before?.tenant === input.tenant &&
+      (before.currentStep === 'implementation.awaiting_input' || 'pauseStepId' in input.request)
+      ? await this.#runSteps?.listByRun(before.id) ?? [] : [];
+    if (input.request.kind === 'verify_current_branch' || relevant.some(row => readRepairRecovery(row) &&
+        (row.endedAt === null || ('pauseStepId' in input.request && input.request.pauseStepId === row.id)))) {
+      return this.#replyRepairRecovery(input);
+    }
     if (input.request.kind === 'accept_candidate') return this.#acceptExactCandidate(input, input.request);
     const prRef = 'prReviewStepId' in input.request ? input.request.prReviewStepId : undefined;
-    const before = await this.#runs.findById(input.runId);
     if (prRef !== undefined || (before?.currentStep === 'pr.human_review' && this.#pullRequestOpenDependencies?.repairLane)) {
       if (input.request.kind === 'feedback' || input.request.kind === 'request_changes') {
         if (!prRef) throw this.#stalePrReview();
@@ -5993,7 +6655,7 @@ export class DefaultOrchestrator implements Orchestrator {
 
   async #replyToDocs(input: ReplyToRunInput & { run: Run }, apply: ApplyLockedDirective): Promise<ReplyToRunResult> {
     const { request, principal, run, runId, tenant } = input;
-    if (request.kind === 'guidance' || request.kind === 'accept_candidate') throw this.#docsConflict('stale_docs_review');
+    if (request.kind === 'guidance' || request.kind === 'accept_candidate' || request.kind === 'verify_current_branch') throw this.#docsConflict('stale_docs_review');
     const { step, proposal, checkpoint } = await this.#activeDocsReview(run, request.docsReview, principal);
     const reference = { proposalId: proposal.id, gateStepId: step.id };
     if (request.kind === 'feedback' && (request.anchor !== undefined || !request.title.trim() || !request.body.trim())) {

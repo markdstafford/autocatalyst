@@ -1,10 +1,10 @@
 import { z } from 'zod';
 import { candidateActionSchema, candidateActivitySchema, candidateRefusalDetailsSchema } from './exact-candidate.js';
 
-import { verificationShaSchema } from './verification-activity.js';
+import { verificationShaSchema, phaseEvidenceSchema } from './verification-activity.js';
 import { testEditEvidenceSchema } from './repair-test-edit-evidence.js';
 
-import { prCiCoverageSchema, runSystemActivitySchema } from './run-system-activity.js';
+import { ciRerunStateSchema, prCiCoverageSchema, runSystemActivitySchema } from './run-system-activity.js';
 import { convergenceCheckpointSchema, implementationAltitudeSchema, reviewNoteSchema } from './convergence.js';
 import { jsonValueSchema, sessionRoleSchema } from './domain-value-objects.js';
 
@@ -44,6 +44,42 @@ export const reviewNoteGroupSchema = z.object({
   notes: z.array(reviewNoteSchema).min(1)
 }).strict();
 
+export const repairRecoveryReasonSchema = z.enum([
+  'repair_no_change', 'verification_timeout', 'verification_failed', 'review_blocked', 'ci_recheck_unresolved'
+]);
+
+const recoveryEvidenceSchema = z.object({
+  stepId: z.string().min(1),
+  kind: z.enum(['host', 'ci', 'review']),
+  candidateSha: verificationShaSchema,
+  command: phaseEvidenceSchema.omit({ logKey: true }).optional(),
+  logAvailable: z.boolean().optional(),
+  checks: z.array(z.object({ name: z.string().max(250), output: z.string().max(8192).optional() }).strict()).max(20).optional(),
+  findings: z.array(z.string().max(4096)).max(50).optional()
+}).strict();
+
+export const repairRecoverySchema = z.object({
+  phase: z.enum(['decision', 'ci_check_pending']),
+  reason: repairRecoveryReasonSchema,
+  pauseStepId: z.string().min(1),
+  candidateSha: verificationShaSchema,
+  targetSha: verificationShaSchema,
+  evidence: recoveryEvidenceSchema.optional(),
+  guidanceBasis: recoveryEvidenceSchema.optional(),
+  repairStepId: z.string().min(1).optional(),
+  attempt: z.number().int().positive().optional(),
+  explanation: z.string().max(4096).optional(),
+  headSha: verificationShaSchema.optional(),
+  deadlineAt: z.string().datetime().optional(),
+  rerunSpent: z.boolean().optional(),
+  rerunState: ciRerunStateSchema.optional(),
+  notice: z.enum(['target_changed', 'ci_provenance_unavailable', 'failure_cleared']).optional(),
+  actions: z.array(z.enum(['verify_current_branch', 'guidance', 'cancel'])),
+  guidanceBlocked: z.string().optional()
+}).strict();
+
+export type RepairRecovery = z.infer<typeof repairRecoverySchema>;
+
 export const runStepSchema = z.object({
   id: z.string().min(1),
   runId: z.string().min(1),
@@ -68,6 +104,7 @@ export const runStepSchema = z.object({
     return parsed.success ? parsed.data : undefined;
   }, testEditEvidenceSchema.optional()),
 
+  repairRecovery: repairRecoverySchema.optional(),
   candidateAction: candidateActionSchema.optional(),
   candidateUnavailable: z.object({ details: candidateRefusalDetailsSchema, message: z.string() }).strict().optional(),
   candidateActivity: candidateActivitySchema.optional(),

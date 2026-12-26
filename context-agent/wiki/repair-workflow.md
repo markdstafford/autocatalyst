@@ -109,3 +109,23 @@
   execution proxy, core SSE routes and SDK HTTP fixtures; two OpenAI skill/result fixtures
   also failed, and the aggregate command hit its time bound. Run the full Validate gate in
   the review clone or CI with its normal filesystem and loopback permissions.
+
+## Operator recovery after no change or a safe timeout (#284)
+
+- Each shared repair edit records the completed-check basis that its brief used. The verifier
+  compares the integrated tree to that basis, not to the lane's original trigger. A legacy
+  worker or a nonconverged last-candidate check does not use this shortcut.
+- `repairRecovery` on the waiting occurrence owns the exact candidate, the continuation and
+  separately retained failure. `repairRecheck` carries the consumed choice through integration
+  and verification. Neither Verify nor CI observation debits an attempt; guidance does, once.
+- CI Verify reads the target live. An unchanged published candidate can enter a provider-only
+  wait; a moved target uses the local integrate / verify / review / publish path. Pending CI and
+  ordinary review gates share PR/head rerun history. Terminal PR observations fence the current
+  wait, including when repair admission is disabled.
+- A tree-equal commit at a different SHA still needs a host recheck. If it times out without
+  changing the candidate or bindings, the new decision carries the earlier CI binding, failed
+  checks, diagnostics, and rerun status. The timeout stays the latest evidence and the next
+  Verify still uses the host.
+- Query the scoped steps/log endpoints for evidence; private checkpoints and rerun claims are
+  not browser data. Use the shared repair scenarios in `publication-git.spec.ts` and the
+  `ci-repair-rerun.spec.ts` journal tests for deterministic checks.

@@ -628,7 +628,7 @@ export function generateOpenApiDocument(): OpenApiDocument {
     tags: ['runs'],
     request: { params: RunIdParams },
     responses: {
-      [listRunStepsSuccessStatusCode]: jsonResponse(RunStepListResponse, 'List of run steps.'),
+      [listRunStepsSuccessStatusCode]: jsonResponse(RunStepListResponse, 'List of run steps, including repairRecovery evidence and available actions when applicable.'),
       401: jsonResponse(ErrorResponse, 'Unauthorized.'),
       404: jsonResponse(ErrorResponse, 'Run not found.')
     }
@@ -851,6 +851,7 @@ export function generateOpenApiDocument(): OpenApiDocument {
       'request_changes (requires open feedback or, at implementation review, a failed check; classified as a revise directive ' +
       'with no createdFeedbackId). After set-step abandons an implementation input pause, ' +
       'refresh and supply the current pauseStepId with implementation guidance. ' +
+      'At repair recovery, use verify_current_branch or guidance with the current pauseStepId. Neither approves work. ' +
       'A stale or missing required occurrence ID returns 409 (stale_pause). ' +
       'At docs review, approve, feedback and request_changes require the current docsReview. Docs feedback cannot be anchored.',
     request: {

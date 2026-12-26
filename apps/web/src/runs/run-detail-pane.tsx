@@ -17,7 +17,7 @@
  * bridge; when the overlay is open the footer is covered, so those controls move into the
  * overlay and the bridge clears.
  */
-import type { Run, RunStep } from '@autocatalyst/api-contract';
+import type { RepairRecovery, Run, RunStep } from '@autocatalyst/api-contract';
 import { Maximize2 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 
@@ -249,7 +249,7 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
   return (
     <>
       <div data-testid="pane-bar" className="flex h-pane-bar shrink-0 items-center justify-end gap-2 border-b border-border px-3">
-        {runActions}
+        {detail.repairRecovery ? <fieldset disabled={detail.guidanceBusy === true}>{runActions}</fieldset> : runActions}
         {showSpecExpand || showAcceptanceExpand ? (
           <Tooltip label={expandLabel} {...(showSpecExpand ? { keyHint: actionTooltipKey('expand-spec', isMac) } : {})}>
             <Button
@@ -281,6 +281,8 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
           <RunDetailHeader run={run} editor={titleEditor} {...(onRename === undefined ? {} : { onRename })} />
           {actionOutcome}
           {detail.prReviewNotice ? <p role="alert" className="text-sm text-red">{detail.prReviewNotice}</p> : null}
+          {detail.repairRecovery ? <RepairRecoveryPanel key={run.id} pause={detail.repairRecovery}
+            detail={detail} canReply={currentPrincipalIsHuman !== false} disabled={operatorActionPending} /> : null}
           {detail.guidancePause && detail.answerGuidance && currentPrincipalIsHuman !== false ? (
             <div className="space-y-2">
               {detail.guidancePause.kind !== 'spec' && detail.guidancePause.verification
@@ -385,6 +387,94 @@ function RunDetailBody({ run, detail, currentPrincipalId, currentPrincipalIsHuma
           onPrevious: previousItem, onNext: nextItem }} /> : null}
     </>
   );
+}
+
+const recoveryTitles: Record<RepairRecovery['reason'], string> = {
+  repair_no_change: 'Repair found nothing to fix',
+  verification_timeout: 'Verification timed out',
+  verification_failed: 'Verification still fails',
+  ci_recheck_unresolved: 'CI could not be confirmed',
+  review_blocked: 'Review found changes to make'
+};
+
+function RepairRecoveryPanel({ pause, detail, canReply, disabled }: {
+  pause: RepairRecovery; detail: RunDetailState; canReply: boolean; disabled: boolean;
+}) {
+  const [guidance, setGuidance] = useState('');
+  const [error, setError] = useState<string>();
+  const inFlight = useRef(false);
+  const [busy, setBusy] = useState(false);
+  async function submit(kind: 'verify_current_branch' | 'guidance') {
+    if (inFlight.current || disabled || !pause.actions.includes(kind)) return;
+    const operation = kind === 'guidance'
+      ? () => detail.answerGuidance?.(pause.pauseStepId, guidance.trim())
+      : () => detail.verifyCurrentBranch?.(pause.pauseStepId);
+    inFlight.current = true;
+    setBusy(true);
+    setError(undefined);
+    try {
+      const result = await operation();
+      if (result?.status === 'error') setError(decisionErrorInfo(result.error).message);
+      else if (kind === 'guidance') setGuidance('');
+    } finally {
+      inFlight.current = false;
+      setBusy(false);
+    }
+  }
+  function evidence(value: RepairRecovery['evidence'], label: string) {
+    if (!value) return null;
+    const step = detail.actionSteps?.find(item => item.id === value.stepId);
+    return <details className="space-y-1">
+      <summary>{label}</summary>
+      <p>Checked commit: <code className="break-all">{value.candidateSha}</code></p>
+      {value.kind === 'host' && step ? <VerificationEvidence step={step} readLog={detail.readVerificationLog} /> : null}
+      {value.kind === 'host' && !step && value.command ? <p>{value.command.name}: {value.command.status}</p> : null}
+      {value.checks?.map((check, index) => <div key={index}><p>{check.name}</p>
+        {check.output ? <pre className="max-h-40 overflow-auto whitespace-pre-wrap">{check.output}</pre> : null}</div>)}
+      {value.findings?.map((finding, index) => <p key={index}>{finding}</p>)}
+    </details>;
+  }
+  const pending = pause.phase === 'ci_check_pending';
+  const ci = pause.rerunSpent !== undefined;
+  const checkCiAgain = ci && pause.reason !== 'verification_timeout' && pause.candidateSha === pause.headSha;
+  const canGuide = canReply && pause.actions.includes('guidance') && detail.answerGuidance;
+  const canVerify = canReply && pause.actions.includes('verify_current_branch') && detail.verifyCurrentBranch;
+  return <section aria-label="Repair recovery" className="mt-2 space-y-2 text-sm">
+    <p className="font-medium">{pending ? 'Waiting for CI' : recoveryTitles[pause.reason]}</p>
+    <p>Candidate: <code className="break-all">{pause.candidateSha}</code></p>
+    <p>Target: <code className="break-all">{pause.targetSha}</code></p>
+    {pause.headSha ? <p>Published head: <code className="break-all">{pause.headSha}</code></p> : null}
+    {pending ? <p role="status">{pause.rerunState === 'running' ? 'The CI rerun is running.'
+      : pause.rerunState === 'waiting_for_start' ? 'Waiting for the CI rerun to start.'
+      : pause.rerunSpent ? 'Checking the published result.' : 'Checking CI or its available rerun.'}
+      {pause.deadlineAt ? <> Deadline: <time dateTime={pause.deadlineAt}>{pause.deadlineAt}</time>.</> : null}</p> : null}
+    {!pending && pause.notice ? <p>{pause.notice === 'target_changed' ? 'The target moved during the CI check. Verify to integrate it.'
+      : pause.notice === 'ci_provenance_unavailable' ? 'CI passed, but the published commit does not have a matching verification and review receipt.'
+      : 'CI cleared the earlier failure, so that failure is no longer available for repair.'}</p> : null}
+    {pause.reason === 'repair_no_change' ? <p>The host found that the candidate and the failed input have the same tree.</p> : null}
+    {evidence(pause.evidence, pause.reason === 'review_blocked' ? 'Blocking findings' : 'Latest evidence')}
+    {evidence(pause.guidanceBasis, 'Earlier completed failure available for repair')}
+    {!pause.evidence && !pause.guidanceBasis ? <p>Check evidence is unavailable.</p> : null}
+    {pause.attempt ? <p>Repair attempt {pause.attempt}. {pause.explanation ?? 'No repair explanation was recorded.'}</p> : null}
+    {pause.repairStepId ? <p>See Activity for repair rounds and attempt history.</p> : null}
+    {!pending && pause.guidanceBlocked ? <p>{pause.guidanceBlocked === 'repair_attempts_exhausted'
+      ? 'No repair attempts remain in this lane.' : pause.guidanceBlocked === 'review_changes_required'
+        ? 'Commit a revision addressing the findings before verifying again.'
+        : 'Repair needs a completed failure on the current candidate.'}</p> : null}
+    {error ? <p role="alert" className="text-red">{error}</p> : null}
+    {canVerify || canGuide ? <fieldset disabled={disabled || busy || detail.guidanceBusy} className="space-y-2">
+      {canVerify ? <div className="space-y-1">
+        <Button type="button" onClick={() => void submit('verify_current_branch')}>{checkCiAgain ? 'Check CI again' : 'Verify current branch'}</Button>
+        {ci ? <p>If the target branch has moved, Autocatalyst integrates it and verifies the updated branch before updating this pull request.</p> : null}
+        {checkCiAgain && pause.rerunSpent ? <p>No automatic rerun remains for this commit. If nothing has changed, checking again will show the same failure unless someone reruns the job on the code host.</p> : null}
+      </div> : null}
+      {canGuide ? <form className="space-y-2" onSubmit={event => { event.preventDefault(); if (guidance.trim()) void submit('guidance'); }}>
+        <Textarea aria-label="Repair guidance" rows={2} value={guidance} onChange={event => setGuidance(event.target.value)} />
+        <p>{pause.attempt ? 'Guidance starts the next repair attempt.' : 'Guidance starts the first repair attempt.'} Verify first if you have committed a newer candidate.</p>
+        <Button type="submit" disabled={!guidance.trim()}>Send to repair</Button>
+      </form> : null}
+    </fieldset> : null}
+  </section>;
 }
 
 function GuidanceReply({ pause, answer }: {

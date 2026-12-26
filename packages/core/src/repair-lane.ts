@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { ciRerunStateSchema, ciRerunTimeoutSchema, ciSettleTimeoutSchema, requiredCheckEvidenceSchema, verificationShaSchema, type CreateFeedbackInput, type Feedback, type JsonValue, type NonModelPrincipal, type PullRequest, type Run, type RunStep } from '@autocatalyst/api-contract';
 import { repairLastCheckSchema, repairHandoffSchema, repairOccurrenceSchema, repairPositionSchema, type VerificationRepairHandoff } from './run-verification.js';
+import { repairPrBindingSchema, repairReturnSchema, type RepairRecoveryRecord } from './repair-recovery-record.js';
+export { repairReturnSchema } from './repair-recovery-record.js';
 import type { OrchestratedRunResult } from './orchestrator.js';
 import { CI_LANE_EXCERPT_BYTES, ciJobDiagnosticSchema } from './ci-job-diagnostics.js';
 
@@ -29,13 +31,8 @@ export const repairCauseSchema = z.discriminatedUnion('kind', [
   }).strict()).min(1) }).strict()
 ]);
 
-export const repairPrBindingSchema = z.object({
-  id: z.string().min(1), headSha: verificationShaSchema, branch: z.string().min(1),
-  base: z.string().min(1), repository: z.string().min(1), draft: z.literal(true).optional()
-}).strict();
-
 export const repairEvidenceSchema = z.object({
-  cause: repairCauseSchema, pr: repairPrBindingSchema.optional()
+  cause: repairCauseSchema, pr: repairPrBindingSchema.optional(), ciSelection: z.string().optional()
 }).strict().superRefine(({ cause, pr }, ctx) => {
   if (cause.kind !== 'ci_failure' || (!cause.diagnostics && !cause.rerun)) return;
   const seen = new Set<string>();
@@ -67,11 +64,14 @@ export const repairEvidenceSchema = z.object({
   }
 });
 
-export const repairReturnSchema = z.enum(['implementation.build', 'implementation.testing_guide', 'pr.finalize']);
 export const repairFailureSchema = z.object({
   reason: z.string().min(1), lastReason: z.string().min(1).optional(), evidence: repairHandoffSchema.optional(),
   lastCheck: repairLastCheckSchema.optional(), verificationStepId: z.string().min(1).optional(),
-  reviewRequired: z.boolean().optional()
+  reviewRequired: z.boolean().optional(),
+  guidance: z.string().trim().min(1).optional(),
+  reviewFindings: z.array(z.string()).max(50).optional(),
+  ciFailure: z.array(requiredCheckEvidenceSchema).min(1).max(20).optional(),
+  ciStepId: z.string().min(1).optional()
 }).strict();
 
 export const repairHostCommitSchema = z.object({
@@ -133,6 +133,8 @@ export interface RepairAdmission {
   readonly publishedReadGeneration?: number;
   readonly ciSettleTimeout?: z.infer<typeof ciSettleTimeoutSchema>;
   readonly deadlineMs?: number;
+  readonly recoveryDecision?: RunStep;
+  readonly guidance?: string;
   readonly createFeedback?: { id: string; input: CreateFeedbackInput };
   readonly reopenFeedback?: { id: string; actor: NonModelPrincipal; body: string };
 }
@@ -152,6 +154,12 @@ export interface RepairLaneStore {
     readonly code: 'repair_queued' | 'repair_disabled' | 'repair_budget_exhausted' | 'repair_deduplicated';
     readonly transition?: OrchestratedRunResult;
   } | null>;
+  moveRecovery?(input: {
+    readonly run: Run; readonly source: RunStep; readonly now: string; readonly nextStep: string;
+    readonly checkpoint?: JsonValue; readonly initial?: JsonValue;
+    readonly pr?: RepairRecoveryRecord['pr'];
+    readonly terminalPr?: 'merged' | 'closed'; readonly reason?: string;
+  }): Promise<OrchestratedRunResult | null>;
   active(runId: string): Promise<RepairAttempt | null>;
   held(runId: string): Promise<boolean>;
   stopped(runId: string): Promise<RepairAttempt | null>;
@@ -177,6 +185,8 @@ export interface RepairLaneStore {
     readonly initial?: JsonValue;
     readonly failure?: RepairFailure;
     readonly retry?: true;
+    readonly guided?: true;
+    readonly expectedRecovery?: RunStep;
     readonly hold?: true;
     readonly retainWriter?: true;
     readonly candidateSha?: string;

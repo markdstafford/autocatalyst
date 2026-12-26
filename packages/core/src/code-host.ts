@@ -147,12 +147,13 @@ export type CodeHostCiObservation = {
   readonly repairPending?: boolean;
   readonly rerun?: CodeHostCiRerun;
   readonly draftChecks?: readonly DraftCheck[];
+  readonly recoveryChecks?: readonly (DraftCheck & { readonly kind: RequiredCheckEvidence['kind'] })[];
   /** Optional read bound to this exact observation. Never persisted or invoked by a runner. */
   readonly collectJobDiagnostics?: (deadlineMs: number) => Promise<readonly CiJobDiagnostic[]>;
 };
 
 export interface CodeHostPort {
-  observeCi?(input: ReadCodeHostPullRequestInput & { readonly deadlineMs: number; readonly allChecks?: true; readonly checkNames?: readonly string[]; readonly draftCheckNames?: readonly string[] }): Promise<CodeHostCiObservation>;
+  observeCi?(input: ReadCodeHostPullRequestInput & { readonly deadlineMs: number; readonly allChecks?: true; readonly checkNames?: readonly string[]; readonly draftCheckNames?: readonly string[]; readonly recoveryCheckNames?: readonly string[] }): Promise<CodeHostCiObservation>;
   create(input: CreateCodeHostPullRequestInput): Promise<CodeHostPullRequestFacts>;
   read(input: ReadCodeHostPullRequestInput): Promise<CodeHostPullRequestFacts>;
   findByBranch(input: FindCodeHostPullRequestByBranchInput): Promise<CodeHostPullRequestFacts | null>;

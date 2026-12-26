@@ -60,6 +60,23 @@ step, the same resume. They differ only in payload. One is "the model needs an a
 the other is "two models could not agree and need a person to settle it." Both stop the run, both
 resume on a reply, and both re-dispatch from the recorded step.
 
+A **repair recovery pause** stops a run at `implementation.awaiting_input` in two cases:
+
+- A repair finishes without changing the code that failed a check.
+- Verification times out, and its processes stop cleanly.
+
+The operator chooses what happens next:
+
+- **Verify the current branch.** The branch can include commits the operator added on top of the recorded commit. If the target branch has moved, the run integrates it first.
+- **Send the run to repair with guidance.** This starts one repair attempt. It needs a check that finished and failed on the current code. A timeout doesn't count.
+- **Cancel the run.**
+
+None of these choices approves the work. If the code changed, Autocatalyst verifies and reviews it again before the run continues.
+
+If CI reported the failure and neither branch has changed, Verify reads the CI result again. It doesn't start another automatic rerun. While CI is pending, the operator can only cancel.
+
+The pause and the CI wait both survive a restart. Neither one holds a dispatch slot.
+
 ## Gates and `awaiting_input` carry the same waiting class
 
 Every human pause — a gate or an `awaiting_input` step — declares `waiting_on: human` (see `run`).

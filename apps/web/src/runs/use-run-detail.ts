@@ -28,7 +28,7 @@
 import type { ReadVerificationLog } from './verification-evidence.js';
 import type { ControlPlaneClient } from '@autocatalyst/sdk';
 import { ControlPlaneClientError } from '@autocatalyst/sdk';
-import type { FeedbackResponse, Run, RunStep, RunWorkflowResponse } from '@autocatalyst/api-contract';
+import type { FeedbackResponse, RepairRecovery, Run, RunStep, RunWorkflowResponse } from '@autocatalyst/api-contract';
 import { useLayoutEffect, useRef, useState } from 'react';
 
 import type { FrameReaderLogger } from './run-events-frame-reader.js';
@@ -88,6 +88,8 @@ export interface RunDetailState {
     | { readonly kind: 'repair'; readonly stepId: string; readonly question: string; readonly verification?: RunStep }
     | { readonly kind: 'build'; readonly stepId: string; readonly question: string; readonly verification?: RunStep };
   declineFinding?(feedbackId: string, reason: string): Promise<RunActionResult>;
+  readonly repairRecovery?: RepairRecovery;
+  verifyCurrentBranch?(pauseStepId: string): Promise<RunActionResult>;
   readonly exactCandidateStep?: RunStep;
   readonly candidateBusy?: boolean;
   readonly guidanceBusy?: boolean;
@@ -907,19 +909,21 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
     }
   }
 
-  async function answerGuidance(pauseStepId: string, body: string): Promise<RunActionResult> {
+  async function replyToPause(pauseStepId: string, body?: string): Promise<RunActionResult> {
     if (runId === undefined) return { status: 'error', error: new Error('No run is selected.') };
     const selection = selectionRef.current;
-    if (candidateOperation.current?.runId === runId || guidanceOperation.current === pauseStepId) {
+    if (candidateOperation.current?.runId === runId || guidanceOperation.current !== undefined) {
       return { status: 'error', error: new Error('Another reply is in progress.') };
     }
     guidanceOperation.current = pauseStepId;
     setPendingGuidance(pauseStepId);
     try {
-      await client.replyToRun(runId, { kind: 'guidance', pauseStepId, body });
+      await client.replyToRun(runId, body === undefined
+        ? { kind: 'verify_current_branch', pauseStepId } : { kind: 'guidance', pauseStepId, body });
       selection?.refresh();
       return { status: 'ok' };
     } catch (error: unknown) {
+      if (activeStep?.repairRecovery) selection?.refresh();
       return { status: 'error', error };
     } finally {
       if (guidanceOperation.current === pauseStepId) {
@@ -990,7 +994,9 @@ export function useRunDetail(options: UseRunDetailOptions): RunDetailState {
     resolveComment,
     reopenComment,
     declineFinding,
-    answerGuidance,
+    answerGuidance: (id, body) => replyToPause(id, body),
+    ...(activeStep?.repairRecovery ? { repairRecovery: activeStep.repairRecovery,
+      verifyCurrentBranch: (id: string) => replyToPause(id) } : {}),
     ...(activeStep && (activeStep.candidateAction || activeStep.candidateUnavailable) ? { exactCandidateStep: activeStep, submitCandidate } : {}),
     ...(candidateFeedback && candidateFeedback.runId === runId ? { candidateFeedback: candidateFeedback.values } : {}),
     candidateBusy: candidatePending !== undefined && candidatePending.runId === runId,

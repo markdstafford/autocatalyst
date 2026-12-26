@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { CI_JOB_EXCERPT_BYTES } from './ci-job-diagnostics.js';
 import { repairEvidenceSchema } from './repair-lane.js';
-import { ciRerunActivity, ciRerunDeadline, ciRerunRepairCause, resolveCiRerun, type CiRerunRecord } from './ci-repair-rerun.js';
+import { ciRerunActivity, latestCiReruns, ciRerunDeadline, ciRerunRepairCause, resolveCiRerun, type CiRerunRecord } from './ci-repair-rerun.js';
 import { withoutCiSettleMetadata } from './ci-repair-settle.js';
+import type { JsonValue, RunStep } from '@autocatalyst/api-contract';
 import type { CiRerunInspection } from './code-host.js';
 
 const original = { id: 'old', kind: 'check_run', name: 'Summary', conclusion: 'failure' } as const;
@@ -109,4 +110,25 @@ describe('one rerun window', () => {
     expect(withoutCiSettleMetadata({ keep: true, ciRepairReruns: [{ excerpt: 'private' }] })).toEqual({ keep: true });
     expect(JSON.stringify(ciRerunActivity(previous))).not.toMatch(/workflowRunId|jobId|execution|binding/);
   });
+});
+
+it('reads a closed recovery-owned claim in the same PR/head journal and rejects mismatched records', () => {
+  const bound = { id: 'pr', headSha: head, branch: 'run', base: 'main', repository: 'org/repo' };
+  const ci = { kind: 'ci', stepId: 'gate', candidateSha: head, targetSha: head, selection: 'selection' };
+  const accepted = { ...record, originId: 'pending', generation: 3 };
+  const step = (id: string, name: string, checkpointResult: JsonValue): RunStep => ({
+    id, step: name, checkpointResult, runId: 'run-1', phase: 'pr', role: 'none',
+    startedAt: now, endedAt: now, durationMs: 0, occurrence: { index: 1, attempt: 1 }
+  });
+  const pending = step('pending', 'implementation.awaiting_input', {
+    repairRecovery: { version: 1, runId: 'run-1', phase: 'ci_check_pending', reason: 'repair_no_change',
+      originStepId: 'verify', candidateSha: head, targetSha: head, declarationDigest: 'digest', workspaceBinding: 'workspace',
+      repository: 'org/repo', branch: 'run', base: 'main', placement: 'pr_finalization', returnStep: 'pr.finalize',
+      pr: bound, ci, basis: ci, consumed: { stepId: 'decision', kind: 'verify_current_branch', sourceSha: head, targetSha: head },
+      pending: { key: 'pr:' + head, generation: 3, rerunSpent: true, deadlineAt: deadline }
+    },
+    ciRepairReruns: [accepted, { ...accepted, originId: 'foreign', generation: 4 }]
+  });
+  const earlier = step('gate', 'pr.human_review', { ciRepairReruns: [record] });
+  expect(latestCiReruns([pending, earlier]).get('pr:' + head)).toEqual(accepted);
 });

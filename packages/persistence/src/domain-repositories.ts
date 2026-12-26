@@ -726,6 +726,18 @@ function stepsForWaitingOn(values: readonly RunWaitingOn[]): string[] {
   return runStepDefinitions.filter((definition) => requested.has(definition.waitingOn)).map((definition) => definition.id);
 }
 
+// The recovery CI wait shares the human input step but has no reply or
+// dispatch reservation. Keep this exception in the listing predicate, before paging.
+const recoveryCiWait = sql<boolean>`(${runs.currentStep} = 'implementation.awaiting_input' AND EXISTS (
+  SELECT 1 FROM run_steps AS recovery_step
+  WHERE recovery_step.run_id = ${runs.id} AND recovery_step.step = 'implementation.awaiting_input' AND recovery_step.ended_at IS NULL
+  AND CASE WHEN json_valid(recovery_step.checkpoint_result_json) THEN
+    json_extract(recovery_step.checkpoint_result_json, '$.repairRecovery.version') = 1
+    AND json_extract(recovery_step.checkpoint_result_json, '$.repairRecovery.runId') = ${runs.id}
+    AND json_extract(recovery_step.checkpoint_result_json, '$.repairRecovery.phase') = 'ci_check_pending'
+    ELSE 0 END
+))`;
+
 export class DrizzleRunRepository implements RunRepository {
   readonly #database;
 
@@ -822,8 +834,10 @@ export class DrizzleRunRepository implements RunRepository {
     }
     if (filters?.waitingOn !== undefined && filters.waitingOn.length > 0) {
       const steps = stepsForWaitingOn(filters.waitingOn);
-      // No catalog step maps to the requested waiting class → no row can match.
-      conditions.push(steps.length > 0 ? inArray(runs.currentStep, steps) : sql`1 = 0`);
+      let waiting: SQL = steps.length > 0 ? inArray(runs.currentStep, steps) : sql`1 = 0`;
+      if (filters.waitingOn.includes('system')) waiting = or(waiting, recoveryCiWait)!;
+      else if (filters.waitingOn.includes('human')) waiting = and(waiting, sql`NOT ${recoveryCiWait}`)!;
+      conditions.push(waiting);
     }
     if (options.cursor !== undefined) {
       // Continue the createdAt DESC, id DESC ordering strictly after the cursor position.
@@ -838,7 +852,7 @@ export class DrizzleRunRepository implements RunRepository {
     // Join run → topic → conversation once for the whole page so projectId resolution and project
     // filtering stay a constant number of queries (never one read per run).
     const rows = this.#database.drizzle
-      .select({ run: runs, projectId: conversations.projectId, title: topics.title })
+      .select({ run: runs, projectId: conversations.projectId, title: topics.title, recoveryCiWait })
       .from(runs)
       .innerJoin(topics, and(eq(runs.topicId, topics.id), eq(runs.tenant, topics.tenant)))
       .innerJoin(conversations, and(eq(topics.conversationId, conversations.id), eq(topics.tenant, conversations.tenant)))
@@ -849,7 +863,8 @@ export class DrizzleRunRepository implements RunRepository {
       .all();
 
     const page = rows.slice(0, limit);
-    const mapped = page.map((row) => this.#rowToRun(row.run, row));
+    const mapped = page.map(row => ({ ...this.#rowToRun(row.run, row),
+      ...(row.recoveryCiWait ? { waitingOn: 'system' as const } : {}) }));
     if (rows.length > limit && page.length > 0) {
       const last = page[page.length - 1]!;
       return { runs: mapped, nextCursor: { createdAt: last.run.createdAt, id: last.run.id } };

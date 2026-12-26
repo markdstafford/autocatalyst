@@ -1,3 +1,4 @@
+import { projectRepairRecovery, publicRepairRecoveryCheckpoint, readRepairRecovery } from './repair-recovery.js';
 import type { VerificationActivity } from '@autocatalyst/api-contract';
 import { withoutCiSettleMetadata } from './ci-repair-settle.js';
 import { CandidateRefusal, exactCandidate, projectCandidateActivity, publicCandidateCheckpoint } from './exact-candidate.js';
@@ -421,6 +422,7 @@ function mapOrchestratorErrorCode(code: OrchestratorErrorCode): ControlPlaneServ
       return 'forbidden';
     case 'missing_run':
       return 'not_found';
+    case 'conflict':
     case 'active_run_conflict':
     case 'docs_not_ready':
       return code;
@@ -526,7 +528,8 @@ function withDerivedWaitingOn(run: Run): Run {
   if (definition === null) {
     throw persistenceFailed(`Unknown run step '${run.currentStep}'.`);
   }
-  return { ...run, waitingOn: definition.waitingOn };
+  return { ...run, waitingOn: run.currentStep === 'implementation.awaiting_input' && run.waitingOn === 'system'
+    ? 'system' : definition.waitingOn };
 }
 
 /**
@@ -762,7 +765,7 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       throw new ControlPlaneServiceError('forbidden', 'Run not accessible.');
     }
 
-    return { run: mapRunToApiRun(run, await this.#resolveRunContext(run)) };
+    return { run: await this.#mapRunRead(run) };
   }
 
   async getRunWorkflow({ principal, runId }: ServiceGetRunWorkflowInput): Promise<RunWorkflowResponse> {
@@ -786,6 +789,13 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       throw persistenceFailed('Failed to resolve run workflow.', error);
     }
     throw persistenceFailed('Run workflow is unavailable.');
+  }
+
+  async #mapRunRead(run: Run) {
+    const active = run.currentStep === 'implementation.awaiting_input'
+      ? await this.#runs.findLatestOpenRunStep?.({ runId: run.id, step: run.currentStep }) : undefined;
+    return mapRunToApiRun(readRepairRecovery(active)?.phase === 'ci_check_pending' ? { ...run, waitingOn: 'system' } : run,
+      await this.#resolveRunContext(run));
   }
 
   async listRunSteps(input: ServiceListRunStepsInput): Promise<ServiceListRunStepsResult> {
@@ -822,6 +832,8 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       return { ...rest, waiting: { ...waiting, runIds: readable.filter(id => id !== undefined) } };
     };
     return { steps: await Promise.all(steps.map(async step => {
+      const recovery = projectRepairRecovery(step, steps);
+      if (recovery) return { ...step, repairRecovery: recovery, checkpointResult: null };
       const proof = projectCandidateActivity(step, run);
       const exact = { ...(proof ? { candidateActivity: proof } : {}),
         ...(step.id === candidateSurface?.id ? candidateOffer : {}) };
@@ -859,7 +871,7 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       const reviewNotes = step.step === 'spec.author' ? projectSpecReviewNotes(step) : projectBuildReviewNotes(step);
       return { ...step, ...exact, ...(reviewNotes ? { reviewNotes } : {}), ...(testEditEvidence ? { testEditEvidence } : {}), ...(pauseRef ? { buildPauseVerificationStepId: pauseRef } : {}),
         ...(pauseEvidence ? { systemActivity: [...step.systemActivity ?? [], pauseEvidence] } : {}),
-        ...(draft ? { draftReview: draft } : {}), ...(activity ? { draftActivity: activity } : {}), ...(confirmedHead.success ? { confirmedHeadSha: confirmedHead.data } : {}), checkpointResult: publicCandidateCheckpoint(publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(withoutCiSettleMetadata(withoutTestEditEvidence(step.checkpointResult)))))), ...(ref ? { verificationStepId: ref } : {}) };
+        ...(draft ? { draftReview: draft } : {}), ...(activity ? { draftActivity: activity } : {}), ...(confirmedHead.success ? { confirmedHeadSha: confirmedHead.data } : {}), checkpointResult: publicCandidateCheckpoint(publicSpecCheckpoint(publicBuildCheckpoint(publicDraftCheckpoint(withoutCiSettleMetadata(withoutTestEditEvidence(publicRepairRecoveryCheckpoint(step.checkpointResult))))))), ...(ref ? { verificationStepId: ref } : {}) };
     })) };
   }
 
@@ -1539,7 +1551,7 @@ export class DefaultControlPlaneService implements ControlPlaneService {
         try {
           return runPullRequestRefreshResponseSchema.parse({
             pullRequest: result.pullRequest,
-            run: mapRunToApiRun(result.run, await this.#resolveRunContext(result.run))
+            run: await this.#mapRunRead(result.run)
           });
         } catch {
           throw persistenceFailed('Failed to project refreshed run pull request.');
@@ -1583,9 +1595,27 @@ export class DefaultControlPlaneService implements ControlPlaneService {
     });
     if (!decision.allowed) throw new ControlPlaneServiceError('forbidden', 'Not authorized to reply to runs.');
 
-    const principal = requireNonModelPrincipal(input.principal);
     const run = await this.#runs.findById(input.runId);
     if (run === null || run.tenant !== input.tenant) throw new ControlPlaneServiceError('not_found', `Run '${input.runId}' not found.`);
+    const pauseStepId = 'pauseStepId' in input.request ? input.request.pauseStepId : undefined;
+    const recoveryReply = input.request.kind === 'verify_current_branch' ||
+      (run.currentStep === 'implementation.awaiting_input' || pauseStepId !== undefined) &&
+      (await this.#runSteps.listByRun(run.id)).some(step => readRepairRecovery(step) && (step.endedAt === null || step.id === pauseStepId));
+    if (recoveryReply) {
+      const principal = input.principal;
+      if (principal.kind !== 'human') throw new ControlPlaneServiceError('forbidden', 'Only human operators may reply to repair recovery.');
+      try {
+        const result = await this.#orchestrator.replyToRun({ runId: run.id, tenant: run.tenant, principal, request: input.request });
+        const pending = readRepairRecovery(result.runStep)?.phase === 'ci_check_pending';
+        const mapped = mapRunToApiRun(result.run, await this.#resolveRunContext(result.run));
+        return runReplyResponseSchema.parse({ run: pending ? { ...mapped, waitingOn: 'system' } : mapped, classification: result.classification });
+      } catch (error) {
+        if (error instanceof OrchestratorError) throw new ControlPlaneServiceError(mapOrchestratorErrorCode(error.code), error.message,
+          { details: error.details, cause: error });
+        throw error;
+      }
+    }
+    const principal = requireNonModelPrincipal(input.principal);
     if (input.request.kind === 'accept_candidate') {
       if (principal.kind !== 'human') throw new ControlPlaneServiceError('forbidden', 'Only human operators may accept an exact candidate.');
       try {
@@ -1826,7 +1856,8 @@ export class DefaultControlPlaneService implements ControlPlaneService {
         const resumed = await this.#orchestrator.resumeRepair({ runId: run.id, tenant: run.tenant, principal: input.principal });
         if (resumed) return { run: mapRunToApiRun(resumed.run, await this.#resolveRunContext(resumed.run)), mode: 'resume' };
       } catch (error) {
-        if (error instanceof OrchestratorError) throw new ControlPlaneServiceError(mapOrchestratorErrorCode(error.code), error.message);
+        if (error instanceof OrchestratorError) throw new ControlPlaneServiceError(mapOrchestratorErrorCode(error.code), error.message,
+          { details: error.details, cause: error });
         if (isActiveRunConflictError(error)) throw new ControlPlaneServiceError('conflict', 'Another run is active on this topic.');
         throw error;
       }

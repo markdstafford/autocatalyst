@@ -33,6 +33,10 @@ export const runReplyRequestSchema = z.discriminatedUnion('kind', [
     pauseStepId: z.string().min(1).optional()
   }).strict(),
   z.object({
+    kind: z.literal('verify_current_branch'),
+    pauseStepId: z.string().min(1)
+  }).strict(),
+  z.object({
     kind: z.literal('accept_candidate'),
     pauseStepId: z.string().min(1),
     candidateSha: verificationShaSchema,
@@ -61,7 +65,7 @@ export const runReplyClassificationSchema = z.object({
   directive: z.enum(['advance', 'revise']),
   target: feedbackTargetSchema.optional(),
   createdFeedbackId: z.string().min(1).optional(),
-  pauseKind: z.enum(['convergence_escalation', 'spec_question']).optional()
+  pauseKind: z.enum(['convergence_escalation', 'spec_question', 'repair_recovery']).optional()
 }).strict();
 
 export const runReplyResponseSchema = z.object({

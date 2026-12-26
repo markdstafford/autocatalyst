@@ -1,3 +1,4 @@
+import { readRepairRecovery } from './repair-recovery-record.js';
 import { ciRerunActivity, isLiveRerun, latestCiReruns } from './ci-repair-rerun.js';
 import { ciSettleRecord } from './ci-repair-settle.js';
 import { draftReview } from './early-draft.js';
@@ -98,13 +99,15 @@ export function createPrActivityReader(input: {
       ? pr.publicationStage === 'draft' ? pr.draft?.headSha
         : await input.pullRequests.readPublishedHead?.({ tenant: run.tenant, runId: run.id, pullRequestId: pr.id })
       : undefined;
+    const recoveryWait = steps.find(step => step.endedAt === null && readRepairRecovery(step)?.phase === 'ci_check_pending');
     if (pr?.tenant === run.tenant) for (const record of latestCiReruns(steps).values()) {
       if (record.pullRequestId !== pr.id || record.state === 'prepared' || !indexed.has(record.originId)) continue;
       const decided = [...entries.values()].some(items => items.some(entry =>
         entry.kind === 'repair_trigger' && entry.cause === 'ci_failure' && entry.headSha === record.headSha ||
         entry.kind === 'ci_decision' && entry.headSha === record.headSha));
-      const active = currentGate?.id === record.originId && record.headSha === liveHead && !decided &&
-        obj(obj(currentGate.checkpointResult)['prRepairHealth'])['status'] !== 'external_head';
+      const active = record.headSha === liveHead && (recoveryWait?.id === record.originId ||
+        currentGate?.id === record.originId && !decided &&
+        obj(obj(currentGate.checkpointResult)['prRepairHealth'])['status'] !== 'external_head');
       const visible = isLiveRerun(record) && !active
         ? { ...record, state: 'superseded' as const,
           reason: run.terminal || pr.state !== 'open' ? 'run_ended' as const

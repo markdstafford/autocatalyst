@@ -153,6 +153,7 @@ function deriveRound(input: RunWorkInput): number {
 }
 
 function derivePhase(input: RunWorkInput): string | null {
+  if (input.recoveryReviewStep) return 'implementation';
   // Use the step's phase prefix (first segment before the dot), or null if not present.
   const step = input.run.currentStep;
   if (step === 'repair') return 'implementation';
@@ -316,7 +317,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
               phase: derivePhase(input),
               ...(attemptId ? { attemptId } : {}),
               ...issueEvidence,
-              step: input.run.currentStep,
+              step: input.recoveryReviewStep ?? input.run.currentStep,
               role: deriveRole(input) as 'implementer' | 'reviewer',
               round: deriveRound(input),
               startedAt: preTerminalMeta.startedAt,
@@ -337,7 +338,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
           options.logger?.error(
             {
               runId: input.runId,
-              step: input.run.currentStep,
+              step: input.recoveryReviewStep ?? input.run.currentStep,
               role: deriveRole(input),
               errorName: recordError instanceof Error ? recordError.name : 'UnknownError',
               ...(recordError instanceof ExecutionSessionRecordingError && recordError.code !== undefined
@@ -519,7 +520,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
               phase: derivePhase(input),
               ...(attemptId ? { attemptId } : {}),
               ...issueEvidence,
-              step: input.run.currentStep,
+              step: input.recoveryReviewStep ?? input.run.currentStep,
               role: deriveRole(input) as 'implementer' | 'reviewer',
               round: deriveRound(input),
               startedAt: meta.startedAt,

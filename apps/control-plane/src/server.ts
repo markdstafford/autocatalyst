@@ -2029,6 +2029,7 @@ export async function createControlPlaneServer(
             }
             if (input.run.currentStep === 'pr.finalize') return [
               input.publicationReview ? publicationReviewSnapshotPrompt(input.publicationReview) : '',
+              workInput.recoveryReviewStep ? 'Review this replacement after host verification. This is not approval or publication.' : '',
               input.repairReapproval ? 'A human expressly confirmed the material change at renewed implementation review. Recheck this exact candidate; report any remaining material or technical blocker.' : '',
               prFinalizePrompt ?? 'Return a JSON publication review verdict from this read-only turn.'
             ].filter(Boolean).join('\n\n');

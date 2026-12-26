@@ -1,3 +1,4 @@
+import { repairRecoveryRecordSchema } from './repair-recovery-record.js';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
@@ -195,6 +196,9 @@ export const verificationCheckpointSchema = z.object({
   exactCandidate: z.unknown().optional(),
   repair: repairOccurrenceSchema.optional(),
   lastCheck: repairLastCheckSchema.optional(),
+  repairRecheck: repairRecoveryRecordSchema.optional(),
+  safeRecoveryTimeout: z.literal(true).optional(),
+  recoveryReview: z.object({ findings: z.array(z.string().max(4096)).max(50) }).strict().optional(),
   activity: verificationActivitySchema,
   pin: declarationPinSchema.optional(),
   repairHandoff: repairHandoffSchema.optional(),
