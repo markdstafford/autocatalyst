@@ -103,6 +103,8 @@ serves `bug` and `chore`. A complexity classification placed after planning, whi
 or coarse continuation, is a deferred conditional branch the transition rule is designed to express,
 taken when a workflow needs it; the straight-line tables stand without it (ADR-025, ADR-026).
 
+When a host check fails, Autocatalyst can run it once more. If setup for that rerun fails, Autocatalyst tries setup up to two more times. If setup still fails, the run stops and reports the setup failure. It doesn't rerun the check or start a repair.
+
 ## Roles and convergence within a step
 
 A step carries one or more **roles** (`run`). A producing step (`spec.author`, `implementation.build`)

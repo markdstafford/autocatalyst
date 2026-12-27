@@ -28,11 +28,20 @@ export interface PublicationWorkspace {
   readonly token: string;
 }
 
+export type IntegrationFetchCause = 'target_missing' | 'access_refused' | 'dns_unavailable' |
+  'connection_unavailable' | 'fetch_timeout' | 'remote_unavailable' | 'fetch_unknown' | 'fetch_configuration_invalid';
+
+export interface IntegrationFetchFailure {
+  readonly cause: IntegrationFetchCause;
+  readonly exitCode?: number;
+  readonly signal?: 'SIGTERM' | 'SIGKILL' | 'SIGINT' | 'SIGHUP' | 'SIGPIPE' | 'unknown';
+}
+
 export type PublicationIntegration =
   | { readonly kind: 'integrated'; readonly sourceSha: string; readonly targetSha: string; readonly headSha: string }
   | { readonly kind: 'conflict'; readonly sourceSha: string; readonly targetSha: string; readonly paths: readonly string[]; readonly cleanup: 'restored' | 'inspection_required'; readonly retained?: true }
   | { readonly kind: 'target_changed'; readonly sourceSha: string; readonly targetSha: string }
-  | { readonly kind: 'target_unverified'; readonly sourceSha?: string }
+  | { readonly kind: 'target_unverified'; readonly sourceSha?: string; readonly fetchFailure?: IntegrationFetchFailure }
   | { readonly kind: 'workspace_unavailable'; readonly candidateChanged?: true; readonly hold?: boolean; readonly sourceSha?: string; readonly targetSha?: string };
 
 /** Exact host commit range; merge scopes come only from the retained integration occurrence. */
@@ -55,6 +64,8 @@ export interface PublicationGitPort {
     readonly retainConflictFor?: string;
     readonly pinnedTarget?: string;
     readonly exactCandidate?: boolean;
+    /** Called immediately before a remote fetch, after lease acquisition and Git preflight. */
+    readonly admitFetch?: () => boolean;
     readonly pin?: (sourceSha: string, targetSha: string) => Promise<boolean>;
   }): Promise<PublicationIntegration>;
   repairReviewDiff?(input: PublicationWorkspace, sourceSha: string, candidateSha: string): Promise<string>;

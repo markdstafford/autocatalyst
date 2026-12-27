@@ -11,8 +11,9 @@ function unavailable(code: Exclude<VerificationNoLaunch, { name: string }>['code
 }
 
 export function createDeploymentVerification(config: VerificationDeploymentConfig, toolchainPath: string, roots: readonly string[],
-  warn?: Parameters<typeof createNativeVerification>[1], places?: VerificationPlaces, identity?: NativeProcessIdentity) {
-  const native = createNativeVerification(toolchainPath, warn, places, identity);
+  warn?: Parameters<typeof createNativeVerification>[1], places?: VerificationPlaces, identity?: NativeProcessIdentity,
+  sleep?: Parameters<typeof createNativeVerification>[4]) {
+  const native = createNativeVerification(toolchainPath, warn, places, identity, sleep);
   const policy = config.sandbox === 'local_ubuntu_vm' ? new VmQualificationPolicy(config.qualificationFile, roots) : undefined;
   const admit: NonNullable<VerificationExecutionPort['admit']> = async input => {
     if (config.sandbox === 'disabled') return unavailable('sandbox_disabled');

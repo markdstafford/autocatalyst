@@ -86,7 +86,7 @@ export interface RunRoleWorkInput extends RunWorkInput {
 
 /** A drained launch that never produced a usable role result. */
 export type RepairSessionFailure = {
-  readonly kind: 'result_missing' | 'result_invalid' | 'transient_provider';
+  readonly kind: 'result_missing' | 'result_invalid' | 'transient_provider' | 'session_lost';
   readonly reason: string;
   readonly resultReason?: string;
   readonly providerStatus?: number;

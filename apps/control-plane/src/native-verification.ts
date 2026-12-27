@@ -207,8 +207,10 @@ async function runPhase(input: {
 
 /** Trusted native fallback; disposable directories and environment hygiene are not isolation. */
 export function createNativeVerification(toolchainPath: string, warn?: (fields: {
-  occurrenceId: string; stage: 'progress' | 'entry' | 'pack' | 'lease'; code: string;
-}) => void, places?: VerificationPlaces, identity = nativeProcessIdentity): VerificationExecutionPort {
+  occurrenceId: string; stage: 'progress' | 'entry' | 'pack' | 'lease' | 'rerun_setup'; code: string;
+  runId?: string; commandIndex?: number; retry?: number; delayMs?: number; exitCode?: number | null;
+}) => void, places?: VerificationPlaces, identity = nativeProcessIdentity,
+sleep: (ms: number, signal: AbortSignal) => Promise<void> = (ms, signal) => delay(ms, undefined, { signal })): VerificationExecutionPort {
   const platform = verificationPlatformSchema.safeParse(process.platform);
   const path = toolchainPath.split(delimiter).filter(isAbsolute).join(delimiter) || '/usr/bin:/bin';
   return {
@@ -286,11 +288,22 @@ export function createNativeVerification(toolchainPath: string, warn?: (fields: 
         const file = await open(packPath, 'wx', 0o600);
         try { await runGit(input.repoRoot, ['pack-objects', '--stdout', '--revs'], { input: candidate, output: file.fd }); }
         finally { await file.close(); }
-        const runEntry = async (index: number, attempt: number): Promise<VerificationExecutionResult | 'rerun' | undefined> => {
+        const retryCustodyCurrent = () => {
+          try {
+            lease.assertNativeIdle();
+            place?.assertIdle();
+            return !verificationLeaseHeld(join(admin, integrationLeaseName));
+          } catch { return false; }
+        };
+        const runEntry = async (index: number, attempt: number): Promise<VerificationExecutionResult | 'rerun' | 'setup_retry' | undefined> => {
           const entry = input.declaration[index]!;
           if (cleanupFailed) return blocked('verification_cleanup_failed');
           if (input.signal.aborted) return { outcome: 'canceled', phases };
           if (!await input.authorize()) return blocked('verification_executor_unavailable');
+          if (attempt === 2 && !retryCustodyCurrent()) {
+            hold = true;
+            return blocked('verification_process_state_unknown', true);
+          }
           const entryScope = await createNativeScratch(root, 'entry');
           const entryRoot = entryScope.path;
           try {
@@ -314,7 +327,8 @@ export function createNativeVerification(toolchainPath: string, warn?: (fields: 
                 if (!await input.authorize()) return blocked('verification_executor_unavailable');
                 if (input.signal.aborted) return { outcome: 'canceled', phases };
                 if (input.reportProgress) {
-                  phases[phaseIndex] = { ...evidence, status: 'running', command: declaration.command, platform: hostPlatform, logKey };
+                  phases[phaseIndex] = { commandIndex: index, attempt: evidence.attempt, phase: evidence.phase, name: evidence.name,
+                    status: 'running', command: declaration.command, platform: hostPlatform, logKey };
                   if (!await progress()) {
                     phases[phaseIndex] = evidence;
                     return blocked('verification_progress_failed');
@@ -324,6 +338,11 @@ export function createNativeVerification(toolchainPath: string, warn?: (fields: 
                     if (input.signal.aborted) return { outcome: 'canceled', phases };
                     return blocked('verification_executor_unavailable');
                   }
+                }
+                if (attempt === 2 && !retryCustodyCurrent()) {
+                  hold = true;
+                  phases[phaseIndex] = evidence;
+                  return blocked('verification_process_state_unknown', true);
                 }
                 result = await runPhase({ ...declaration, cwd: prepared.checkout, env, signal: input.signal, file: fd, lease, place });
                 hold = result.hold;
@@ -351,6 +370,11 @@ export function createNativeVerification(toolchainPath: string, warn?: (fields: 
               if (!passed) {
                 if (attempt === 1 && evidence.phase === 'check' && !termination && !hold &&
                     unchanged && result.exitCode !== null && result.exitCode !== 0 && result.signal === null) return 'rerun';
+                if (attempt === 2 && evidence.phase === 'setup') {
+                  if (!termination && !hold && unchanged && result.exitCode !== null && result.exitCode !== 0 &&
+                      result.signal === null) return 'setup_retry';
+                  return blocked(hold ? 'verification_process_state_unknown' : 'verification_evidence_unavailable', hold);
+                }
                 return { outcome: 'failed', phases, hold };
               }
             }
@@ -377,9 +401,26 @@ export function createNativeVerification(toolchainPath: string, warn?: (fields: 
               ...first.map(({ phase, name, commandIndex }) => ({ phase, name, commandIndex, attempt: 2, status: 'not_run' as const })));
             try { await input.reserveRerun?.(index, phases); }
             catch (error) { diagnose('progress', error); return blocked('verification_progress_failed'); }
-            result = await runEntry(index, 2);
+            for (let retry = 0; ; retry++) {
+              result = await runEntry(index, 2);
+              if (result !== 'setup_retry') break;
+              if (hold || lease.groupIsLive()) return blocked('verification_process_state_unknown', true);
+              if (cleanupFailed) return blocked('verification_cleanup_failed');
+              if (input.signal.aborted) return { outcome: 'canceled', phases };
+              const delayMs = [30_000, 120_000][retry] ?? 0;
+              const code = phases.find(phase => phase.commandIndex === index && phase.attempt === 2 && phase.phase === 'setup')?.exitCode;
+              try {
+                warn?.({ occurrenceId: input.occurrenceId, ...(input.runId ? { runId: input.runId } : {}), stage: 'rerun_setup',
+                  code: 'verification_rerun_setup_failed', commandIndex: index, retry, delayMs,
+                  exitCode: typeof code === 'number' && Number.isInteger(code) && code >= 0 && code <= 255 ? code : null });
+              } catch { /* Diagnostics do not own verification. */ }
+              if (!delayMs) return blocked('verification_rerun_setup_failed');
+              await sleep(delayMs, input.signal);
+              if (input.signal.aborted) return { outcome: 'canceled', phases };
+              if (lease.groupIsLive()) return blocked('verification_process_state_unknown', true);
+            }
           }
-          if (result && result !== 'rerun') return result;
+          if (result && result !== 'rerun' && result !== 'setup_retry') return result;
         }
         return { outcome: 'passed', phases };
       };

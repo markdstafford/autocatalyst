@@ -1,3 +1,4 @@
+import { setTimeout as integrationDelay } from 'node:timers/promises';
 import { redactReviewedEvidence } from './reviewed-handoff.js';
 import { guidanceBlocker, hostFailureBasis, readRepairRecheck, readRepairRecovery, recoveryBasisSchema,
   sameVerificationBinding, type RecoveryBasis, type RepairRecoveryRecord } from './repair-recovery.js';
@@ -424,6 +425,10 @@ export interface DefaultOrchestratorOptions {
   readonly verification?: { readonly executor: VerificationExecutionPort; prepare(run: Run): Promise<void> };
   readonly unitOfWork?: RunUnitOfWork;
   readonly clock?: () => string;
+  readonly integrationRetryTiming?: {
+    now(): number;
+    sleep(ms: number, signal: AbortSignal): Promise<void>;
+  };
   readonly eventIdGenerator?: () => string;
   readonly isActiveRunConflict?: (error: unknown) => boolean;
   readonly logger?: { warn(message: string, details?: unknown): void; info?(message: string, details?: unknown): void };
@@ -516,6 +521,7 @@ export class DefaultOrchestrator implements Orchestrator {
   readonly #verification: DefaultOrchestratorOptions['verification'];
   readonly #unitOfWork: RunUnitOfWork | undefined;
   readonly #clock: (() => string) | undefined;
+  readonly #integrationRetryTiming: NonNullable<DefaultOrchestratorOptions['integrationRetryTiming']>;
   readonly #eventIdGenerator: (() => string) | undefined;
   readonly #isActiveRunConflict: (error: unknown) => boolean;
   readonly #logger: DefaultOrchestratorOptions['logger'];
@@ -558,6 +564,9 @@ export class DefaultOrchestrator implements Orchestrator {
     this.#unitOfWork = options.unitOfWork;
     this.#autoDispatchEnabled = options.autoDispatch?.enabled !== false;
     this.#clock = options.clock;
+    this.#integrationRetryTiming = options.integrationRetryTiming ?? {
+      now: () => performance.now(), sleep: (ms, signal) => integrationDelay(ms, undefined, { signal })
+    };
     this.#eventIdGenerator = options.eventIdGenerator;
     this.#isActiveRunConflict = options.isActiveRunConflict ?? defaultIsActiveRunConflict;
     this.#logger = options.logger;
@@ -3075,7 +3084,18 @@ export class DefaultOrchestrator implements Orchestrator {
       if (signal.aborted || !await this.#dispatchSourceMatches(source)) throw new StaleDispatchError();
       if (expectedSource !== undefined) activity.sourceSha = expectedSource;
       let pinRefusal: 'target_changed' | 'remote_head_changed' | 'publication_unproved' | undefined;
-      const integrated = await git.integrate(workspace, expectedSource, {
+      const timing = this.#integrationRetryTiming;
+      let deadline: number | undefined;
+      let tries = 0;
+      let unknownRetries = 0;
+      const integrate = () => git.integrate(workspace, expectedSource, {
+        admitFetch: () => {
+          const now = timing.now();
+          if (signal.aborted || (deadline !== undefined && now >= deadline)) return false;
+          deadline ??= now + 15 * 60_000;
+          tries++;
+          return true;
+        },
         signal,
         ...(lastCheck || exact?.mustKeepHead ? { exactCandidate: true } : {}),
         ...(lane && position?.position === 'before' ? {
@@ -3111,7 +3131,33 @@ export class DefaultOrchestrator implements Orchestrator {
           return (await commit(() => repository.updateCheckpoint({ ...scope, runStepId: stepId, checkpointResult: state as JsonValue }))) !== undefined;
         }
       });
-      if (pinRefusal) return block(pinRefusal);
+      let integrated = await integrate();
+      while (integrated.kind === 'target_unverified' && integrated.fetchFailure && deadline !== undefined) {
+        const { cause, exitCode, signal: exitSignal } = integrated.fetchFailure;
+        const retryable = cause === 'fetch_unknown' ? unknownRetries++ < 2 :
+          cause === 'dns_unavailable' || cause === 'connection_unavailable' || cause === 'fetch_timeout' || cause === 'remote_unavailable';
+        const remaining = deadline - timing.now();
+        const waitMs = retryable && remaining > 0
+          ? Math.min(remaining, 5_000 * 2 ** Math.min(tries - 1, 5), 120_000) : 0;
+        this.#logger?.warn('Integration target fetch failed.', {
+          event: 'integration_target_fetch_failed', runId: run.id, runStepId: step.id, step: step.step,
+          cause, tries, exitCode, signal: exitSignal, delayMs: waitMs
+        });
+        if (waitMs === 0) break;
+        expectedSource ??= integrated.sourceSha;
+        if (!expectedSource) break;
+        try { await timing.sleep(waitMs, signal); }
+        catch (error) { if (!signal.aborted) throw error; }
+        if (signal.aborted || !await this.#dispatchSourceMatches(source)) throw new StaleDispatchError();
+        if (waitMs >= remaining || timing.now() >= deadline) break;
+        if (lane) {
+          const claimed = await deps.repairLane?.store.active(run.id);
+          if (claimed?.state !== 'claimed' || claimed.stepId !== step.id || claimed.laneId !== lane.laneId ||
+              claimed.ownerEpoch !== lane.ownerEpoch || claimed.ordinal !== lane.ordinal) throw new StaleDispatchError();
+        }
+        integrated = await integrate();
+      }
+      if (pinRefusal && !(integrated.kind === 'workspace_unavailable' && integrated.hold)) return block(pinRefusal);
       if (integrated.kind === 'workspace_unavailable') {
         if (exact) {
           const reason = integrated.hold ? 'workspace_held' : await this.#checkCandidatePins(run, exact) ??

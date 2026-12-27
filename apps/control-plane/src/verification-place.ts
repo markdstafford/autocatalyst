@@ -145,6 +145,10 @@ export class VerificationPlace {
         observed.dir.dev !== this.#directory.dev) throw new Error('verification_place_changed');
     return observed;
   }
+  assertIdle() {
+    const { owner } = this.active();
+    if (owner.inspectionRequired || owner.group !== undefined) throw new Error('verification_place_changed');
+  }
   recordGroup(group: NativeGroup) {
     this.active();
     this.owner.group = group;

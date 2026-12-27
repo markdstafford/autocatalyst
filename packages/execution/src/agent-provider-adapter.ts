@@ -148,7 +148,9 @@ export type ProviderConnectionErrorCode =
   | 'retry_exhausted'
   | 'transient_provider_failure'
   | 'non_transient_provider_failure'
-  | 'process_launch_failed';
+  | 'process_launch_failed'
+  | 'codex_session_lost'
+  | 'runner_close_failed';
 
 export type ProviderProtocolErrorCode =
   | 'event_mapping_failed'
@@ -187,6 +189,20 @@ export class ProviderConnectionError extends Error {
   ) {
     super(message);
     this.name = 'ProviderConnectionError';
+  }
+}
+
+/** Host-only diagnostics. A session loss is emitted only after local writer shutdown. */
+export type CodexSessionStage = 'launch' | 'initialize' | 'account' | 'thread' | 'submit' | 'active_turn';
+export type CodexSessionFailureKind = 'spawn_failed' | 'startup_no_reply' | 'request_refused' | 'transport_closed' |
+  'transport_error' | 'turn_failed' | 'invalid_protocol' | 'runtime_missing' | 'unsupported_version' | 'auth_refused' |
+  'configuration_refused' | 'sandbox_refused' | 'permanent_turn_error' | 'session_timeout' | 'canceled' | 'stop_unproved' | 'unknown';
+
+export class CodexSessionError extends ProviderConnectionError {
+  constructor(code: ProviderConnectionErrorCode, readonly stage: CodexSessionStage, readonly kind: CodexSessionFailureKind,
+    readonly observation: { exitCode?: number; signal?: string; turnStatus?: string } = {}) {
+    super(code, 'Codex app-server session failed.');
+    this.name = 'CodexSessionError';
   }
 }
 

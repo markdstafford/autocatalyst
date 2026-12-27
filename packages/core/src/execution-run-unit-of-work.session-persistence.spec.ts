@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { ExecutionContext } from '@autocatalyst/api-contract';
 import type { ExecutionBoundaryEvent, ExecutionEntryPoint, ExecutionEntryPointInput, RunnerSessionMetadata } from '@autocatalyst/execution';
-import { ClassifiedProviderFailureError, PreTerminalRunnerFailure, RunnerProtocolError } from '@autocatalyst/execution';
+import { CodexSessionError, ClassifiedProviderFailureError, PreTerminalRunnerFailure, RunnerProtocolError } from '@autocatalyst/execution';
 import type { Session } from '@autocatalyst/api-contract';
 import type { SessionRepository } from './domain-repositories.js';
 import type { RunWorkInput, RunWorkResult } from './orchestrator.js';
@@ -849,3 +849,42 @@ it('finishes cancelled reviewed custody as unaccepted and records only launched 
   expect(finish.mock.calls.map(([call]) => call.accepted)).toEqual([false, false]);
   expect(append).not.toHaveBeenCalled();
 });
+
+it.each(['exhausted', 'writer held', 'retired', 'cancel first', 'cancel second', 'build'] as const)(
+  'scopes the bounded Codex session relaunch: %s', async scenario => {
+    const failure = new PreTerminalRunnerFailure(new CodexSessionError('codex_session_lost', 'submit', 'startup_no_reply'),
+      { ...baseSessionMetadata, outcome: 'failed' });
+    const { entry, calls } = makeSequencedEntryPoint([{ throw: failure }]);
+    const execute = vi.spyOn(entry, 'execute');
+    const controller = new AbortController();
+    const finish = vi.fn(async () => scenario !== 'writer held');
+    let owns = true;
+    const sleep = vi.fn(async (ms: number) => {
+      expect(finish).toHaveBeenCalledTimes(calls());
+      if (scenario === 'retired') owns = false;
+      if (scenario === 'cancel first' && ms === 5_000 || scenario === 'cancel second' && ms === 30_000) controller.abort();
+    });
+    const run = makeInput().run;
+    const unit = createExecutionRunUnitOfWork({
+      execute: entry, resolveContext: async () => makeContext(), sleep,
+      reviewedAttempt: () => ({ prepare: async () => undefined, finish })
+    });
+    const result = await unit.run({
+      ...makeInput({ signal: controller.signal, run: { ...run, currentStep: scenario === 'build' ? 'implementation.build' : 'spec.author' } }),
+      role: 'implementer', round: 1,
+      ...(scenario === 'build' ? {} : {
+        specReview: { resultFile: 'fixture.json', focus: 'fixture' },
+        reviewedOccurrence: { id: 'occurrence', stillOwns: async () => owns }
+      })
+    } as RunWorkInput);
+    const attempts = scenario === 'exhausted' ? 3 : scenario === 'cancel second' ? 2 : 1;
+    expect(calls()).toBe(attempts);
+    expect(execute.mock.calls.map(([args]) => args.transportRetry)).toEqual([undefined, 1, 2].slice(0, attempts));
+    expect(finish).toHaveBeenCalledTimes(attempts);
+    expect(finish).toHaveBeenCalledWith(expect.objectContaining({ accepted: false }));
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual(scenario === 'writer held' || scenario === 'build' ? [] :
+      scenario === 'cancel first' || scenario === 'retired' ? [5_000] : [5_000, 30_000]);
+    if (scenario.startsWith('cancel') || scenario === 'retired') expect(result.directive).toBe('cancelled');
+    else expect(result).toMatchObject({ directive: 'fail', reason: scenario === 'writer held' ? 'runner_close_failed' : 'codex_session_lost' });
+  }
+);

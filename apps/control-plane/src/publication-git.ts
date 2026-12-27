@@ -5,18 +5,42 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { integrationLeaseName, processGroupExists, VerificationLease, verificationLeaseHeld, verificationLeaseName } from './verification-lease.js';
-import { fullGitSha, type PublicationGitPort, type PublicationReviewSnapshot, type PublicationWorkspace } from '@autocatalyst/core';
+import { fullGitSha, type IntegrationFetchCause, type IntegrationFetchFailure, type PublicationGitPort, type PublicationReviewSnapshot, type PublicationWorkspace } from '@autocatalyst/core';
 
 import { captureTestEditEvidence } from './repair-test-edit-git.js';
 
 const exec = promisify(execFile);
 const timeoutMs = 25_000;
 export const publicationReviewDirectoryPrefix = 'publication-review-';
-async function leasedGit(lease: VerificationLease, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal) {
+class IntegrationFetchError extends Error {
+  constructor(readonly evidence: IntegrationFetchFailure) {
+    super('publication_integration_fetch_failed');
+  }
+}
+
+function classifyIntegrationFetch(stderr: string): IntegrationFetchCause {
+  if (/^fatal: couldn't find remote ref /mu.test(stderr)) return 'target_missing';
+  if (/^fatal: (?:authentication failed|could not read (?:username|password)|repository .* not found|.*permission denied)|^(?:remote|error): (?:repository not found|permission to .* denied|access denied)|the requested URL returned error: (?:401|403|404)\b|permission denied \(publickey/imu.test(stderr)) return 'access_refused';
+  if (/(?:SSL )?certificate (?:problem|verification failed|verify failed|has expired|subject name matches)|bad owner or permissions|host key verification failed|remote host identification has changed|bad config|invalid config|unsupported protocol|protocol .* (?:not supported|not allowed)|^fatal: .* does not appear to be a git repository/imu.test(stderr)) return 'fetch_configuration_invalid';
+  if (/(?:the requested URL returned error:|HTTP) (?:408|429|500|502|503|504)\b/iu.test(stderr)) return 'remote_unavailable';
+  if (/could not resolve (?:host|proxy|hostname)|temporary failure in name resolution/iu.test(stderr)) return 'dns_unavailable';
+  if (/timed out|timeout was reached/iu.test(stderr)) return 'fetch_timeout';
+  if (/connection (?:reset|refused)|failed to connect|could not connect/iu.test(stderr)) return 'connection_unavailable';
+  return 'fetch_unknown';
+}
+
+async function leasedGit(lease: VerificationLease, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal, admitFetch?: () => boolean) {
   signal?.throwIfAborted();
-  const child = lease.launch('/usr/bin/git', args, { cwd, env });
+  if (admitFetch && !admitFetch()) throw new Error('publication_fetch_not_admitted');
+  const child = lease.launch('/usr/bin/git', args, { cwd, env: admitFetch ? { ...env, LC_ALL: 'C' } : env });
   const output: Buffer[] = [];
+  const diagnostics: Buffer[] = [];
   let bytes = 0;
+  let diagnosticBytes = 0;
+  let timedOut = false;
+  let overflow = false;
+  let drainUnproved = false;
+  let pipeDeadline: NodeJS.Timeout | undefined;
   let stopped = false;
   let escalation: NodeJS.Timeout | undefined;
   const stop = () => {
@@ -25,34 +49,59 @@ async function leasedGit(lease: VerificationLease, args: readonly string[], cwd:
     processGroupExists(child.pid, 'SIGTERM');
     escalation = setTimeout(() => {
       processGroupExists(child.pid, 'SIGKILL');
+      drainUnproved = true;
       child.stdout?.destroy();
       child.stderr?.destroy();
     }, 5000);
   };
-  const timer = setTimeout(stop, timeoutMs);
+  const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
   signal?.addEventListener('abort', stop, { once: true });
   if (signal?.aborted) stop();
   child.stdout?.on('data', (chunk: Buffer) => {
     bytes += chunk.length;
-    if (bytes > 8 * 1024 * 1024) stop();
+    if (bytes > 8 * 1024 * 1024) { overflow = true; stop(); }
     else output.push(chunk);
   });
-  child.stderr?.resume();
-  try {
-    const code = await new Promise<number | null>((accept, reject) => {
-      child.once('error', reject);
-      child.once('close', accept);
+  if (admitFetch) {
+    child.stderr?.on('data', (chunk: Buffer) => {
+      diagnosticBytes += chunk.length;
+      if (diagnosticBytes > 64 * 1024) { overflow = true; stop(); }
+      else diagnostics.push(chunk);
     });
-    if (lease.groupIsLive()) {
+    child.once('exit', () => { pipeDeadline = setTimeout(stop, 500); });
+  } else child.stderr?.resume();
+  try {
+    const { code, killedBy } = await new Promise<{ code: number | null; killedBy: NodeJS.Signals | null }>((accept, reject) => {
+      child.once('error', reject);
+      child.once('close', (code, killedBy) => accept({ code, killedBy }));
+    });
+    const lingering = lease.groupIsLive();
+    if (lingering) {
       stop();
       const deadline = performance.now() + 5500;
       while (lease.groupIsLive() && performance.now() < deadline) await delay(50);
     }
-    if (!lease.groupIsLive()) lease.clearGroup();
+    if (admitFetch && drainUnproved) throw new Error('publication_fetch_drain_unproved');
+    if (!lease.groupIsLive()) {
+      try { lease.clearGroup(); }
+      catch { throw new Error('publication_fetch_drain_unproved'); }
+    }
+    signal?.throwIfAborted();
+    if (admitFetch && !overflow && !lingering) {
+      const exitCode = typeof code === 'number' && Number.isInteger(code) && code >= 0 && code <= 255 ? code : undefined;
+      if (timedOut) throw new IntegrationFetchError({ cause: 'fetch_timeout',
+        ...(exitCode === undefined ? {} : { exitCode }),
+        ...(killedBy ? { signal: killedBy === 'SIGTERM' || killedBy === 'SIGKILL' || killedBy === 'SIGINT' ||
+          killedBy === 'SIGHUP' || killedBy === 'SIGPIPE' ? killedBy : 'unknown' } : {}) });
+      if (!stopped && exitCode !== undefined && exitCode !== 0) {
+        throw new IntegrationFetchError({ cause: classifyIntegrationFetch(Buffer.concat(diagnostics).toString('utf8')), exitCode });
+      }
+    }
     if (stopped || code !== 0 || lease.groupIsLive()) throw new Error('publication_git_interrupted');
     return Buffer.concat(output).toString('utf8');
   } finally {
     clearTimeout(timer);
+    clearTimeout(pipeDeadline);
     clearTimeout(escalation);
     signal?.removeEventListener('abort', stop);
   }
@@ -234,13 +283,13 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
     }
   }
 
-  async function git(input: PublicationWorkspace, args: readonly string[], remote = false, authorize?: () => Promise<boolean>, checkedBinding = false, lease?: VerificationLease, signal?: AbortSignal): Promise<string> {
+  async function git(input: PublicationWorkspace, args: readonly string[], remote = false, authorize?: () => Promise<boolean>, checkedBinding = false, lease?: VerificationLease, signal?: AbortSignal, admitFetch?: () => boolean): Promise<string> {
     const { cwd, env, config } = await gitContext(input, remote);
     const local = async (command: readonly string[]) =>
       (await exec('/usr/bin/git', [...config, ...command], { cwd, env, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 })).stdout;
     if (!checkedBinding) await verifyGitBinding(input, local);
     if (authorize !== undefined && !await authorize()) throw new Error('repair_claim_retired');
-    return lease ? leasedGit(lease, [...config, ...args], cwd, env, signal) : local(args);
+    return lease ? leasedGit(lease, [...config, ...args], cwd, env, signal, admitFetch) : local(args);
   }
 
   async function requireIdleGit(input: PublicationWorkspace, retainedMerge = false) {
@@ -549,13 +598,13 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
       return remoteHead(input, input.branch).catch(() => null);
     },
     async integrate(input, expectedSource, options) {
-      let lease: VerificationLease | undefined;
-      try { lease = VerificationLease.acquire(await integrationLeasePath(input)); }
-      catch { return { kind: 'workspace_unavailable' }; }
+      const lease = await integrationLeasePath(input).then(path => VerificationLease.acquire(path))
+        .catch(() => null);
+      if (lease === null) return { kind: 'workspace_unavailable' };
       if (!lease) return { kind: 'workspace_unavailable', hold: true };
       let inspectionRequired = false;
       let keepLease = false;
-      try {
+      const integrateUnderLease = async (): ReturnType<PublicationGitPort['integrate']> => {
         if (options?.exactCandidate && verificationLeaseHeld(await leasePath(input, verificationLeaseName))) {
           return { kind: 'workspace_unavailable', hold: true };
         }
@@ -577,18 +626,36 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
           } catch { return { kind: 'target_unverified', sourceSha }; }
         } else {
           const pin = `refs/autocatalyst/integration/${randomUUID()}`;
+          let failed: IntegrationFetchFailure | undefined;
+          let resolved: string | undefined;
+          const canFetch = options?.admitFetch;
+          let mayHaveFetched = !canFetch;
+          const admitFetch = canFetch ? () => { mayHaveFetched = canFetch(); return mayHaveFetched; } : undefined;
           try {
-            await git(input, ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--refmap=', '--', input.remote, `${ref(input.base)}:${pin}`], true, undefined, false, lease, options?.signal);
-            targetSha = sha(await git(input, ['rev-parse', '--verify', `${pin}^{commit}`]));
-          } catch {
-            if (lease.groupIsLive()) {
+            await git(input, ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--refmap=', '--', input.remote, `${ref(input.base)}:${pin}`], true, undefined, false,
+              lease, options?.signal, admitFetch);
+            resolved = sha(await git(input, ['rev-parse', '--verify', `${pin}^{commit}`]));
+          } catch (error) {
+            if (lease.groupIsLive() || (error instanceof Error && error.message === 'publication_fetch_drain_unproved')) {
               inspectionRequired = true;
               return { kind: 'workspace_unavailable', sourceSha, hold: true };
             }
-            return { kind: 'target_unverified', sourceSha };
-          } finally {
-            if (!lease.groupIsLive()) await git(input, ['update-ref', '-d', pin]).catch(() => undefined);
+            if (error instanceof IntegrationFetchError) failed = error.evidence;
           }
+          if (mayHaveFetched) {
+            const removeRef = ['update-ref', '-d', pin];
+            if (!canFetch) {
+              await git(input, removeRef).catch(() => undefined);
+            } else {
+              try { await git(input, removeRef, false, undefined, false, lease); }
+              catch {
+                inspectionRequired = true;
+                return { kind: 'workspace_unavailable', sourceSha, hold: true };
+              }
+            }
+          }
+          if (!resolved) return { kind: 'target_unverified', sourceSha, ...(failed ? { fetchFailure: failed } : {}) };
+          targetSha = resolved;
         }
         if (options?.pin && !await options.pin(sourceSha, targetSha)) return { kind: 'workspace_unavailable', sourceSha, targetSha };
         if (await readCandidate(input) !== sourceSha) return { kind: 'workspace_unavailable', sourceSha, targetSha,
@@ -659,7 +726,15 @@ export function createPublicationGit(workspacesRoot: string, reposRoot?: string)
           inspectionRequired = cleanup === 'inspection_required';
           return { kind: 'conflict', sourceSha, targetSha, paths, cleanup };
         }
-      } finally { if (!keepLease) lease.release(inspectionRequired); }
+      };
+      let releaseFailed = false;
+      const result = await integrateUnderLease().finally(() => {
+        if (!keepLease) {
+          try { lease.release(inspectionRequired); }
+          catch { releaseFailed = true; }
+        }
+      });
+      return releaseFailed ? { kind: 'workspace_unavailable', hold: true } : result;
     },
     async verifyFreeze(input, reviewedSha, freeze, options) {
       const publishSha = options?.objectOnly ? freeze.commitSha : await readCandidate(input);

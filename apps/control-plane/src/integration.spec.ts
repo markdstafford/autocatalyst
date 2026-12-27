@@ -1,3 +1,4 @@
+import * as apiContract from '@autocatalyst/api-contract';
 import { reviewedSpecCompletionStub } from './spec-completion.test-helper.js';
 import { ReviewedLiveConversations } from './reviewed-live-conversations.js';
 import { execFile } from 'node:child_process';
@@ -2964,7 +2965,12 @@ describe('production reviewed Codex reuse', () => {
   const hostTurnHeading = '\nCurrent turn (host verified):';
 
   it.each([
-    ['spec.author', 'reuse'], ['spec.author', 'refusal'], ['implementation.build', 'reuse'],
+    ['spec.author', 'reuse'], ['spec.author', 'refusal'],
+    ['spec.author', 'loss-initialize'], ['spec.author', 'loss-account'], ['spec.author', 'loss-thread'],
+    ['spec.author', 'loss-active-turn'], ['spec.author', 'loss-failed-turn'],
+    ['implementation.build', 'repair-session-loss'], ['implementation.build', 'repair-session-exhaustion'],
+    ['implementation.build', 'repair-opted-in-loss'], ['implementation.build', 'repair-opted-in-refusal'],
+    ['implementation.build', 'reuse'],
     ['implementation.build', 'reuse_with_notes'],
     ['implementation.build', 'refusal'], ['implementation.build', 'budget'], ['implementation.build', 'expired'],
     ['implementation.build', 'evicted'], ['implementation.build', 'restart'], ['implementation.build', 'late_resource'],
@@ -2973,7 +2979,14 @@ describe('production reviewed Codex reuse', () => {
     await withTempDatabasePath(async databasePath => {
       const spec = step === 'spec.author';
       const withNotes = scenario === 'reuse_with_notes';
-      const reuse = scenario === 'reuse' || withNotes;
+      const optedInLoss = scenario === 'repair-opted-in-loss';
+      const optedInRefusal = scenario === 'repair-opted-in-refusal';
+      const optedIn = optedInLoss || optedInRefusal;
+      const exhaustedLoss = scenario === 'repair-session-exhaustion';
+      const repairOutage = scenario === 'repair-session-loss' || optedInLoss || exhaustedLoss;
+      const specOutage = scenario.startsWith('loss-');
+      const reuse = scenario === 'reuse' || withNotes || repairOutage || optedInRefusal;
+      const outageDelays: number[] = [];
       const buildNotes = [
         { title: 'Build observation', body: 'Both examples are easy to follow.', severity: 'info' },
         { title: 'Second build observation', body: 'The test names explain the cases.', severity: 'info' }
@@ -2992,6 +3005,9 @@ describe('production reviewed Codex reuse', () => {
         return nativeOpen.call(this, scope);
       });
       const root = await realpath(await mkdtemp(join(tmpdir(), 'ac-reviewed-spec-')));
+      const qualified = optedIn ? vi.spyOn(apiContract, 'verifiedAgentSandboxRuntime').mockImplementation((adapter, policy) =>
+        adapter === 'codex-app-server-business' && policy.network === 'registries' && policy.allowLocalBinding
+          ? `codex:0.171.0:${process.platform}:${process.arch}` : undefined) : undefined;
       try {
         await Promise.all([mkdir(join(root, 'repos')), mkdir(join(root, 'workspaces'))]);
         const source = await createLocalGitRepository(root);
@@ -3038,6 +3054,7 @@ describe('production reviewed Codex reuse', () => {
         await writeFile(join(root, 'package.json'), '{"type":"commonjs"}');
         const providerTrace = join(root, 'provider-turns.jsonl');
         const authorPid = join(root, 'author.pid');
+        const lossTrace = join(root, 'lost-launch.json');
         const publicationTrace = join(root, 'publication-reviews.jsonl');
 
         // A disposable App Server wire fixture; the control-plane and Codex
@@ -3048,6 +3065,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const trace = ${JSON.stringify(providerTrace)}, authorPid = ${JSON.stringify(authorPid)};
 const publicationTrace = ${JSON.stringify(publicationTrace)};
+const lossTrace = ${JSON.stringify(lossTrace)};
+const outage = ${JSON.stringify(scenario)};
+function lose(stage) {
+  if (fs.existsSync(lossTrace) && outage !== 'repair-session-exhaustion') return false;
+  fs.writeFileSync(lossTrace, JSON.stringify({stage,pid:process.pid}));
+  return true;
+}
 const spec = ${spec};
 const firstAccepted = spec ? 1 : 0;
 let model, calls = 0, input = 0, cached = 0;
@@ -3055,13 +3079,41 @@ const send = (record) => process.stdout.write(JSON.stringify(record) + '\n');
 require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params } = JSON.parse(line);
   const reply = result => send({ id, result });
-  if (method === 'initialize') reply({});
-  else if (method === 'account/read') reply({ account: { type: 'chatgpt', planType: 'team', email: 'private@example.test' } });
-  else if (method === 'config/read') reply({ config: {} });
+  if (method === 'initialize') {
+    if (outage === 'loss-initialize' && lose('initialize')) process.exit(31);
+    reply({});
+  } else if (method === 'account/read') {
+    if (outage === 'loss-account' && lose('account')) {
+      send({id,error:{code:-32600,message:'PRIVATE_OUTAGE_SENTINEL'}}); return;
+    }
+    reply({ account: { type: 'chatgpt', planType: 'team', email: 'private@example.test' } });
+  } else if (method === 'configRequirements/read') reply({requirements:null});
+  else if (method === 'config/read') {
+    if (params.includeLayers && outage === 'repair-opted-in-loss' && lose('thread')) process.exit(34);
+    reply({config:{},...(params.includeLayers ? {layers:[]} : {})});
+  }
   else if (method === 'thread/start') {
+    if (outage === 'loss-thread' && lose('thread')) {
+      send({id,error:{code:-32600,message:'PRIVATE_OUTAGE_SENTINEL'}}); return;
+    }
     const expected = !spec && ['fixture-author', 'fixture-repair-author'].includes(params.model) ? 'workspace-write' : 'read-only';
-    if (!params.ephemeral || params.sandbox !== expected) process.exit(13);
+    const permission = params.permissions;
     model = params.model;
+    if (!params.ephemeral) process.exit(13);
+    if (model === 'fixture-repair-author' && outage.startsWith('repair-opted-in-')) {
+      const profile = params.config.permissions?.[permission];
+      if (permission !== 'autocatalyst-retained' || profile?.extends !== ':workspace' ||
+          profile.network?.enabled !== true || profile.network.allow_local_binding !== true ||
+          profile.network.domains['registry.npmjs.org'] !== 'allow') process.exit(35);
+      if (outage === 'repair-opted-in-refusal') lose('thread');
+      reply({ thread:{id:'private-thread-' + process.pid}, model, modelProvider:'openai',
+        cwd:params.cwd,approvalPolicy:params.approvalPolicy,
+        activePermissionProfile:{id:permission,extends:':workspace'},
+        sandbox:{type:'workspaceWrite',networkAccess:outage !== 'repair-opted-in-refusal',writableRoots:params.workspaceRoots,
+          excludeSlashTmp:true,excludeTmpdirEnvVar:true} });
+      return;
+    }
+    if (params.sandbox !== expected) process.exit(13);
     if (model === 'fixture-finalizer' && (params.cwd !== process.cwd() ||
         params.approvalPolicy !== 'never' ||
         JSON.stringify(params.config['sandbox_workspace_write.writable_roots']) !== JSON.stringify([params.cwd]))) process.exit(14);
@@ -3070,6 +3122,20 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     const position = fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').trim().split('\n').length : 0;
     const ids = [...new Set(params.input[0].text.match(/fb_[a-z0-9_-]+/g) || [])];
     const author = model === 'fixture-author';
+    if ((outage === 'loss-active-turn' || outage === 'loss-failed-turn' ||
+        ['repair-session-loss', 'repair-session-exhaustion'].includes(outage) && model === 'fixture-repair-author') && lose('active_turn')) {
+      const turnId = 'lost-turn';
+      reply({turn:{id:turnId}});
+      if (model === 'fixture-repair-author') {
+        fs.writeFileSync('fixture-code.txt', 'abandoned partial edit');
+        send({method:'item/completed',params:{threadId:params.threadId,turnId,
+          item:{type:'fileChange',id:'private-partial-edit'}}});
+      }
+      if (outage === 'loss-active-turn') process.exit(32);
+      send({method:'turn/completed',params:{threadId:params.threadId,
+        turn:{id:turnId,status:'failed',error:{message:'PRIVATE_OUTAGE_SENTINEL',codexErrorInfo:null}}}});
+      return;
+    }
     let result;
     if (model === 'fixture-finalizer') {
       const cwd = process.cwd();
@@ -3085,9 +3151,11 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
       fs.appendFileSync(publicationTrace, JSON.stringify({ cwd, code }) + '\n');
       result = { directive: 'advance', titleSubject: 'exercise fixture continuity', validationSummary: [], findings: [] };
     } else if (model === 'fixture-repair-author') {
+      if (['repair-session-loss', 'repair-session-exhaustion'].includes(outage) && fs.readFileSync('fixture-code.txt', 'utf8') !== 'initial\n') process.exit(33);
       const brief = params.input[0].text;
       if (!brief.includes('Repair only the reported problem') || !brief.includes('"kind":"ci_failure"') ||
-          !brief.includes('"name":"Validate"') || params.sandboxPolicy?.type !== 'workspaceWrite') process.exit(16);
+          !brief.includes('"name":"Validate"') || (outage.startsWith('repair-opted-in-')
+            ? params.permissions !== 'autocatalyst-retained' : params.sandboxPolicy?.type !== 'workspaceWrite')) process.exit(16);
       const start = brief.indexOf(${JSON.stringify(ciDiagnosticsHeading)});
       const diagnostics = brief.slice(start).split(${JSON.stringify(hostTurnHeading)}, 1)[0];
       if (start < 0 || !diagnostics.includes('service ready') || !diagnostics.includes('waits for a second PR review gate') ||
@@ -3105,7 +3173,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
       if (!spec) fs.writeFileSync('fixture-code.txt', 'initial\n');
       result = { ...(spec ? { spec: { kind: 'feature_spec', slug: 'wire-reuse', relativePath: 'context-human/specs/feature-wire-reuse.md',
         frontmatter: {}, body: '# Draft\n\nThe fixture explains the selected scope.' } } : {}),
-        dispositions: (spec && position === 0 ? ['unrequested'] : ids).map(feedbackId => ({
+        dispositions: (spec && position === 0 && !outage.startsWith('loss-') ? ['unrequested'] : ids).map(feedbackId => ({
           feedbackId, disposition: 'fixed', summary: 'Clarified the scope.'
         })) };
     } else {
@@ -3254,6 +3322,12 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
         const startServer = () => createControlPlaneServer({
           databasePath, bearerToken: BEARER_TOKEN, masterSecret: MASTER_SECRET,
           autoDispatch: { enabled: false }, realRunnerDispatch: { enabled: true },
+          outageRetryTiming: { now: () => 0, sleep: async (ms, signal) => {
+            signal?.throwIfAborted();
+            const lost = JSON.parse(await readFile(lossTrace, 'utf8'));
+            expect(() => process.kill(lost.pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+            outageDelays.push(ms);
+          } },
           ...(!spec ? {
             providerAdapters: new Map([[buildProviderAdapterKey('openai', 'openai-agents-sdk'), () => fixtureReviewer]]),
             resolveCredential: async () => ({ token: codeHostCredential }),
@@ -3391,8 +3465,27 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
           expect(run.currentStep, JSON.stringify({ run, logs })).toBe(spec ? 'spec.human_review' : 'implementation.human_review');
           const turns: { role: string; pid: number | string; prompt?: string }[] = (await readFile(providerTrace, 'utf8'))
             .trim().split('\n').map(line => JSON.parse(line));
-          expect(turns.map(turn => turn.role)).toEqual([...(spec ? ['implementer'] : []),
+          expect(turns.map(turn => turn.role)).toEqual([...(spec && !specOutage ? ['implementer'] : []),
             'implementer', 'reviewer', 'implementer', 'reviewer', ...(guidance ? ['implementer', 'reviewer'] : [])]);
+          if (specOutage) {
+            const lost = JSON.parse(await readFile(lossTrace, 'utf8'));
+            expect(outageDelays).toEqual([5_000]);
+            expect(logs).toContainEqual(expect.objectContaining({
+              event: 'codex.adapter.session_failed', stage: lost.stage, failureReason: 'codex_session_lost'
+            }));
+            expect(logs).toContainEqual(expect.objectContaining({
+              event: 'codex_session_relaunch', runId, step: 'spec.author', role: 'implementer', round: 1, retry: 1, delayMs: 5_000
+            }));
+            const db = createSqliteDatabase({ path: databasePath });
+            try {
+              const workspace = await createDrizzleDomainRepositories(db).runWorkspaceMetadata.findByRunId(runId);
+              const scratchFiles = await readdir(join(workspace!.workspaceRepoRoot, '..', 'scratch'));
+              expect(scratchFiles, JSON.stringify(scratchFiles)).toContainEqual(expect.stringMatching(/-transport-1\.json$/u));
+            } finally { db.close(); }
+            expect(turns[0]?.pid).not.toBe(lost.pid);
+            expect(JSON.stringify(logs)).not.toContain('PRIVATE_OUTAGE_SENTINEL');
+            return;
+          }
           const evidence = logs.filter(row => row['event'] === 'reviewed_conversation_reuse');
           if (guidance) {
             const continued = turns[4]!;
@@ -3497,6 +3590,13 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
             expect(originalGate).toBeDefined();
             const readPr = async () => (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/pull-request`, headers })).json().pullRequest;
             const originalPr = await readPr();
+            if (optedIn) {
+              const db = createSqliteDatabase({ path: databasePath });
+              try {
+                await createDrizzleDomainRepositories(db).projects.update(hardcodedDevelopmentPrincipal.tenantId, projectId,
+                  { agentSandbox: { network: 'registries', allowLocalBinding: true } });
+              } finally { db.close(); }
+            }
             failedHead = await remoteHead();
             expect(actionsCalls).toEqual([]);
             moveStoredHeadDuringDownload = true;
@@ -3518,6 +3618,35 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
             expect(decisions).toHaveLength(1);
             expect(decisions[0]).toContain('Validate');
             expect(decisions[0]).not.toMatch(/diagnostics|service ready/);
+            if (exhaustedLoss) {
+              await vi.waitFor(async () => {
+                const stopped = (await app.inject({ method: 'GET', url: `/v1/runs/${runId}`, headers })).json();
+                expect(stopped.currentStep).toBe('failed');
+                expect(stopped.failureReason).toBe('repair_session_retries_exhausted');
+              }, { timeout: 20_000 });
+              expect(outageDelays).toEqual([5_000, 30_000]);
+              const steps = await readSteps();
+              expect(steps.filter(row => row.step === 'repair')).toHaveLength(1);
+              expect(await remoteHead()).toBe(failedHead);
+              expect(steps.flatMap(row => row.systemActivity ?? []).filter(entry => entry.kind === 'repair_attempt'))
+                .toMatchObject([{ attempt: 1, state: 'stopped', reason: 'repair_session_retries_exhausted', lastReason: 'codex_session_lost',
+                  sessionFailures: [0, 1, 2].map(retry => ({ role: 'implementer', round: 1, retry, reason: 'codex_session_lost' })) }]);
+              expect(logs.filter(row => row['event'] === 'codex.adapter.session_failed' && row['step'] === 'repair')).toHaveLength(3);
+              return;
+            }
+            if (optedInRefusal) {
+              await vi.waitFor(async () => {
+                const stopped = (await app.inject({ method: 'GET', url: `/v1/runs/${runId}`, headers })).json();
+                expect(stopped.currentStep).toBe('failed');
+                expect(stopped.failureReason).toMatch(/Codex cannot enforce agentSandbox/);
+              }, { timeout: 20_000 });
+              expect(outageDelays).toEqual([]);
+              expect(logs.filter(row => row['event'] === 'codex.adapter.session_failed' && row['step'] === 'repair'))
+                .toMatchObject([{ stage: 'thread', kind: 'sandbox_refused' }]);
+              expect((await readSteps()).filter(row => row.step === 'repair')).toHaveLength(1);
+              expect((await readFile(providerTrace, 'utf8')).includes('"step":"repair"')).toBe(false);
+              return;
+            }
             await vi.waitFor(async () => {
               const steps = await readSteps();
               const gates = steps.filter(row => row.step === 'pr.human_review');
@@ -3530,6 +3659,24 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
             const repairedSteps = await readSteps();
             const repair = repairedSteps.find(row => row.step === 'repair')!;
             expect(repair.endedAt).not.toBeNull();
+            if (repairOutage) {
+              expect(outageDelays).toEqual([5_000]);
+              expect(repairedSteps.flatMap(row => row.systemActivity ?? [])).toContainEqual(expect.objectContaining({
+                kind: 'repair_attempt', attempt: 1, sessionFailures: [
+                  { role: 'implementer', round: 1, retry: 0, reason: 'codex_session_lost' }
+                ]
+              }));
+              expect(logs).toContainEqual(expect.objectContaining({ event: 'codex.adapter.session_failed',
+                step: 'repair', stage: optedInLoss ? 'thread' : 'active_turn',
+                kind: optedInLoss ? 'transport_closed' : 'turn_failed', failureReason: 'codex_session_lost' }));
+              if (optedInLoss) {
+                expect(logs.filter(row => row['event'] === 'agent_sandbox_policy_selected' && row['step'] === 'repair' &&
+                  row['role'] === 'implementer')).toMatchObject([
+                  { network: 'registries', allowLocalBinding: true }, { network: 'registries', allowLocalBinding: true }
+                ]);
+              }
+              expect(JSON.stringify(logs)).not.toContain('PRIVATE_OUTAGE_SENTINEL');
+            }
             expect(repair.reviewNotes).toEqual(withNotes ? [{ altitude: 'build', round: 1, notes: repairNotes }] : undefined);
             expect(repairedSteps.filter(row => row.reviewNotes).map(row => row.step)).toEqual(withNotes ? ['implementation.build', 'repair'] : []);
             expect(JSON.stringify(repair.checkpointResult)).not.toContain(repairNotes[0]!.body);
@@ -3573,8 +3720,10 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
             // adopt the build conversation or preload its prior turns.
             expect(repairTurns[0].pid).not.toBe(secondAuthor!.pid);
             expect(logs).not.toContainEqual(expect.objectContaining({ event: 'reviewed_conversation_reuse', reason: 'repair_adopted' }));
-            const repairSessions = (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/sessions`, headers }))
-              .json().sessions.filter((session: { step: string }) => session.step === 'repair') as { id: string; role: string }[];
+            const allRepairSessions = (await app.inject({ method: 'GET', url: `/v1/runs/${runId}/sessions`, headers }))
+              .json().sessions.filter((session: { step: string }) => session.step === 'repair') as { id: string; role: string; outcome: string }[];
+            if (repairOutage) expect(allRepairSessions[0]).toMatchObject({ role: 'implementer', outcome: 'failed' });
+            const repairSessions = repairOutage ? allRepairSessions.slice(1) : allRepairSessions;
             expect(repairSessions.map(session => session.role)).toEqual(['implementer', 'reviewer']);
             for (const [session, result] of [[repairSessions[0]!, { dispositions: [] }], [repairSessions[1]!, { status: 'satisfied' }]] as const) {
               const file = `repair-${session.role}-${repair.id}-round-1-${session.id}.json`;
@@ -3605,6 +3754,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
       } finally {
         restoreExpiry?.();
         restoreInspection?.();
+        qualified?.mockRestore();
         observePool.mockRestore();
         vi.unstubAllEnvs();
         await rm(root, { recursive: true, force: true });

@@ -17,6 +17,7 @@ import type {
 } from '@autocatalyst/execution';
 import {
   AgentSandboxPolicyUnsupportedError,
+  CodexSessionError,
   ClassifiedProviderFailureError,
   PR_FINALIZE_SCHEMA_ID,
   ProviderProtocolError,
@@ -38,7 +39,7 @@ import {
   type CodexAuthMode,
   type CodexAuthProbe
 } from './codex-auth.js';
-import { codexAuthProbe, codexSessionLaunch } from './codex-app-server.js';
+import { CodexSandboxRefusal, codexAuthProbe, codexSessionLaunch } from './codex-app-server.js';
 
 import {
   materializeCodexSkills,
@@ -103,6 +104,8 @@ export interface CodexSessionLaunchOptions {
   readonly instructions: string;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
+  readonly lossRecovery?: boolean;
+  readonly startupTimeoutMs?: number;
   readonly workspaceRoots?: readonly string[];
   readonly model: string;
   readonly cwd?: string;
@@ -597,6 +600,7 @@ export function createCodexAgentAdapter(
       const env = runInput.environment;
       const runId = env.context.run.id;
       const step = env.context.run.currentStep;
+      const lossRecovery = step === 'repair' || step === 'spec.author' && isReviewedSpecCapture(input.structuredResultCapture);
 
       // ----------------------------------------------------------------
       // Synchronous fail-fast capability checks (before any session start).
@@ -726,7 +730,8 @@ export function createCodexAgentAdapter(
           const supervised = runInput.nativeConversation?.mode === 'retained' &&
             runInput.nativeConversation.supervisedProcess !== undefined;
           // The supervised App Server checks plan and exact account on the actual connection.
-          const authResult = supervised ? { status: 'authenticated' as const, accountType: 'business' as const }
+          const authenticatesOnTurn = lossRecovery && !options.probeCodexAuth && !options.launchCodexSession;
+          const authResult = supervised || authenticatesOnTurn ? { status: 'authenticated' as const }
             : await probeAuth({ env: safeEnvironment, signal: cancellation.signal, ...(cwd !== undefined ? { cwd } : {}) });
           if (authResult.status !== 'authenticated') {
             safeLog('error', 'codex.adapter.auth_failed', {
@@ -751,7 +756,7 @@ export function createCodexAgentAdapter(
             model: profile.model.model,
             mechanism: profile.connectionMechanism,
             authMode,
-            accountType: authResult.accountType,
+            accountType: 'accountType' in authResult ? authResult.accountType : undefined,
             sandbox,
             allowedToolsCount: allowedTools.length,
             requestedSkillCount: env.skills.requested.length,
@@ -789,6 +794,7 @@ export function createCodexAgentAdapter(
             env: safeEnvironment,
             signal: cancellation.signal,
             timeoutMs: profile.endpoint.requestTimeoutMs ?? 600_000,
+            ...(lossRecovery ? { lossRecovery: true } : {}),
             workspaceRoots: workspace.workspaceRoots,
             sandbox,
             allowedTools,
@@ -885,7 +891,7 @@ export function createCodexAgentAdapter(
             });
           }
         } catch (err) {
-          const classified = classifyCodexError(err);
+          const classified = err instanceof CodexSessionError ? undefined : classifyCodexError(err);
           const safeDetail = buildSafeAdapterFailureLogDetail(err, profile.providerKind);
           const failureCode = typeof safeDetail.code === 'string' ? safeDetail.code : undefined;
           safeLog('error', 'codex.adapter.session_failed', {
@@ -896,6 +902,9 @@ export function createCodexAgentAdapter(
             step,
             adapterId,
             ...safeDetail,
+            ...(err instanceof CodexSessionError ? { stage: err.stage, kind: err.kind, ...err.observation, failureReason: err.code } : {}),
+            ...(err instanceof CodexSandboxRefusal ? { stage: err.stage, kind: err.kind } : {}),
+            ...(err instanceof CodexAuthenticationError ? { stage: 'account', kind: 'auth_refused' } : {}),
             ...(classified !== undefined ? { failureReason: classified.failureReason } : {}),
             ...(err instanceof CodexAuthenticationError ? { failureReason: 'provider_auth_failed', authFailureCode: err.authFailureCode } : {}),
             ...(failureCode !== undefined ? { failureCode } : {}),
@@ -908,7 +917,7 @@ export function createCodexAgentAdapter(
                 }
               : {})
           });
-          const thrown = classified ?? err;
+          const thrown = err instanceof CodexAuthenticationError ? err : classified ?? err;
           metadataReject(thrown);
           throw thrown;
         } finally {

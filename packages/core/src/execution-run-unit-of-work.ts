@@ -4,6 +4,7 @@ import { setTimeout as retryDelay } from 'node:timers/promises';
 import type { ExecutionContext, IssueCommentContext, JsonValue, Principal, SessionUsage } from '@autocatalyst/api-contract';
 import {
   abortable,
+  CodexSessionError,
   RunnerProtocolError,
   NativeResumeRefused,
   type NativeConversationTurn,
@@ -55,9 +56,9 @@ export interface SessionRetryPolicyOptions {
 }
 
 export interface ReviewedAttemptPort {
-  prepare(input: { attemptId: string; fallback: boolean; fallbackFrom?: string; environment: MaterializedExecutionEnvironment; profile?: ResolvedAgentRunnerProfile }): Promise<NativeConversationTurn | undefined>;
+  prepare(input: { attemptId: string; fallback: boolean; fallbackFrom?: string; freshAfterLoss?: boolean; environment: MaterializedExecutionEnvironment; profile?: ResolvedAgentRunnerProfile }): Promise<NativeConversationTurn | undefined>;
   launched?(attemptId: string, launch: Pick<RunnerSessionMetadata, 'model' | 'inferenceSettings' | 'startedAt'> & { issueCommentContext?: IssueCommentContext }): void;
-  finish(input: { attemptId: string; accepted: boolean; checkpoint?: JsonValue; beforeLaunch?: boolean; usage?: SessionUsage; refusal?: NativeResumeRefusalReason; signal?: AbortSignal }): Promise<void>;
+  finish(input: { attemptId: string; accepted: boolean; checkpoint?: JsonValue; beforeLaunch?: boolean; usage?: SessionUsage; refusal?: NativeResumeRefusalReason; signal?: AbortSignal }): Promise<void | boolean>;
   freshHandoff?: string;
   reviewedHistoryOnly?: boolean;
 }
@@ -86,7 +87,7 @@ export interface ExecutionRunUnitOfWorkOptions {
   /** Optional bounded session-retry policy for transient pre-terminal session failures. */
   readonly sessionRetry?: SessionRetryPolicyOptions;
   /** Injected sleep for retry backoff (tests pass a no-op; defaults to a real timer). */
-  readonly sleep?: (ms: number) => Promise<void>;
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /**
    * Optional check consulted before each session retry. When it resolves true, retrying stops and
    * cancellation semantics are preserved. When absent, no cancellation check is performed.
@@ -203,7 +204,9 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
         ? await options.resolveExecutionMode(input, context)
         : { mode: 'agent' as const };
 
-      const privateSpecResult = (input as RunRoleWorkInput).specReview !== undefined;
+      const roleInput = input as RunRoleWorkInput;
+      const privateSpecResult = roleInput.specReview !== undefined;
+      const reviewedSpec = input.run.currentStep === 'spec.author' && privateSpecResult;
       const docsUpdate = input.run.currentStep === 'docs.update';
       const privateResult = privateSpecResult || docsUpdate;
       const repair = input.run.currentStep === 'repair';
@@ -354,15 +357,18 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
       let consumeResult: Awaited<ReturnType<typeof consumeRunnerEvents>>;
       let retriesUsed = 0;
       let fallback = false;
+      let freshAfterLoss = false;
       let fallbackFrom: string | undefined;
       let attemptId: string | undefined;
       const freshOnly = guideAuthor || docsUpdate || repair || input.run.currentStep === 'pr.finalize';
       let nativeMode: NativeConversationTurn['mode'] | undefined;
+      let codex = false;
       const finish = async (accepted: boolean, checkpoint?: JsonValue, beforeLaunch?: boolean, refusal?: NativeResumeRefusalReason, usage?: SessionUsage) => {
-        if (attemptId && reviewed) await reviewed.finish({ attemptId, accepted: accepted && !signal?.aborted,
+        if (!attemptId || !reviewed) return true;
+        return reviewed.finish({ attemptId, accepted: accepted && !signal?.aborted,
           ...(accepted && usage !== undefined && !signal?.aborted ? { usage } : {}),
           ...(signal ? { signal } : {}),
-          ...(checkpoint !== undefined ? { checkpoint } : {}), ...(beforeLaunch ? { beforeLaunch } : {}), ...(refusal ? { refusal } : {}) }).catch(() => undefined);
+          ...(checkpoint !== undefined ? { checkpoint } : {}), ...(beforeLaunch ? { beforeLaunch } : {}), ...(refusal ? { refusal } : {}) }).catch(() => false);
       };
       // Bounded session-retry loop. Breaks out on a terminal result (advance/needs_input/fail) and
       // returns a fail directive when a transient session failure cannot be recovered.
@@ -371,6 +377,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
         const repairLaunch = repair ? (input as RunRoleWorkInput).repair?.launchId : undefined;
         attemptId = reviewed || freshOnly ? `sess_${repairLaunch ?? randomUUID()}` : undefined;
         nativeMode = undefined;
+        codex = false;
         const id = attemptId;
         const events = options.execute.execute({ context, correlationId: input.runId,
           ...(signal ? { signal } : {}),
@@ -380,8 +387,9 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
             ...(reviewed.reviewedHistoryOnly ? { reviewedHistoryOnly: true } : {}),
             onAttemptLaunch: launch => reviewed.launched?.(id, { ...launch, ...issueEvidence }),
             prepareConversation: async (environment: MaterializedExecutionEnvironment, profile?: ResolvedAgentRunnerProfile) => {
-              const native = await reviewed.prepare({ attemptId: id, fallback, ...(fallbackFrom ? { fallbackFrom } : {}), environment, ...(profile ? { profile } : {}) });
+              const native = await reviewed.prepare({ attemptId: id, fallback, ...(freshAfterLoss ? { freshAfterLoss } : {}), ...(fallbackFrom ? { fallbackFrom } : {}), environment, ...(profile ? { profile } : {}) });
               nativeMode = native?.mode;
+              codex = profile?.providerKind === 'codex';
               return native;
             }
           } : freshOnly ? options.prepareFreshConversation
@@ -438,9 +446,21 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
           if (preTerminalMeta !== undefined && refusal?.launched !== false) {
             sessionId = await recordPreTerminalFailedSession(preTerminalMeta, attemptId);
           }
-          await finish(false, undefined, refusal?.launched === false, refusal?.decision);
+          const released = await finish(false, undefined, refusal?.launched === false, refusal?.decision);
+          const sessionLoss = actualError instanceof CodexSessionError && actualError.code === 'codex_session_lost';
+          if (repair && actualError instanceof CodexSessionError && actualError.kind === 'stop_unproved') throw actualError;
           if (signal?.aborted) return cancelled;
+          if (reviewedSpec && (codex || sessionLoss) &&
+              (released === false || (nativeMode === 'retained' && released !== true))) {
+            options.logger?.warn({ runId: input.runId, runStepId: roleInput.reviewedOccurrence?.id, step: input.run.currentStep,
+              role: deriveRole(input), round: deriveRound(input), event: 'codex_session_stop_unproved',
+              ...(actualError instanceof CodexSessionError ? { stage: actualError.stage } : {}), kind: 'stop_unproved' },
+              'Could not release the previous Codex writer.');
+            return { workResult: { directive: 'fail', reason: 'runner_close_failed' } };
+          }
           if (refusal?.launched === false && (nativeMode === 'retained' || nativeMode === 'in_memory') && !fallback &&
+              (!reviewedSpec || (released !== false && retriesUsed < maxSessionRetries &&
+                (!roleInput.reviewedOccurrence?.stillOwns || await roleInput.reviewedOccurrence.stillOwns()))) &&
               !(await options.isRunCanceled?.(input.runId))) {
             fallback = true;
             fallbackFrom = attemptId;
@@ -448,7 +468,34 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
             continue;
           }
 
+          if (reviewedSpec && sessionLoss) {
+            if (retriesUsed >= maxSessionRetries) return { workResult: { directive: 'fail', reason } };
+            const owns = roleInput.reviewedOccurrence?.stillOwns;
+            if (await options.isRunCanceled?.(input.runId) || (owns && !await owns())) return cancelled;
+            const delayMs = retriesUsed === 0 ? 5_000 : 30_000;
+            retriesUsed++;
+            options.logger?.warn({ runId: input.runId, runStepId: roleInput.reviewedOccurrence?.id, step: input.run.currentStep,
+              role: deriveRole(input), round: deriveRound(input), event: 'codex_session_relaunch', retry: retriesUsed, delayMs,
+              stage: actualError.stage, kind: actualError.kind }, 'Relaunching the reviewed Codex role.');
+            try {
+              if (sleep) await abortable(signal, () => sleep(delayMs, signal));
+              else await retryDelay(delayMs, undefined, { signal });
+            } catch (error) {
+              if (signal?.aborted) return cancelled;
+              throw error;
+            }
+            if (signal?.aborted || await options.isRunCanceled?.(input.runId) || (owns && !await owns())) return cancelled;
+            // A lost turn may have been submitted. A fresh turn is not a
+            // no-submit fallback, and must not inherit its resource or outputs.
+            freshAfterLoss = true;
+            fallback = false;
+            fallbackFrom = undefined;
+            continue;
+          }
+
           if (repair) {
+            if (sessionLoss) return { workResult: { directive: 'fail', reason },
+              repairSessionFailure: { kind: 'session_lost', reason: 'codex_session_lost' }, ...(sessionId ? { sessionId } : {}) };
             const retryable = isRetryableSessionFailure(error) ||
               (isClassifiedProviderFailureError(actualError) && actualError.failureReason === 'transient_provider_failure');
             const cause = actualError instanceof Error ? actualError.cause : undefined;
@@ -491,7 +538,7 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
             const delayMs = sessionRetryBaseDelayMs * Math.pow(2, retriesUsed);
             retriesUsed += 1;
             try {
-              if (sleep) await abortable(signal, () => sleep(delayMs));
+              if (sleep) await abortable(signal, () => sleep(delayMs, signal));
               else await retryDelay(delayMs, undefined, { signal });
             } catch (error) {
               if (signal?.aborted) return cancelled;

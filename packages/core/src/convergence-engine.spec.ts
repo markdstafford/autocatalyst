@@ -569,6 +569,47 @@ describe('createConvergenceEngine', () => {
     }));
   });
 
+  it.each(['exhausted', 'rollback refused', 'cancel first', 'cancel second'] as const)(
+    'bounds drained Codex repair launches: %s', async scenario => {
+      const controller = new AbortController();
+      const ordering: string[] = [];
+      const runRole = vi.fn(async (input: RunRoleWorkInput): Promise<ReviewedRoleDispatchResult> => {
+        expect(input).toMatchObject({ role: 'implementer', round: 1 });
+        ordering.push('launch');
+        return { workResult: { directive: 'fail', reason: 'codex_session_lost' },
+          repairSessionFailure: { kind: 'session_lost', reason: 'codex_session_lost' } };
+      });
+      const settleRepairLaunch = vi.fn(async () => { ordering.push('rollback'); return scenario !== 'rollback refused'; });
+      const repairRelaunchSleep = vi.fn(async (ms: number, signal?: AbortSignal) => {
+        ordering.push('wait');
+        expect(ordering.slice(-3)).toEqual(['launch', 'rollback', 'wait']);
+        if (scenario === 'cancel first' && ms === 5_000 || scenario === 'cancel second' && ms === 30_000) controller.abort();
+        signal?.throwIfAborted();
+      });
+      const git = new StubGit();
+      const guardRepairLaunch = vi.fn(async () => true);
+      const engine = createConvergenceEngine({
+        dispatcher: { runRole }, git: Object.assign(git, { getDiffText: async () => '' }), feedback: new InMemoryFeedbackRepo(), runSteps: new StubRunStepRepo(),
+        routing: makeRouting(true), repairRelaunchSleep
+      });
+      const result = await engine.run({ ...repairInput, signal: controller.signal,
+        repair: { ...repairTurn, evidence: { cause: { kind: 'pr_conflict', targetSha: 'b'.repeat(40) } } },
+        settleRepairLaunch, guardRepairLaunch });
+      const count = scenario === 'exhausted' ? 3 : scenario === 'cancel second' ? 2 : 1;
+      expect(runRole).toHaveBeenCalledTimes(count);
+      expect(guardRepairLaunch).toHaveBeenCalledTimes(count);
+      expect(settleRepairLaunch).toHaveBeenCalledTimes(count);
+      expect(new Set(runRole.mock.calls.map(([input]) => input.repair?.launchId)).size).toBe(count);
+      expect(new Set(runRole.mock.calls.map(([input]) => input.repair?.candidateSha))).toEqual(new Set([repairTurn.candidateSha]));
+      expect(repairRelaunchSleep.mock.calls.map(([ms]) => ms)).toEqual(
+        scenario === 'rollback refused' ? [] : scenario === 'cancel first' ? [5_000] : [5_000, 30_000]);
+      if (scenario.startsWith('cancel')) expect(result.cancelled).toBe(true);
+      else expect(result.workResult).toEqual({ directive: 'fail',
+        reason: scenario === 'exhausted' ? 'repair_session_retries_exhausted' : 'repair_workspace_held' });
+      expect(git.commits).toEqual([]);
+    }
+  );
+
   it.each(['ordinary build', 'legacy CI repair'])('leaves %s dispositions unchanged', async scenario => {
     const dispositions = [fixed(fakeRunStep.id)];
     const engine = createConvergenceEngine({

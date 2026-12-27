@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
-import { AgentSandboxPolicyUnsupportedError, NativeResumeRefused, ProviderConnectionError, ProviderProtocolError, UnsupportedProviderCapabilityError, agentSandboxRegistryHosts, hasAgentSandboxOptIn, protectedHistoryRoots, runtimeSkillsCatalogRoot } from '@autocatalyst/execution';
+import { AgentSandboxPolicyUnsupportedError, CodexSessionError, NativeResumeRefused, ProviderConnectionError, ProviderProtocolError, UnsupportedProviderCapabilityError, agentSandboxRegistryHosts, hasAgentSandboxOptIn, protectedHistoryRoots, runtimeSkillsCatalogRoot } from '@autocatalyst/execution';
 import type { ProjectAgentSandbox } from '@autocatalyst/api-contract';
-import type { NativeConversationProcess, NativeResumeRefusalReason } from '@autocatalyst/execution';
+import type { CodexSessionStage, CodexSessionFailureKind, NativeConversationProcess, NativeResumeRefusalReason } from '@autocatalyst/execution';
 
 import { CodexUsage } from './codex-usage.js';
 import { CodexAuthenticationError, type CodexAuthProbe, type CodexAuthMode } from './codex-auth.js';
@@ -21,6 +22,122 @@ function record(value: unknown): RecordValue {
 }
 function failure(): ProviderConnectionError {
   return new ProviderConnectionError('process_launch_failed', 'Codex app-server protocol or process failed. Check the supported runtime and sign-in.');
+}
+
+const supportedGroup = process.platform === 'linux' || process.platform === 'darwin';
+const safeSignals = new Set(['SIGTERM', 'SIGKILL', 'SIGINT', 'SIGHUP', 'SIGPIPE', 'SIGABRT', 'SIGSEGV']);
+const safeTurnStatuses = new Set(['completed', 'interrupted', 'failed', 'inProgress']);
+// CLI 0.171.0 app-server generate-ts --experimental: v2/CodexErrorInfo.ts.
+// These are exact unit variants, not strings matched against provider messages.
+const permanentTurnErrors = new Set([
+  'contextWindowExceeded', 'sessionBudgetExceeded', 'usageLimitExceeded', 'modelNotFound',
+  'inferenceHookDenied', 'cyberPolicy', 'bioPolicy', 'misalignmentPolicyViolation', 'tooManyDenials',
+  'unauthorized', 'badRequest', 'threadRollbackFailed', 'sandboxError'
+]);
+
+function signalWriter(child: ChildProcess, grouped: boolean, signal: NodeJS.Signals): void {
+  if (!child.pid) return;
+  try {
+    if (grouped) process.kill(-child.pid, signal);
+    else if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+  } catch { /* Sending a signal is not evidence of shutdown. */ }
+}
+
+function writerGroupGone(child: ChildProcess, grouped: boolean): boolean {
+  if (!grouped || child.pid === undefined) return true;
+  try { process.kill(-child.pid, 0); return false; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
+}
+
+async function drainWriter(child: ChildProcess, grouped: boolean, closed: () => boolean): Promise<boolean> {
+  const end = performance.now() + 2_000;
+  const escalate = end - 1_500;
+  let killed = false;
+  while (!closed() || !writerGroupGone(child, grouped)) {
+    if (performance.now() >= end) return false;
+    if (!killed && performance.now() >= escalate) {
+      killed = true;
+      signalWriter(child, grouped, 'SIGKILL');
+    }
+    await delay(20);
+  }
+  return true;
+}
+
+function exitObservation(code: number | null, signal: NodeJS.Signals | null) {
+  return {
+    ...(typeof code === 'number' && Number.isInteger(code) && code >= 0 && code <= 255 ? { exitCode: code } : {}),
+    ...(signal ? { signal: safeSignals.has(signal) ? signal : 'unknown' } : {})
+  };
+}
+
+// A broken version probe is a startup failure, not evidence of a mismatch.
+// It has its own existing 5s budget and, like a fresh app-server, must drain
+// before an unexplained failure can authorize a relaunch.
+async function probeVersion(binary: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) throw new CodexSessionError('process_launch_failed', 'launch', 'canceled');
+  const child = (() => {
+    try { return spawn(binary, ['--version'], { env, detached: supportedGroup, stdio: ['ignore', 'pipe', 'ignore'] }); }
+    catch { throw new CodexSessionError('process_launch_failed', 'launch', 'configuration_refused'); }
+  })();
+  let closed = false;
+  let bytes = 0;
+  const output: Buffer[] = [];
+  let spawnCode: string | undefined;
+  let probeFailed = false;
+  let observation: ReturnType<typeof exitObservation> = {};
+  let settled!: () => void;
+  const done = new Promise<void>(resolve => { settled = resolve; });
+  const stop = () => { probeFailed = true; settled(); };
+  child.on('error', (error: NodeJS.ErrnoException) => { spawnCode = error.code; stop(); });
+  child.on('close', (code, killedBy) => {
+    closed = true;
+    observation = exitObservation(code, killedBy);
+    settled();
+  });
+  child.stdout?.on('error', stop);
+  child.stdout?.on('data', (chunk: Buffer) => {
+    bytes += chunk.length;
+    if (bytes > 4096) stop();
+    else output.push(chunk);
+  });
+  const timer = setTimeout(stop, 5_000);
+  signal?.addEventListener('abort', stop, { once: true });
+  if (signal?.aborted) stop();
+  try {
+    await done;
+    if (!closed || !writerGroupGone(child, supportedGroup)) {
+      probeFailed = true;
+      signalWriter(child, supportedGroup, 'SIGTERM');
+    }
+    if (!await drainWriter(child, supportedGroup, () => closed)) {
+      child.stdout?.destroy();
+      throw new CodexSessionError('runner_close_failed', 'launch', 'stop_unproved', observation);
+    }
+    if (signal?.aborted) throw new CodexSessionError('process_launch_failed', 'launch', 'canceled', observation);
+    if (spawnCode === 'ENOENT' || spawnCode === 'EACCES') {
+      throw new CodexSessionError('process_launch_failed', 'launch', 'runtime_missing', observation);
+    }
+    if (probeFailed || observation.exitCode !== 0) {
+      throw new CodexSessionError('codex_session_lost', 'launch', 'spawn_failed', observation);
+    }
+    return Buffer.concat(output).toString('utf8').trim();
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
+  }
+}
+
+function interruption(error: unknown, stage: CodexSessionStage): Error {
+  if (error instanceof Error && error.name === 'AbortError') {
+    return new CodexSessionError('process_launch_failed', stage, 'canceled');
+  }
+  return error instanceof Error ? error : failure();
+}
+
+export class CodexSandboxRefusal extends AgentSandboxPolicyUnsupportedError {
+  readonly kind = 'sandbox_refused';
+  constructor(policy: ProjectAgentSandbox, readonly stage: CodexSessionStage) { super('Codex', policy); }
 }
 
 /** Keep account authentication owned by Codex; never forward API credentials. */
@@ -41,29 +158,60 @@ export async function openCodexAppServer(options: {
   binary: string; cwd?: string; env?: Readonly<Record<string, string>>;
   timeoutMs?: number; signal?: AbortSignal; experimentalApi?: boolean;
   supervisedProcess?: NativeConversationProcess;
+  lossRecovery?: boolean;
+  startupTimeoutMs?: number;
 }): Promise<CodexAppServerClient> {
   const env = codexProcessEnvironment(options.env);
+  const launchFailure = (kind: CodexSessionFailureKind, retry = false) =>
+    new CodexSessionError(retry && options.lossRecovery ? 'codex_session_lost' : 'process_launch_failed', 'launch', kind);
+  // The production supervisor verifies the pinned executable before granting the writer.
+  if (!options.supervisedProcess) {
+    const version = options.lossRecovery ? await probeVersion(options.binary, env, options.signal) :
+      (await promisify(execFile)(options.binary, ['--version'], {
+        env, timeout: 5_000, maxBuffer: 4096, signal: options.signal, killSignal: 'SIGKILL'
+      }).catch(error => {
+        if (options.signal?.aborted) throw new CodexSessionError('process_launch_failed', 'launch', 'canceled');
+        if (error?.code === 'ENOENT' || error?.code === 'EACCES') throw launchFailure('runtime_missing');
+        throw launchFailure('spawn_failed', true);
+      })).stdout.trim();
+    if (/^codex-cli \d+\.\d+\.\d+(?:[-+][\w.-]+)?$/u.test(version) &&
+        version !== `codex-cli ${CODEX_SUPPORTED_VERSION}`) throw launchFailure('unsupported_version');
+    if (version !== `codex-cli ${CODEX_SUPPORTED_VERSION}`) throw launchFailure('invalid_protocol', true);
+  }
+  if (options.signal?.aborted) throw new CodexSessionError('process_launch_failed', 'launch', 'canceled');
+  const started = performance.now();
+  let client: CodexAppServerClient;
   try {
-    // The production supervisor verifies the pinned executable before granting the writer.
-    if (!options.supervisedProcess) {
-      const version = await promisify(execFile)(options.binary, ['--version'], { env, timeout: 5_000, maxBuffer: 4096 });
-      if (version.stdout.trim() !== `codex-cli ${CODEX_SUPPORTED_VERSION}`) throw failure();
-    }
-  } catch { throw failure(); }
-  if (options.signal?.aborted) throw failure();
-  const client = new CodexAppServerClient(options.binary, env, options.cwd, options.timeoutMs ?? 30_000, options.signal, options.supervisedProcess);
+    client = new CodexAppServerClient(options.binary, env, options.cwd, options.supervisedProcess, options.lossRecovery);
+  } catch {
+    // A supervisor may have granted the writer before its spawn bridge threw.
+    throw options.supervisedProcess ? new CodexSessionError('runner_close_failed', 'launch', 'stop_unproved')
+      : launchFailure('spawn_failed', true);
+  }
   try {
+    client.watch(options.timeoutMs ?? 30_000, options.signal, options.lossRecovery ? options.startupTimeoutMs ?? 30_000 : undefined, started);
+    client.stage = 'initialize';
     await client.rpc('initialize', {
       clientInfo: { name: 'autocatalyst', title: 'Autocatalyst', version: '0.1.0' },
       ...(options.experimentalApi ? { capabilities: { experimentalApi: true } } : {})
     });
     client.notify('initialized', {});
     return client;
-  } catch { client.close(); throw failure(); }
+  } catch (error) {
+    throw await client.settleFailure(error);
+  }
 }
 
 export class CodexAppServerClient {
   readonly #child;
+  readonly #group: boolean;
+  readonly #lossRecovery: boolean;
+  #closeObserved = false;
+  #exit: { exitCode?: number; signal?: string } = {};
+  #drain: Promise<boolean> | undefined;
+  #stopStartup: (() => void) | undefined;
+  #checkTime: (() => void) | undefined;
+  stage: CodexSessionStage = 'launch';
   readonly #pending = new Map<number, { resolve(value: RecordValue): void; reject(error: Error): void; resumeId?: string }>();
   readonly #notifications: RecordValue[] = [];
   #wake: (() => void) | undefined;
@@ -75,8 +223,8 @@ export class CodexAppServerClient {
   get unavailable(): NativeResumeRefusalReason | undefined {
     return this.#closed ? this.#unavailable ?? 'transport_closed' : undefined;
   }
-  constructor(binary: string, env: NodeJS.ProcessEnv, cwd: string | undefined, timeoutMs: number, signal?: AbortSignal,
-    supervisor?: NativeConversationProcess) {
+  constructor(binary: string, env: NodeJS.ProcessEnv, cwd: string | undefined,
+    supervisor?: NativeConversationProcess, lossRecovery = false) {
     const args = [
       'app-server', '--listen', 'stdio://',
       '-c', 'forced_login_method="chatgpt"', '-c', 'model_provider="openai"',
@@ -85,13 +233,28 @@ export class CodexAppServerClient {
       '--enable', 'skip_host_skill_discovery', '-c', 'web_search="disabled"'
     ];
     const options = { env, ...(cwd !== undefined ? { cwd } : {}) };
+    this.#group = !supervisor && supportedGroup;
+    this.#lossRecovery = lossRecovery;
     this.#child = supervisor ? supervisor.spawn({ command: supervisor.executable, args, ...options })
-      : spawn(binary, args, { ...options, stdio: ['pipe', 'pipe', 'ignore'] });
+      : spawn(binary, args, { ...options, detached: this.#group, stdio: ['pipe', 'pipe', 'ignore'] });
     this.#child.stderr?.resume();
-    this.#child.stdin.on('error', () => this.#fail(failure(), 'transport_error'));
-    this.#child.on('error', () => this.#fail(failure(), 'transport_error'));
-    this.#child.on('close', () => this.#fail(failure(), 'transport_closed'));
+    this.#child.stdin.on('error', () => {
+      if (this.#child.pid !== undefined) this.#fail(this.error('transport_error'), 'transport_error');
+    });
+    this.#child.on('error', (error: NodeJS.ErrnoException) => {
+      const kind = this.#child.pid === undefined
+        ? error.code === 'ENOENT' || error.code === 'EACCES' ? 'runtime_missing' : 'spawn_failed'
+        : 'transport_error';
+      this.#fail(this.error(kind, kind !== 'runtime_missing', kind === 'spawn_failed' || kind === 'runtime_missing' ? 'launch' : this.stage));
+    });
+    this.#child.on('close', (code, signal) => {
+      this.#closeObserved = true;
+      this.#exit = exitObservation(code, signal);
+      this.#fail(this.error('transport_closed'), 'transport_closed');
+    });
     const lines = createInterface({ input: this.#child.stdout });
+    lines.on('error', () => this.#fail(this.error('transport_error')));
+    lines.on('close', () => this.#fail(this.error('transport_closed'), 'transport_closed'));
     lines.on('line', (line) => {
       if (line.length > 4_000_000) { this.#fail(); return; }
       try {
@@ -100,12 +263,16 @@ export class CodexAppServerClient {
           const pending = this.#pending.get(packet['id']);
           this.#pending.delete(packet['id']);
           if (packet['error']) {
+            // Pinned JSONRPCErrorError.data has no policy discriminator for
+            // startup methods. A generic refusal cannot prove a sandbox denial.
             const rpcError = record(packet['error']);
             const missing = pending?.resumeId !== undefined && rpcError['code'] === -32600 &&
               rpcError['message'] === `no rollout found for thread id ${pending.resumeId}`;
-            pending?.reject(missing ? new NativeResumeRefused('missing', false) : failure());
+            pending?.reject(missing ? new NativeResumeRefused('missing', false) : this.error('request_refused'));
           }
-          else pending?.resolve(record(packet['result']));
+          else if (packet['result'] === null || typeof packet['result'] !== 'object' || Array.isArray(packet['result'])) {
+            pending?.reject(this.error('invalid_protocol'));
+          } else pending?.resolve(record(packet['result']));
         } else if (typeof packet['method'] === 'string') {
           // Never approve escalations, shell commands, edits, or dynamic tools.
           if (packet['id'] !== undefined) {
@@ -118,24 +285,63 @@ export class CodexAppServerClient {
         }
       } catch { this.#fail(); }
     });
-    this.watch(timeoutMs, signal);
   }
-  watch(timeoutMs: number, signal?: AbortSignal): void {
+  watch(timeoutMs: number, signal?: AbortSignal, startupTimeoutMs?: number, started = performance.now()): void {
     this.unwatch();
-    const timer = setTimeout(() => this.#fail(new ProviderConnectionError('timeout', 'Codex app-server timed out.'), 'pre_submit_timeout'), timeoutMs);
-    const abort = () => this.#fail(new DOMException('Codex session was cancelled.', 'AbortError'));
+    const remaining = (budget: number) => Math.max(0, budget - (performance.now() - started));
+    const abort = () => this.#fail(this.#lossRecovery
+      ? this.error('canceled', false) : new DOMException('Codex session was cancelled.', 'AbortError'));
+    this.#checkTime = () => {
+      const elapsed = performance.now() - started;
+      if (signal?.aborted) abort();
+      else if (elapsed >= timeoutMs) this.#fail(this.#lossRecovery ?
+        new CodexSessionError('timeout', this.stage, 'session_timeout') :
+        new ProviderConnectionError('timeout', 'Codex app-server timed out.'), 'pre_submit_timeout');
+      else if (startupTimeoutMs !== undefined && elapsed >= startupTimeoutMs) this.#fail(this.error('startup_no_reply'));
+    };
+    // Timers enforce the deadline even while there is no RPC or notification.
+    // The monotonic check also makes cancellation and the full deadline win ties.
+    const full = setTimeout(() => {
+      if (signal?.aborted) abort();
+      else this.#fail(this.#lossRecovery ? new CodexSessionError('timeout', this.stage, 'session_timeout')
+        : new ProviderConnectionError('timeout', 'Codex app-server timed out.'), 'pre_submit_timeout');
+    }, remaining(timeoutMs));
+    if (startupTimeoutMs !== undefined && startupTimeoutMs < timeoutMs) {
+      const startup = setTimeout(() => {
+        if (signal?.aborted || performance.now() - started >= timeoutMs) this.#checkTime?.();
+        else this.#fail(this.error('startup_no_reply'));
+      }, remaining(startupTimeoutMs));
+      this.#stopStartup = () => { clearTimeout(startup); startupTimeoutMs = undefined; };
+    }
     this.#stopWatching = () => {
-      clearTimeout(timer);
+      clearTimeout(full);
       signal?.removeEventListener('abort', abort);
     };
     signal?.addEventListener('abort', abort, { once: true });
-    if (signal?.aborted) abort();
+    this.#checkTime();
+  }
+  assertAvailable(): void {
+    this.#checkTime?.();
+    if (this.#error) throw this.#error;
+    if (this.#closed) throw this.error('transport_closed');
+  }
+  acknowledgeTurn(): void {
+    this.#checkTime?.();
+    if (this.#error && (!(this.#error instanceof CodexSessionError) ||
+        !['transport_closed', 'transport_error'].includes(this.#error.kind))) throw this.#error;
+    this.#stopStartup?.();
+    this.#stopStartup = undefined;
+    this.stage = 'active_turn';
   }
   unwatch(): void {
     this.#stopWatching?.();
-    this.#stopWatching = undefined;
+    this.#stopStartup?.();
+    this.#stopWatching = this.#stopStartup = this.#checkTime = undefined;
   }
-  #fail(error: Error = failure(), reason: NativeResumeRefusalReason = 'transport_error'): void {
+  error(kind: CodexSessionFailureKind, retry = true, stage = this.stage): CodexSessionError {
+    return new CodexSessionError(this.#lossRecovery && retry ? 'codex_session_lost' : 'process_launch_failed', stage, kind, this.#exit);
+  }
+  #fail(error: Error = this.error('invalid_protocol'), reason: NativeResumeRefusalReason = 'transport_error'): void {
     if (!this.#error) this.#unavailable = reason;
     this.#error ??= error;
     for (const pending of this.#pending.values()) pending.reject(this.#error);
@@ -143,11 +349,11 @@ export class CodexAppServerClient {
     this.close();
   }
   notify(method: string, params: RecordValue): void {
-    if (this.#error) throw this.#error;
+    this.assertAvailable();
     this.#child.stdin.write(JSON.stringify({ method, params }) + '\n');
   }
   rpc(method: string, params: RecordValue): Promise<RecordValue> {
-    if (this.#error) return Promise.reject(this.#error);
+    try { this.assertAvailable(); } catch (error) { return Promise.reject(error); }
     const id = ++this.#id;
     return new Promise((resolve, reject) => {
       this.#pending.set(id, { resolve, reject,
@@ -157,6 +363,9 @@ export class CodexAppServerClient {
     });
   }
   async next(): Promise<RecordValue> {
+    this.#checkTime?.();
+    if (this.#error instanceof ProviderConnectionError && this.#error.code === 'timeout' ||
+        this.#error instanceof CodexSessionError && this.#error.kind === 'canceled' || this.#error?.name === 'AbortError') throw this.#error;
     while (this.#notifications.length === 0) {
       if (this.#error) throw this.#error;
       await new Promise<void>((resolve) => { this.#wake = resolve; });
@@ -169,15 +378,38 @@ export class CodexAppServerClient {
     return this.#notifications.splice(0);
   }
   close(): void {
+    if (this.#closed) return;
     this.#closed = true;
     this.unwatch();
-    if (this.#child.exitCode === null && !this.#child.killed) this.#child.kill();
+    signalWriter(this.#child, this.#group, 'SIGTERM');
+    // Resource disposal also stops idle retained clients and bounds escalation.
+    void this.drain();
+  }
+  drain(): Promise<boolean> {
+    return this.#drain ??= drainWriter(this.#child, this.#group, () => this.#closeObserved).then(stopped => {
+      if (!stopped) {
+        this.#child.stdin.destroy();
+        this.#child.stdout.destroy();
+        this.#child.stderr?.destroy();
+      }
+      return stopped;
+    });
+  }
+  async settleFailure(error: unknown): Promise<Error> {
+    const observed = interruption(error, this.stage);
+    this.close();
+    if (!this.#lossRecovery) return observed;
+    if (!await this.drain()) return new CodexSessionError('runner_close_failed', this.stage, 'stop_unproved', this.#exit);
+    return observed instanceof CodexSessionError
+      ? new CodexSessionError(observed.code, observed.stage, observed.kind, { ...this.#exit, ...observed.observation })
+      : observed;
   }
 }
 
 async function checkAccount(client: CodexAppServerClient, authMode: CodexAuthMode = 'enterprise_sign_in',
   verifyBinding?: (account: unknown) => Promise<boolean>, identify?: (account: RecordValue) => void): Promise<RecordValue> {
   const response = await client.rpc('account/read', { refreshToken: true });
+  if (!Object.hasOwn(response, 'account')) throw client.error('invalid_protocol');
   const account = record(response['account']);
   if (!account['type']) throw new CodexAuthenticationError('missing_sign_in', 'codex', authMode);
   if (account['type'] !== 'chatgpt') throw new CodexAuthenticationError('account_mismatch', 'codex', authMode);
@@ -187,11 +419,13 @@ async function checkAccount(client: CodexAppServerClient, authMode: CodexAuthMod
     throw new CodexAuthenticationError('disallowed_plan', 'codex', authMode);
   }
   // Custom upstreams would bypass the explicitly selected enterprise route.
-  const config = record((await client.rpc('config/read', { includeLayers: false }))['config']);
-  if (Object.keys(record(record(config['model_providers'])['openai'])).length > 0) throw failure();
+  const rawConfig = (await client.rpc('config/read', { includeLayers: false }))['config'];
+  if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) throw client.error('invalid_protocol');
+  const config = record(rawConfig);
+  if (Object.keys(record(record(config['model_providers'])['openai'])).length > 0) throw client.error('configuration_refused', false);
   const isolation: RecordValue = {};
   for (const name of Object.keys(record(config['mcp_servers']))) {
-    if (!/^[a-zA-Z0-9_-]+$/.test(name)) throw failure();
+    if (!/^[a-zA-Z0-9_-]+$/.test(name)) throw client.error('configuration_refused', false);
     isolation[`mcp_servers.${name}.enabled`] = false;
   }
   identify?.(account);
@@ -248,7 +482,7 @@ function codexSandboxOverride(config: RecordValue): boolean {
   );
 }
 
-async function assertNoCodexSandboxOverrides(client: CodexAppServerClient, cwd: string): Promise<void> {
+async function assertNoCodexSandboxOverrides(client: CodexAppServerClient, cwd: string, refusal: Error): Promise<void> {
   const [{ requirements }, { layers }] = await Promise.all([
     client.rpc('configRequirements/read', {}),
     client.rpc('config/read', { includeLayers: true, cwd })
@@ -269,12 +503,13 @@ async function assertNoCodexSandboxOverrides(client: CodexAppServerClient, cwd: 
     // Managed or unknown sources cannot qualify by an echoed profile name.
     if (!['packagedDefaults', 'user', 'project', 'sessionFlags'].includes(String(name))) return true;
     return codexSandboxOverride(config);
-  })) throw failure();
+  })) throw refusal;
 }
 
 class CodexLiveThread {
   baseline: ReturnType<CodexUsage['baseline']> | undefined;
-  constructor(readonly client: CodexAppServerClient, readonly fingerprint: string, readonly thread: RecordValue) {}
+  constructor(readonly client: CodexAppServerClient, readonly fingerprint: string, readonly thread: RecordValue,
+    readonly accountFingerprint: string | undefined) {}
   close(): void { this.client.close(); }
 }
 
@@ -286,18 +521,26 @@ export function codexSessionLaunch(binary: string, observeProbeCommand?: (item: 
     const retention = options.conversation?.mode === 'retained' ? options.conversation : undefined;
     const memory = options.conversation?.mode === 'in_memory' ? options.conversation : undefined;
     const previous = memory?.resource instanceof CodexLiveThread ? memory.resource : undefined;
-    if (memory && !await memory.verifyLaunch()) throw new NativeResumeRefused('workspace_unverified', false);
+    if (memory && !await memory.verifyLaunch()) {
+      const refused = new NativeResumeRefused('workspace_unverified', false);
+      throw previous && options.lossRecovery ? await previous.client.settleFailure(refused) : refused;
+    }
     if (memory?.resource && !previous) throw new NativeResumeRefused('launch_changed', false);
-    if (previous?.client.unavailable) throw new NativeResumeRefused(previous.client.unavailable, false);
+    if (previous?.client.unavailable) {
+      const refused = new NativeResumeRefused(previous.client.unavailable, false);
+      throw options.lossRecovery ? await previous.client.settleFailure(refused) : refused;
+    }
     const workspaceRoots = options.workspaceRoots ?? [];
     const workspaces = options.cwd ? [...new Set([options.cwd, ...workspaceRoots])] : workspaceRoots;
     const requestedProtection = options.conversation?.protectedHistoryRoots;
     const historyRoots = protectedHistoryRoots(requestedProtection, workspaces);
     if ((requestedProtection && !historyRoots) || (retention && (!historyRoots || !retention.verifyAccount ||
-        !await retention.verifyLaunch()))) throw failure();
+        !await retention.verifyLaunch()))) throw new CodexSessionError('process_launch_failed', 'launch', 'configuration_refused');
     const policy = options.agentSandbox?.policy;
     const candidate = policy && hasAgentSandboxOptIn(policy) ? policy : undefined;
-    const sandboxFailure = candidate ? new AgentSandboxPolicyUnsupportedError('Codex', candidate) : undefined;
+    const sandboxFailure = candidate ? new CodexSandboxRefusal(candidate, 'launch') : undefined;
+    const sandboxRefusal = (stage: CodexSessionStage) => candidate ? new CodexSandboxRefusal(candidate, stage)
+      : new CodexSessionError('process_launch_failed', stage, 'sandbox_refused');
     if (sandboxFailure && (options.sandbox !== 'workspace-write' || !options.cwd || codexSandboxOverride(options.config ?? {}) ||
         (options.agentSandbox?.verifiedRuntime && options.agentSandbox.verifiedRuntime !== codexSandboxRuntime()))) {
       throw sandboxFailure;
@@ -320,28 +563,36 @@ export function codexSessionLaunch(binary: string, observeProbeCommand?: (item: 
       ...(protectedProfile ? { experimentalApi: true } : {}),
       ...(retention?.supervisedProcess ? { supervisedProcess: retention.supervisedProcess } : {}),
       env: { ...options.env, ...retention?.scopeEnvironment }, timeoutMs: options.timeoutMs ?? 600_000,
-      ...(options.signal !== undefined ? { signal: options.signal } : {}) }).catch(error => {
-        throw !options.signal?.aborted && sandboxFailure ? sandboxFailure : error;
-      });
+      ...(options.lossRecovery ? { lossRecovery: true } : {}),
+      ...(options.startupTimeoutMs === undefined ? {} : { startupTimeoutMs: options.startupTimeoutMs }),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}) });
     let accounting: CodexUsage | undefined;
     let liveThread: CodexLiveThread | undefined;
     let submitted = false;
     try {
-      if (previous) client.watch(options.timeoutMs ?? 600_000, options.signal);
+      client.stage = 'account';
+      if (previous) client.watch(options.timeoutMs ?? 600_000, options.signal,
+        options.lossRecovery ? options.startupTimeoutMs ?? 30_000 : undefined);
       let accountFingerprint: string | undefined;
       const isolation = await checkAccount(client, options.auth.mode, retention?.verifyAccount, account => {
         accountFingerprint = codexAccountFingerprint(account);
       });
-      if (candidate) await assertNoCodexSandboxOverrides(client, options.cwd!);
-      if (memory && (!accountFingerprint || options.auth.accountFingerprint !== accountFingerprint)) {
-        throw new NativeResumeRefused('account_changed', false);
+      client.stage = 'thread';
+      if (candidate) await assertNoCodexSandboxOverrides(client, options.cwd!, sandboxRefusal('thread'));
+      const expectedAccount = options.auth.accountFingerprint ?? previous?.accountFingerprint;
+      if (memory && (previous || options.auth.accountFingerprint !== undefined) &&
+          (!accountFingerprint || expectedAccount !== accountFingerprint)) {
+        throw options.lossRecovery ? new CodexAuthenticationError('account_mismatch', 'codex', options.auth.mode)
+          : new NativeResumeRefused('account_changed', false);
       }
-      for (const skill of options.skills ?? []) {
-        const actual = await realpath(skill.hostPath);
-        const root = await realpath(runtimeSkillsCatalogRoot);
-        if (!actual.startsWith(root + path.sep)) throw failure();
-        await readFile(path.join(actual, 'SKILL.md'), 'utf8');
-      }
+      try {
+        for (const skill of options.skills ?? []) {
+          const actual = await realpath(skill.hostPath);
+          const root = await realpath(runtimeSkillsCatalogRoot);
+          if (!actual.startsWith(root + path.sep)) throw new Error();
+          await readFile(path.join(actual, 'SKILL.md'), 'utf8');
+        }
+      } catch { throw client.error('configuration_refused', false); }
       const request = {
         cwd: options.cwd, model: options.model, modelProvider: 'openai',
         approvalPolicy: 'never',
@@ -366,10 +617,10 @@ export function codexSessionLaunch(binary: string, observeProbeCommand?: (item: 
         ...request, threadId: resumeId, excludeTurns: true
       }) : await client.rpc('thread/start', { ...request, allowProviderModelFallback: false, ephemeral: !retention }));
       const thread = record(response['thread']);
-      if (typeof thread['id'] !== 'string' || !thread['id'] || response['modelProvider'] !== 'openai' || response['model'] !== options.model) throw failure();
+      if (typeof thread['id'] !== 'string' || !thread['id'] || response['modelProvider'] !== 'openai' || response['model'] !== options.model) throw client.error('invalid_protocol');
       const sandbox = record(response['sandbox']);
       const expected = options.sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite';
-      if (sandbox['type'] !== expected) throw failure();
+      if (sandbox['type'] !== expected) throw sandboxRefusal('thread');
       if (protectedProfile) {
         const permission = record(response['activePermissionProfile']);
         const writable = sandbox['writableRoots'];
@@ -381,7 +632,7 @@ export function codexSessionLaunch(binary: string, observeProbeCommand?: (item: 
         if (!options.cwd || response['cwd'] !== options.cwd || response['approvalPolicy'] !== 'never' ||
             permission['id'] !== permissionId || permission['extends'] !== permissionBase ||
             sandbox['networkAccess'] !== Boolean(candidate) || wrongWorkspacePolicy ||
-            (resumeId && thread['id'] !== resumeId)) throw failure();
+            (resumeId && thread['id'] !== resumeId)) throw sandboxRefusal('thread');
       }
       accounting = new CodexUsage(thread['id'], { provider: 'openai', model: options.model }, Boolean(resumeId || previous), previous?.baseline);
       if (memory && !await memory.verifyLaunch()) throw new NativeResumeRefused('workspace_unverified', false);
@@ -390,6 +641,7 @@ export function codexSessionLaunch(binary: string, observeProbeCommand?: (item: 
       if (previous) client.drainNotifications();
       memory?.submitting?.();
       if (options.conversation?.mode === 'fresh_only') options.conversation.submitting?.();
+      client.stage = 'submit';
       submitted = true;
       const turnResponse = await client.rpc('turn/start', {
         threadId: thread['id'],
@@ -401,7 +653,8 @@ export function codexSessionLaunch(binary: string, observeProbeCommand?: (item: 
       });
       const turn = record(turnResponse['turn']);
       const turnId = turn['id'];
-      if (typeof turnId !== 'string' || !turnId) throw failure();
+      if (typeof turnId !== 'string' || !turnId) throw client.error('invalid_protocol');
+      client.acknowledgeTurn();
       accounting.ownTurn(turnId);
       yield { type: 'skills_delivered', refs: (options.skills ?? []).map(skill => skill.ref) };
       let finalText: string | undefined;
@@ -426,30 +679,50 @@ export function codexSessionLaunch(binary: string, observeProbeCommand?: (item: 
             yield { type: 'tool_call', tool: { name: String(item['type']) }, completed: packet['method'] === 'item/completed' };
           }
         } else if (packet['method'] === 'turn/completed') {
-          if (record(params['turn'])['status'] !== 'completed') throw failure();
+          const ownedTurn = record(params['turn']);
+          const status = ownedTurn['status'];
+          if (status !== 'completed') {
+            const errorInfo = record(ownedTurn['error'])['codexErrorInfo'];
+            const permanent = typeof errorInfo === 'string' && permanentTurnErrors.has(errorInfo);
+            throw new CodexSessionError(options.lossRecovery
+              ? permanent ? 'non_transient_provider_failure' : 'codex_session_lost'
+              : 'process_launch_failed', 'active_turn',
+              permanent ? 'permanent_turn_error' : status === 'failed' || status === 'interrupted' ? 'turn_failed' : 'invalid_protocol',
+              { turnStatus: typeof status === 'string' && safeTurnStatuses.has(status) ? status : 'unknown' });
+          }
           if (finalText === undefined) throw new ProviderProtocolError('missing_structured_result', 'Codex completed without a final assistant message.');
           let structuredOutput: unknown;
           if (options.structuredResult !== undefined) {
             try { structuredOutput = JSON.parse(finalText); }
             catch { throw new ProviderProtocolError('structured_result_invalid', 'Codex final output is not JSON.'); }
           }
+          if (options.lossRecovery && !memory) {
+            client.close();
+            if (!await client.drain()) throw new CodexSessionError('runner_close_failed', client.stage, 'stop_unproved');
+          }
           retention?.completed(thread['id']);
-          if (memory) liveThread = previous ?? new CodexLiveThread(client, fingerprint, response);
+          if (memory) liveThread = previous ?? new CodexLiveThread(client, fingerprint, response, accountFingerprint);
           yield { type: 'result', ...(structuredOutput !== undefined ? { structuredOutput } : {}),
             result: { directive: 'advance', output: finalText } };
           return;
         }
       }
     } catch (error) {
+      let terminal = error;
       if (memory && !submitted && !(error instanceof NativeResumeRefused) && !options.signal?.aborted) {
-        if (client.unavailable) throw new NativeResumeRefused(client.unavailable, false);
-        if (previous && error instanceof CodexAuthenticationError) throw new NativeResumeRefused('account_changed', false);
+        if (!options.lossRecovery && client.unavailable) terminal = new NativeResumeRefused(client.unavailable, false);
+        else if (!options.lossRecovery && previous && error instanceof CodexAuthenticationError) terminal = new NativeResumeRefused('account_changed', false);
       }
-      if (sandboxFailure && !submitted && !options.signal?.aborted &&
-          !(error instanceof NativeResumeRefused) && !(error instanceof CodexAuthenticationError)) throw sandboxFailure;
-      if (error instanceof NativeResumeRefused || error instanceof CodexAuthenticationError || error instanceof ProviderProtocolError ||
-          error instanceof ProviderConnectionError || (error instanceof Error && error.name === 'AbortError')) throw error;
-      throw failure();
+      if (!(terminal instanceof NativeResumeRefused || terminal instanceof CodexAuthenticationError ||
+          terminal instanceof AgentSandboxPolicyUnsupportedError || terminal instanceof ProviderProtocolError ||
+          terminal instanceof ProviderConnectionError || (terminal instanceof Error && terminal.name === 'AbortError'))) {
+        terminal = client.error('unknown');
+      }
+      const settled = await client.settleFailure(terminal);
+      if (candidate && submitted && settled instanceof CodexSessionError && settled.code === 'codex_session_lost') {
+        throw new CodexSessionError('process_launch_failed', settled.stage, settled.kind, settled.observation);
+      }
+      throw settled;
     } finally {
       if (!liveThread) client.close();
       else client.unwatch();

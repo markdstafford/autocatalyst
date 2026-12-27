@@ -114,7 +114,7 @@ function safePhases(declaration: ProjectVerification, phases: readonly Verificat
 const executorReasons = new Set(['verification_executor_unavailable', 'verification_platform_mismatch',
   'verification_scratch_unavailable', 'verification_workspace_unavailable', 'verification_process_state_unknown',
   'verification_log_unavailable', 'verification_checkout_or_log_unavailable', 'verification_progress_failed', 'verification_cleanup_failed', 'verification_checkout_submodule',
-  'verification_checkout_transformed', 'verification_timeout', 'verification_host_lock_unavailable']);
+  'verification_checkout_transformed', 'verification_rerun_setup_failed', 'verification_timeout', 'verification_host_lock_unavailable']);
 
 export async function verifyBuildPause(input: {
   readonly activity: VerificationActivity;
@@ -264,7 +264,8 @@ export function buildPauseDiagnostics(journal: BuildPauseJournal | undefined, bi
       outcome: outcome === 'blocked' ? 'unavailable' : outcome,
       reason, noLaunch, candidateSha, testedSha,
       diagnosticPhases: phases?.filter(phase => phase.status === 'failed' || phase.status === 'interrupted' ||
-        phase.phase === 'check' && phaseAttempt(phase) > 1 && phase.status === 'passed').sort((a, b) =>
+        phase.phase === 'check' && phaseAttempt(phase) > 1 && (phase.status === 'passed' ||
+          phase.status === 'not_run' && reason === 'verification_rerun_setup_failed')).sort((a, b) =>
         Number(b.termination === 'timeout') - Number(a.termination === 'timeout') || b.commandIndex - a.commandIndex ||
         phaseAttempt(b) - phaseAttempt(a)).slice(0, 4).map(phase => ({
         name: phase.name, phase: phase.phase, attempt: phaseAttempt(phase),
