@@ -104,15 +104,15 @@ Use a fake clock and abortable sleep in production-path tests, scripted Git/Code
 
 #### Contract wording for owner approval
 
-Approve the workflow passage and the ADR clarification before build. The existing no-automatic-paid-retry rule remains on the adapter; the appended sentence describes the host's separate authority. Copy both passages verbatim; leave other concepts, ADRs and frozen specs unchanged.
+The owner approved both passages below on 2026-12-26. The existing no-automatic-paid-retry rule remains on the adapter; the appended text describes the host's separate authority. Copy both passages verbatim; leave other concepts, ADRs and frozen specs unchanged.
 
 **`context-human/concepts/workflow.md`, `build` is the closing implementation step:** Append:
 
-> A failed host check can run once more. If setup for that rerun fails before the check starts, Autocatalyst can retry setup twice. If setup still fails, the run stops without running the check again or starting a repair for the setup failure.
+> When a host check fails, Autocatalyst can run it once more. If setup for that rerun fails, Autocatalyst tries setup up to two more times. If setup still fails, the run stops and reports the setup failure. It doesn't rerun the check or start a repair.
 
-**`context-human/adrs/adr-022-addendum-codex-app-server-transport.md`, Decision:** Leave the existing **Process lifecycle** bullet intact. Append this sentence to that bullet:
+**`context-human/adrs/adr-022-addendum-codex-app-server-transport.md`, Decision:** Leave the existing **Process lifecycle** bullet intact. Append this text to that bullet:
 
-> The host may start a fresh session within its existing relaunch limit, once the old process has stopped and any uncommitted edits are rolled back.
+> Autocatalyst, not the adapter, can start a new session, up to its existing relaunch limit. It first confirms that the old process has stopped and rolls back any uncommitted edits.
 
 ## Task list
 
