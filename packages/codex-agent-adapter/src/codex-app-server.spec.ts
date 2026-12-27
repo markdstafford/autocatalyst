@@ -1,10 +1,12 @@
+import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import type { AgentTokenUsage, NativeConversationResource } from '@autocatalyst/execution';
 import { mkdir, mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setTimeout as realDelay } from 'node:timers/promises';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createReviewedSpecAuthorResultContract, runtimeSkillsCatalogRoot, type ResolvedAgentRunnerProfile } from '@autocatalyst/execution';
 
 import { codexAuthProbe, codexProcessEnvironment, codexSandboxRuntime, codexSessionLaunch, openCodexAppServer } from './codex-app-server.js';
@@ -13,7 +15,7 @@ import { codexAgentAdapterId, codexProviderKind, createCodexAgentAdapter, type C
 // A separate executable speaks the wire protocol. No native-session seam or paid model.
 const fixture = `
 const fs = require('node:fs');
-if (process.argv.includes('--version')) { console.log('codex-cli ' + (process.env.AC_MODE === 'version' ? '0.0.0' : '0.171.0')); process.exit(); }
+if (process.argv.includes('--version')) { if (process.env.AC_MODE === 'probe-failed') { process.stderr.write('PRIVATE_RPC_SENTINEL'); process.exit(23); } console.log('codex-cli ' + (process.env.AC_MODE === 'version' ? '0.0.0' : '0.171.0')); process.exit(); }
 if (process.argv.includes('--sandbox') || process.env.OPENAI_API_KEY) process.exit(7);
 let initialized = false, ready = false, sandbox, selected, accountReads = 0;
 let candidate;
@@ -21,14 +23,20 @@ function send(value) { process.stdout.write(JSON.stringify(value)+'\\n'); }
 require('node:readline').createInterface({input:process.stdin}).on('line', line => {
  const p=JSON.parse(line), v=p.params;
  const respond=result=>send({id:p.id,result});
- if (p.method === 'initialize') { initialized=true; respond({userAgent:'fixture'}); }
+ if (p.method === 'initialize') {
+  if (process.env.AC_MODE === 'init-close') process.exit(17);
+  if (process.env.AC_MODE === 'init-hang') { fs.writeFileSync('initialize-received', 'yes'); return; }
+  initialized=true; respond({userAgent:'fixture'});
+ }
  else if (p.method === 'initialized') ready=true;
  else if (!initialized || !ready) process.exit(8);
+ else if (p.method === 'configRequirements/read' && process.env.AC_MODE === 'config-close') process.exit(18);
  else if (p.method === 'configRequirements/read') respond({requirements:{
   allowedLoginMethods:['chatgpt'], network:process.env.AC_MODE==='managed-network' ? {} : null
  }});
  else if (p.method === 'account/read') {
   accountReads++;
+  if (process.env.AC_MODE === 'account-refused') { send({id:p.id,error:{code:-32600,message:'PRIVATE_RPC_SENTINEL'}}); return; }
   if (accountReads > 1 && process.env.AC_MODE==='pre-submit-timeout') return;
   if (accountReads > 1 && process.env.AC_MODE==='pre-submit-close') process.exit(0);
   if (accountReads > 1 && process.env.AC_MODE==='pre-submit-error') { process.stdout.write('invalid JSON\\n'); return; }
@@ -50,6 +58,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   ]} : {})});
  }
  else if (p.method === 'thread/start') {
+  if (process.env.AC_MODE === 'thread-refused') { send({id:p.id,error:{code:-32600,message:'PRIVATE_RPC_SENTINEL'}}); return; }
   if (fs.realpathSync(v.cwd) !== fs.realpathSync(process.cwd()) || v.approvalPolicy !== 'never' || v.allowProviderModelFallback !== false) process.exit(9);
   if (v.config['mcp_servers.personal.enabled'] !== false) process.exit(10);
   if (process.env.AC_MODE === 'config-key-order' && v.config['mcp_servers.extra.enabled'] !== false) process.exit(10);
@@ -85,6 +94,13 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   if (process.env.AC_CAPTURE === 'yes') fs.writeFileSync('turn-start-wire', JSON.stringify(v));
   fs.writeFileSync('turn-started','yes');
   if (process.env.AC_MODE==='hang' || (accountReads > 1 && process.env.AC_MODE==='post-submit-timeout')) return;
+  if (process.env.AC_MODE==='active-close') {
+   respond({turn:{id:'turn_fixture'}});
+   send({method:'item/started',params:{threadId:v.threadId,turnId:'turn_fixture',item:{type:'commandExecution'}}});
+   process.exit(19);
+  }
+  if (process.env.AC_MODE==='foreign-failure') send({method:'turn/completed',params:{threadId:'unowned',
+    turn:{id:'turn_fixture',status:'failed',error:{codexErrorInfo:'badRequest'}}}});
   const counters={inputTokens:100,cachedInputTokens:60,outputTokens:10,reasoningOutputTokens:4};
   if (process.env.AC_MODE==='reviewed-spec' &&
       (sandbox !== 'read-only' || v.sandboxPolicy.type !== 'readOnly' || v.sandboxPolicy.networkAccess !== false)) process.exit(11);
@@ -94,8 +110,12 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   send({method:'item/completed',params:{threadId:v.threadId,turnId:'turn_fixture',item:{type:'agentMessage',id:'message',text:process.env.AC_MODE==='badjson'?'not JSON':(process.env.AC_SPEC_RESULT || '{"status":"satisfied","findings":[]}')}}});
   send({method:'thread/tokenUsage/updated',params:{threadId:v.threadId,turnId:'turn_fixture',tokenUsage:{total:counters,last:counters}}});
   if (process.env.AC_MODE==='timeout-with-usage') { respond({turn:{id:'turn_fixture'}}); return; }
-  send({method:'turn/completed',params:{threadId:v.threadId,turn:{id:'turn_fixture',status:process.env.AC_MODE==='failed'?'failed':'completed'}}});
+  const kind=process.env.AC_TURN_ERROR;
+  send({method:'turn/completed',params:{threadId:v.threadId,turn:{id:'turn_fixture',
+   status:process.env.AC_MODE==='failed'||kind?'failed':'completed',
+   ...(kind?{error:{message:'PRIVATE_RPC_SENTINEL',codexErrorInfo:kind,additionalDetails:null,misalignment:null}}:{})}}});
   respond({turn:{id:'turn_fixture'}});
+  if (process.env.AC_MODE==='completed-close') process.exit(0);
  } else send({id:p.id,error:{code:-32601,message:'Unexpected method'}});
 });
 `;
@@ -456,6 +476,116 @@ describe('Codex Business authentication', () => {
   it('preserves the Enterprise adapter restriction for existing profiles', async () => {
     await withCli(async (binary, cwd) => {
       expect(await codexAuthProbe(binary)({ cwd, env: { AC_PLAN: 'team' } })).toEqual({ status: 'unauthenticated', code: 'disallowed_plan' });
+    });
+  });
+});
+
+describe('Codex startup and turn loss evidence', () => {
+  const consume = async (binary: string, options: CodexSessionLaunchOptions) => {
+    const events: CodexNativeEvent[] = [];
+    for await (const event of codexSessionLaunch(binary)({ ...options, lossRecovery: true })) events.push(event);
+    return events;
+  };
+
+  it.each([
+    ['probe-failed', 'launch', 'spawn_failed', 23],
+    ['init-close', 'initialize', 'transport_closed', 17],
+    ['account-refused', 'account', 'request_refused', undefined],
+    ['thread-refused', 'thread', 'request_refused', undefined],
+    ['config-close', 'thread', 'transport_closed', 18],
+    ['active-close', 'active_turn', 'transport_closed', 19],
+    ['failed', 'active_turn', 'turn_failed', undefined]
+  ] as const)('preserves the safe stage and kind for %s after drain', async (mode, stage, kind, exitCode) => {
+    await withCli(async (binary, cwd) => {
+      // Exercise startup failure before any policy check, and loss during the
+      // opted-in sandbox configuration read. Do not weaken the policy.
+      const optedIn = mode === 'init-close' || mode === 'config-close';
+      const result = await consume(binary, {
+        ...launchOptions(cwd, mode),
+        ...(optedIn ? { sandbox: 'workspace-write', agentSandbox: {
+          policy: { network: 'registries', allowLocalBinding: true }, verifiedRuntime: codexSandboxRuntime()
+        } } : {})
+      }).catch(error => error);
+      expect(result).toMatchObject({ code: 'codex_session_lost', stage, kind,
+        ...(exitCode === undefined ? {} : { observation: { exitCode } }) });
+      expect(JSON.stringify(result) + String(result)).not.toContain('PRIVATE_RPC_SENTINEL');
+    });
+  });
+
+  it.each(['usageLimitExceeded', 'contextWindowExceeded', 'unauthorized', 'badRequest', 'sandboxError',
+    'cyberPolicy', 'futureVariant'] as const)('uses pinned v2/TurnError.codexErrorInfo variant %s', async variant => {
+    await withCli(async (binary, cwd) => {
+      const options = launchOptions(cwd);
+      const failed = await consume(binary, { ...options, env: { AC_TURN_ERROR: variant } }).catch(error => error);
+      expect(failed).toMatchObject({ stage: 'active_turn', observation: { turnStatus: 'failed' },
+        ...(variant === 'futureVariant' ? { kind: 'turn_failed', code: 'codex_session_lost' } :
+          { kind: 'permanent_turn_error', code: 'non_transient_provider_failure' }) });
+      expect(JSON.stringify(failed) + String(failed)).not.toContain('PRIVATE_RPC_SENTINEL');
+    });
+  });
+
+  it.each(['startup', 'full timer', 'cancel'] as const)('settles an unanswered initialize by %s', async scenario => {
+    await withCli(async (binary, cwd) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      // The paired clock and timers step together; the real child stays real.
+      let now = performance.now();
+      const monotonic = vi.spyOn(performance, 'now').mockImplementation(() => now);
+      const controller = new AbortController();
+      try {
+        const result = consume(binary, { ...launchOptions(cwd, 'init-hang'), signal: controller.signal,
+          timeoutMs: scenario === 'full timer' ? 30_000 : 60_000 }).catch(error => error);
+        for (let i = 0; i < 200; i++) {
+          if (await readFile(path.join(cwd, 'initialize-received')).then(() => true, () => false)) break;
+          await realDelay(10);
+        }
+        expect(await readFile(path.join(cwd, 'initialize-received'), 'utf8')).toBe('yes');
+        if (scenario === 'cancel') controller.abort();
+        else {
+          now += 30_000;
+          await vi.advanceTimersByTimeAsync(30_000);
+        }
+        expect(await result).toMatchObject({ stage: 'initialize',
+          ...(scenario === 'startup' ? { kind: 'startup_no_reply', code: 'codex_session_lost' } :
+            scenario === 'full timer' ? { kind: 'session_timeout', code: 'timeout' } :
+              { kind: 'canceled', code: 'process_launch_failed' }) });
+      } finally { controller.abort(); monotonic.mockRestore(); vi.useRealTimers(); }
+    });
+  });
+
+  it.runIf(process.platform === 'darwin' || process.platform === 'linux')(
+    'does not mark a lost turn retryable while its process group is still observed', async () => {
+      await withCli(async (binary, cwd) => {
+        const kill = process.kill.bind(process);
+        const now = performance.now.bind(performance);
+        let probeTime: number | undefined;
+        const group = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+          if (pid < 0 && signal === 0 && existsSync(path.join(cwd, 'turn-started'))) { probeTime ??= now(); return true; }
+          return kill(pid, signal);
+        });
+        const fastDeadline = vi.spyOn(performance, 'now').mockImplementation(() =>
+          probeTime === undefined ? now() : probeTime + 2_100);
+        try {
+          await expect(consume(binary, launchOptions(cwd, 'active-close'))).rejects
+            .toMatchObject({ stage: 'active_turn', kind: 'stop_unproved', code: 'runner_close_failed' });
+        } finally { group.mockRestore(); fastDeadline.mockRestore(); }
+      });
+    }
+  );
+
+  it('keeps proved runtime, account, and requested sandbox refusals permanent', async () => {
+    await withCli(async (binary, cwd) => {
+      await expect(consume(binary + '-missing', launchOptions(cwd))).rejects.toMatchObject({ stage: 'launch', kind: 'runtime_missing' });
+      await expect(consume(binary, launchOptions(cwd, 'version'))).rejects.toMatchObject({ stage: 'launch', kind: 'unsupported_version' });
+      await expect(consume(binary, launchOptions(cwd, 'noauth'))).rejects.toMatchObject({ failureReason: 'provider_auth_failed' });
+      await expect(consume(binary, { ...launchOptions(cwd, 'wrong-network'), sandbox: 'workspace-write', agentSandbox: {
+        policy: { network: 'registries', allowLocalBinding: true }, verifiedRuntime: codexSandboxRuntime()
+      } })).rejects.toMatchObject({ stage: 'thread', kind: 'sandbox_refused', code: 'agent_sandbox_policy_unsupported' });
+    });
+  });
+
+  it.each(['foreign-failure', 'completed-close'])('does not reject an accepted turn for %s', async mode => {
+    await withCli(async (binary, cwd) => {
+      expect((await consume(binary, launchOptions(cwd, mode))).at(-1)?.type).toBe('result');
     });
   });
 });

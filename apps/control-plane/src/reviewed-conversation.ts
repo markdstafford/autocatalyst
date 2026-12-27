@@ -224,7 +224,7 @@ export function createReviewedAttemptPort(input: {
   return {
     freshHandoff: input.freshHandoff,
     ...(normalBuild ? { reviewedHistoryOnly: true } : {}),
-    async prepare({ attemptId, environment, fallback, fallbackFrom, profile }) {
+    async prepare({ attemptId, environment, fallback, fallbackFrom, freshAfterLoss, profile }) {
       await assertOwner();
       const fresh = await prepareFreshConversation(environment, profile);
       const nativeProvider = profile?.providerKind === 'codex' || profile?.providerKind === 'anthropic';
@@ -302,7 +302,7 @@ export function createReviewedAttemptPort(input: {
         if (!fallback && !repairBound && generation) reason = 'pr_unverified';
         const prIdentity = pr && repairBound ? JSON.stringify([pr.repository, pr.id, pr.number, pr.branch]) : undefined;
         if (profile && generation && proof && liveDigest && repairBound && (!specAuthor || roleInput.deferSpecAuthorConversation) &&
-            !fallback && input.live && input.admitsLive?.(profile, fresh)) {
+            !fallback && !freshAfterLoss && input.live && input.admitsLive?.(profile, fresh)) {
           const compatibility = hash({
             generation, scopeDigest: liveDigest, profile, proof,
             toolPolicy: environment.toolPolicy, capabilities: environment.capabilities, skills: environment.skills,
@@ -328,7 +328,7 @@ export function createReviewedAttemptPort(input: {
             }
           });
         }
-        if (profile && generation && scopeDigest && repairBound && !normalBuild?.forceFresh) {
+        if (profile && generation && scopeDigest && repairBound && !normalBuild?.forceFresh && !freshAfterLoss) {
           const candidate = await input.admit?.(environment, generation, profile).catch(() => undefined);
           const provider = profile.providerKind === 'anthropic' ? 'claude' : profile.providerKind;
           if (candidate && candidate.build.provider === provider && candidate.authenticatedBinding.trim() &&
@@ -464,11 +464,12 @@ export function createReviewedAttemptPort(input: {
         if (specAuthor && accepted && roleInput.deferSpecAuthorConversation) roleInput.deferSpecAuthorConversation(settle);
         else await settle();
       }
-      if (active?.attempt.id !== attemptId) return;
+      if (active?.attempt.id !== attemptId) return true;
       const { attempt, claim, handle, storageScope, opened, launch } = active;
       active = undefined;
       const releaseWriter = opened?.finish ? Promise.resolve().then(() => opened.finish!()).catch(() => false) : undefined;
-      const writerReleased = !releaseWriter || await abortable(signal, () => releaseWriter).catch(() => false);
+      const writerReleased = releaseWriter ? await abortable(signal, () => releaseWriter).catch(() => false)
+        : !opened?.native.supervisedProcess;
       if (signal?.aborted) {
         input.repository.finish(attempt, claim);
         return;
@@ -478,6 +479,7 @@ export function createReviewedAttemptPort(input: {
       input.repository.finish(attempt, claim, accepted && !signal?.aborted && owned && writerReleased && validDispositions && handle && storageScope
         ? { handle, storageScope } : undefined);
       if (owned && !signal?.aborted) await launch.reconcile?.().catch(() => undefined);
+      return writerReleased && owned && !signal?.aborted;
     }
   };
 }

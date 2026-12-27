@@ -231,6 +231,11 @@ export interface WorkspaceRootOptions {
 }
 
 export interface ControlPlaneServerOptions {
+  /** In-process timing seam for outage retry tests; not project configuration. */
+  readonly outageRetryTiming?: {
+    now(): number;
+    sleep(ms: number, signal?: AbortSignal): Promise<void>;
+  };
   readonly enrollDocs?: boolean;
   readonly workflowResolver?: RunWorkflowResolver;
   /** Optional scripted docs completion; only read by fake-mode provider composition. */
@@ -1809,6 +1814,11 @@ export async function createControlPlaneServer(
     const safeSessionLogger = {
       warn(fields: Record<string, unknown>, message: string) {
         const { runId, step, role, errorName, errorCode } = fields;
+        if (fields['event'] === 'codex_session_relaunch' || fields['event'] === 'codex_session_stop_unproved') {
+          const { event, runStepId, round, retry, delayMs, stage, kind } = fields;
+          app.log.warn({ event, runId, runStepId, step, role, round, retry, delayMs, stage, kind }, message);
+          return;
+        }
         console.warn({ runId, step, role, errorName, ...(errorCode !== undefined ? { errorCode } : {}) }, message);
       },
       error(fields: Record<string, unknown>, message: string) {
@@ -1822,6 +1832,7 @@ export async function createControlPlaneServer(
       execute: entryPoint,
       sessions: domainRepos.sessions,
       reviewedAttempt: context => reviewedAttempts.get(context),
+      ...(options.outageRetryTiming ? { sleep: options.outageRetryTiming.sleep } : {}),
       issueCommentContext: context => issueCommentContexts.get(context),
       logger: safeSessionLogger,
       resolveContext: async (workInput) => {
@@ -2219,7 +2230,9 @@ export async function createControlPlaneServer(
       });
       repairEngine = createConvergenceEngine({
         dispatcher: reviewedExecutionDispatcher, git: runWorkspaceGit, feedback: domainRepos.feedback,
-        runSteps: domainRepos.runSteps, routing: convergenceRoutingResolver
+        runSteps: domainRepos.runSteps, routing: convergenceRoutingResolver,
+        ...(options.outageRetryTiming ? { repairRelaunchSleep: options.outageRetryTiming.sleep } : {}),
+        logger: { warn: (message, fields) => app.log.warn(fields, message) }
       });
       convergenceEngine = createLayeredConvergenceEngine({
         dispatcher: reviewedExecutionDispatcher,
@@ -2387,7 +2400,7 @@ export async function createControlPlaneServer(
     verificationConfig,
     process.env['PATH'] ?? '/usr/bin:/bin',
     options.workspaceRoots ? [options.workspaceRoots.reposRoot, options.workspaceRoots.workspacesRoot] : [],
-    fields => app.log.warn({ ...fields, event: 'native_verification_error' }, 'Native verification operation failed.'), nativePlaces, options.nativeVerificationHost?.identity
+    fields => app.log.warn({ ...fields, event: 'native_verification_error' }, 'Native verification operation failed.'), nativePlaces, options.nativeVerificationHost?.identity, options.outageRetryTiming?.sleep
   );
   const prepareVerificationWorkspace = async (run: Run) => {
     if (!options.workspaceRoots) throw new Error('Workspace roots are unavailable.');
@@ -2413,6 +2426,7 @@ export async function createControlPlaneServer(
 
   const workflowResolver = options.workflowResolver ?? createPinnedRunWorkflowResolver(domainRepos.runs, options.enrollDocs === true);
   const orchestrator = new DefaultOrchestrator({
+    ...(options.outageRetryTiming ? { integrationRetryTiming: options.outageRetryTiming } : {}),
     workflowResolver,
     canCommitFreshBuildConversation: scope => canCommitFreshBuildConversation(reviewedLiveConversations, scope),
     checkDocsReadiness,

@@ -212,6 +212,9 @@ export {
 
 export {
   ProviderConfigurationError,
+  CodexSessionError,
+  type CodexSessionStage,
+  type CodexSessionFailureKind,
   ProviderConnectionError,
   ProviderProtocolError,
   UnsupportedProviderCapabilityError,

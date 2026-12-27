@@ -15,6 +15,7 @@ import { asInternalSqliteDatabase, DrizzleConversationIngressRepository, Drizzle
 import { createNativeVerification } from './native-verification.js';
 import { createDocsGit } from './docs-git.js';
 import { createPublicationGit, materializePublicationReviewSnapshot } from './publication-git.js';
+import { VerificationLease } from './verification-lease.js';
 import { createRunWorkspaceGitPort } from './run-workspace-git-port.js';
 import { createControlPlaneStepResultContractRegistry, createDelegatingExecutionEntryPoint } from './server.js';
 import { createReviewedExecutionDispatcher } from './reviewed-execution-dispatcher.js';
@@ -54,6 +55,108 @@ async function setup(root: string) {
   };
   return { gitPort: createPublicationGit(workspaceRoot), input, root, remote, target, work, commit };
 }
+
+
+describe('integration fetch outage custody', () => {
+  it.each(['recover', 'deadline', 'preflight', 'unknown', 'missing', 'refused', 'cancel', 'source changed'] as const)(
+    'handles %s inside the integration occurrence', { timeout: 30_000 }, async scenario => fixture(async f => {
+      const db = createSqliteDatabase({ path: join(f.root, 'outage.sqlite') });
+      const launch = VerificationLease.prototype.launch;
+      const fetchStarts: number[] = [];
+      const delays: number[] = [];
+      const secret = 'PRIVATE-SENTINEL-OUTAGE';
+      let now = 0;
+      const spy = vi.spyOn(VerificationLease.prototype, 'launch').mockImplementation(function (
+        this: VerificationLease, file, args, options
+      ) {
+        if (!args.includes('fetch')) return launch.call(this, file, args, options);
+        expect(options.env?.['LC_ALL']).toBe('C');
+        fetchStarts.push(now);
+        if (scenario === 'recover' && fetchStarts.length === 2) return launch.call(this, file, args, options);
+        const stderr = scenario === 'missing' ? "fatal: couldn't find remote ref refs/heads/main" :
+          scenario === 'refused' ? 'fatal: the requested URL returned error: 403' :
+          scenario === 'unknown' ? 'fatal: unexpected failure' : 'fatal: Could not resolve host:';
+        // Use the actual lease and a real process; only the fetch's wire outcome is scripted.
+        return launch.call(this, '/bin/sh', ['-c', 'printf "%s\\n" "$1" >&2; exit 128', 'fixture', stderr + ' ' + secret], options);
+      });
+      try {
+        await migrateSqliteDatabase(db);
+        const repos = createDrizzleDomainRepositories(db);
+        const owner = { kind: 'human' as const, tenantId: 'outage', id: 'human' };
+        const project = await repos.projects.create({ owner, tenant: owner.tenantId, displayName: 'Outage fixture',
+          repoUrl: `file://${f.remote}`, hostRepository: { provider: 'github', owner: 'test', name: 'repo' },
+          workspaceRootOverride: null, issueTrackerSetting: null, codeHostSetting: null, credentialRefs: [] });
+        const conversation = await repos.conversations.create({ owner, tenant: owner.tenantId, projectId: project.id,
+          identity: 'outage', activeTopicId: null });
+        const topic = await repos.topics.create({ owner, tenant: owner.tenantId, conversationId: conversation.id, title: 'Outage fixture', kind: 'main' });
+        let state = await startRunLifecycle({ runs: repos.runs,
+          run: { owner, tenant: owner.tenantId, topicId: topic.id, workKind: 'chore' } });
+        const scope = { runId: state.run.id, tenant: owner.tenantId };
+        while (state.run.currentStep !== 'implementation.integrate') {
+          state = await applyRunDirective({ runs: repos.runs, runId: scope.runId, directive: 'advance' });
+        }
+        await repos.runWorkspaceMetadata.upsert({ ...scope, workspaceHandle: f.input.branch, workspaceRepoRoot: f.work,
+          createdAt: new Date().toISOString() });
+        const source = await f.commit(f.work, 'source.txt', 'source');
+        await f.commit(f.target, 'target.txt', 'target');
+        await git(f.target, 'push', 'origin', 'main');
+        const warn = vi.fn();
+        const host = new DefaultOrchestrator({
+          runs: repos.runs, runSteps: repos.runSteps, runWorkspaceMetadata: repos.runWorkspaceMetadata,
+          conversationIngress: new DrizzleConversationIngressRepository(db), events: new InMemoryRunEventBus(),
+          dispatchQueue: new RunDispatchQueue({ maxConcurrent: 1 }), autoDispatch: { enabled: false }, logger: { warn },
+          integrationRetryTiming: { now: () => now, sleep: async (ms, signal): Promise<void> => {
+            delays.push(ms);
+            expect((await repos.runs.findById(scope.runId))?.currentStep).toBe('implementation.integrate');
+            expect(await git(f.work, 'for-each-ref', 'refs/autocatalyst/integration/')).toBe('');
+            expect(await f.gitPort.workspaceHeld?.(f.input)).toBe(false);
+            if (scenario === 'cancel') await host.cancelRun({ ...scope, principal: owner });
+            if (scenario === 'source changed') await f.commit(f.work, 'changed.txt', 'new head');
+            now += ms;
+            signal.throwIfAborted();
+          } },
+          pullRequestOpenDependencies: {
+            projects: repos.projects, conversations: repos.conversations, topics: repos.topics, pullRequests: repos.pullRequests,
+            codeHosts: createCodeHostRegistry([]), resolveCredential: async () => ({ token: 'fixture' }),
+            publicationRemoteOverride: f.remote, runWorkspaceGit: createRunWorkspaceGitPort({ workspacesRoot: join(f.work, '..') }),
+            publicationGit: { ...f.gitPort, integrate: async (...args) => {
+              if (scenario === 'preflight' && fetchStarts.length === 1) now = 900_000;
+              return f.gitPort.integrate(...args);
+            } }
+          }
+        });
+        const settled = await host.dispatch(scope);
+        const row = await repos.runSteps.findById(state.runStep.id);
+        expect(fetchStarts.every(ms => ms < 900_000)).toBe(true);
+        expect(await f.gitPort.workspaceHeld?.(f.input)).toBe(false);
+        expect(await git(f.work, 'for-each-ref', 'refs/autocatalyst/integration/')).toBe('');
+        expect(row?.checkpointResult).not.toHaveProperty('repairHandoff');
+        expect(JSON.stringify(warn.mock.calls)).not.toContain(secret);
+        if (scenario === 'recover') {
+          expect(settled.run.currentStep).toBe('implementation.verify');
+          expect(fetchStarts).toEqual([0, 5_000]);
+          expect(await git(f.work, 'rev-parse', 'HEAD^1')).toBe(source);
+        } else if (scenario === 'cancel') {
+          expect(settled.run.currentStep).toBe('canceled');
+          expect(fetchStarts).toEqual([0]);
+        } else {
+          expect(settled.run.currentStep).toBe('failed');
+          expect(row?.checkpointResult).toMatchObject({ activity: {
+            reason: scenario === 'source changed' ? 'verification_workspace_unavailable' : 'verification_target_unavailable'
+          } });
+          if (scenario === 'deadline') {
+            expect(now).toBe(900_000);
+            expect(delays.slice(0, 7)).toEqual([5_000, 10_000, 20_000, 40_000, 80_000, 120_000, 120_000]);
+            expect(fetchStarts.length).toBeGreaterThan(7);
+          } else if (scenario === 'unknown') expect(fetchStarts).toEqual([0, 5_000, 15_000]);
+          else expect(fetchStarts).toEqual([0]);
+        }
+        expect(warn).toHaveBeenCalledWith('Integration target fetch failed.', expect.objectContaining({ tries: 1, exitCode: 128,
+          cause: scenario === 'missing' ? 'target_missing' : scenario === 'refused' ? 'access_refused' :
+            scenario === 'unknown' ? 'fetch_unknown' : 'dns_unavailable' }));
+      } finally { spy.mockRestore(); db.close(); }
+    }));
+});
 
 const firstRerunFailure = { kind: 'check_run', id: 'first', name: 'Tests', conclusion: 'failure' } as const;
 const rerunTranscript = { status: 'available', checkId: firstRerunFailure.id, jobId: '42', workflowRunId: '123',

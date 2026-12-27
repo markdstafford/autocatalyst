@@ -62,7 +62,7 @@ transport is explicitly out of scope for issue #114.**
 - **Process lifecycle:** the adapter owns subprocess spawn and teardown behind the
   `launchCodexSession` seam. Cancellation, timeout, abnormal app-server exit, and
   protocol violations terminate the session cleanly with redacted diagnostics and no
-  automatic paid retry.
+  automatic paid retry. Autocatalyst, not the adapter, can start a new session, up to its existing relaunch limit. It first confirms that the old process has stopped and rolls back any uncommitted edits.
 
 ## Why this transport
 

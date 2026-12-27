@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { normalizeFailureReasonForPublicSurface } from '@autocatalyst/execution';
 import type { ProjectVerification, Run, RunStep, VerificationActivity } from '@autocatalyst/api-contract';
 import {
   buildPauseDiagnostics, linkedBuildPause, readBuildPausePin, verifyBuildPause, type BuildPauseJournal
@@ -79,6 +80,30 @@ describe('build pause verification custody', () => {
       phases: [{ status: 'passed' }] });
     expect(outcome.cleanup).toBe(hold ? 'inspection_required' : undefined);
     expect(verificationSatisfied(outcome)).toBe(false);
+  });
+
+  it('keeps rerun setup exhaustion distinct from a failed check', async () => {
+    const entries = [{ ...declaration[0]!, setup: { command: 'pnpm install', timeoutSeconds: 60 } }];
+    const reason = 'verification_rerun_setup_failed';
+    const outcome = await verifyBuildPause({
+      activity: { ...base }, interrupted: false, pin: pinDeclaration(entries),
+      executor: { platform: 'linux', readLog: async () => null, execute: async () => ({
+        outcome: 'blocked', reason,
+        phases: [
+          ...unstartedPhases(entries).map(phase => ({ ...phase, status: phase.phase === 'check' ? 'failed' as const : 'passed' as const })),
+          ...unstartedPhases(entries).map(phase => ({ ...phase, attempt: 2, status: phase.phase === 'setup' ? 'failed' as const : 'not_run' as const }))
+        ]
+      }) },
+      signal: new AbortController().signal, inspect: async () => ({ repoRoot: '/owned/repo' }),
+      authorize: async () => true, report: async () => undefined
+    });
+    expect(normalizeFailureReasonForPublicSurface(reason)).toBe(reason);
+    expect(outcome).toMatchObject({ outcome: 'blocked', reason });
+    expect(verificationSatisfied(outcome)).toBe(false);
+    const prompt = buildPauseDiagnostics({ phase: 'settled', tenant: run.tenant, runId: run.id,
+      binding, question: 'What next?', activity: outcome }, binding, sha);
+    expect(prompt).toContain(reason);
+    expect(prompt).toContain('"phase":"check","attempt":2,"status":"not_run"');
   });
 
   it.each(['guest_platform_not_explicit', 'guest_platform_incompatible'] as const)(

@@ -261,6 +261,15 @@ export class VerificationLease {
 
   groupIsLive() { return processGroupExists(this.#record.group); }
 
+  assertNativeIdle() {
+    const current = recordSchema.parse(JSON.parse(readPrivateFile(join(this.path, 'owner.json'), 64 * 1024)));
+    if (!this.#record.native || current.native?.generation !== this.#record.native.generation ||
+        current.native.occurrence !== this.#record.native.occurrence || current.ownerPid !== process.pid ||
+        current.inspectionRequired || current.group !== undefined || this.#record.group !== undefined) {
+      throw new Error('verification_lease_changed');
+    }
+  }
+
   clearGroup() {
     if (this.#record.native) {
       if (processGroupExists(this.#record.group)) throw new Error('verification_group_running');
@@ -274,6 +283,10 @@ export class VerificationLease {
   }
 
   release(inspectionRequired = false) {
+    if (this.#record.native) {
+      const current = recordSchema.parse(JSON.parse(readPrivateFile(join(this.path, 'owner.json'), 64 * 1024)));
+      if (current.native?.generation !== this.#record.native.generation) throw new Error('verification_lease_changed');
+    }
     if (inspectionRequired || this.#record.vm || processGroupExists(this.#record.group)) {
       this.#record.inspectionRequired = true;
       this.#persist();
@@ -281,8 +294,6 @@ export class VerificationLease {
     }
     if (this.#record.vmJob) removeVmJob(this.#record.vmJob);
     if (this.#record.native) {
-      const current = recordSchema.parse(JSON.parse(readPrivateFile(join(this.path, 'owner.json'), 64 * 1024)));
-      if (current.native?.generation !== this.#record.native.generation) throw new Error('verification_lease_changed');
       renameSync(this.path, this.path + '.retired-' + this.#record.native.generation);
       syncDirectory(dirname(this.path));
       return;

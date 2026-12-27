@@ -471,3 +471,52 @@ nativeTest('never reruns a first timeout even when its output looks like a test 
     expect(reserveRerun).not.toHaveBeenCalled();
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 15_000);
+
+nativeTest.each(['recover', 'exhaust', 'cancel', 'unsafe'] as const)('keeps one reserved rerun when setup must %s', async scenario => {
+  const root = await mkdtemp(join(tmpdir(), 'verification-setup-retry-'));
+  try {
+    const input = await fixture(root, 'run');
+    const setupTrace = join(root, 'setup');
+    const checkTrace = join(root, 'check');
+    const controller = new AbortController();
+    const reserveRerun = vi.fn();
+    const warn = vi.fn();
+    const sleep = vi.fn(async (_ms: number, signal: AbortSignal) => {
+      expect((await readdir(input.scratch)).filter(name => name.startsWith('verification-entry'))).toEqual([]);
+      if (scenario === 'cancel') controller.abort();
+      signal.throwIfAborted();
+    });
+    const native = createNativeVerification('/usr/bin:/bin', warn, undefined, identity, sleep);
+    const setup = [
+      'test ! -e "$HOME/marker" && test ! -e ./generated || exit 9',
+      'touch "$HOME/marker" ./generated',
+      'printf "%s\\n" "$HOME" >> ' + JSON.stringify(setupTrace),
+      'n=$(wc -l < ' + JSON.stringify(setupTrace) + ')',
+      'test "$n" -eq 1 && exit 0',
+      ...(scenario === 'recover' ? ['test "$n" -ge 4 && exit 0'] : []),
+      ...(scenario === 'unsafe' ? ['printf changed > tracked.txt'] : []),
+      'printf private-setup-sentinel; exit 7'
+    ].join('; ');
+    const result = await native.execute({
+      ...input, runId: 'run-fixture', signal: controller.signal, authorize: async () => true, reserveRerun,
+      declaration: projectVerificationSchema.parse([{ name: 'check', setup: { command: setup },
+        command: 'test -f ./generated && test -f "$HOME/marker" || exit 8; echo check >> ' +
+          JSON.stringify(checkTrace) + '; test "$(wc -l < ' + JSON.stringify(checkTrace) + ')" -gt 1' }])
+    });
+    expect(reserveRerun).toHaveBeenCalledTimes(1);
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual(scenario === 'unsafe' ? [] : scenario === 'cancel' ? [30_000] : [30_000, 120_000]);
+    const homes = (await readFile(setupTrace, 'utf8')).trim().split('\n');
+    expect(new Set(homes).size).toBe(homes.length);
+    expect(homes).toHaveLength(scenario === 'cancel' || scenario === 'unsafe' ? 2 : 4);
+    expect((await readFile(checkTrace, 'utf8')).trim().split('\n')).toHaveLength(scenario === 'recover' ? 2 : 1);
+    expect(result.phases.filter(phase => phase.attempt === 2).map(phase => phase.status))
+      .toEqual(scenario === 'recover' ? ['passed', 'passed'] : ['failed', 'not_run']);
+    if (scenario === 'exhaust') {
+      expect(result).toMatchObject({ outcome: 'blocked', reason: 'verification_rerun_setup_failed' });
+      const setup = result.phases.find(phase => phase.attempt === 2 && phase.phase === 'setup');
+      expect((await native.readLog(input.repoRoot, setup!.logKey!))?.toString()).toBe('private-setup-sentinel');
+      expect(warn.mock.calls.map(([row]) => row.retry)).toEqual([0, 1, 2]);
+    } else expect(result.outcome).toBe(scenario === 'recover' ? 'passed' : scenario === 'cancel' ? 'canceled' : 'blocked');
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('private-setup-sentinel');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

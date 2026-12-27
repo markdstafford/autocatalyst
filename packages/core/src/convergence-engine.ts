@@ -1,3 +1,5 @@
+import { setTimeout as repairDelay } from 'node:timers/promises';
+import { abortable } from '@autocatalyst/execution';
 import { convergenceCheckpointSchema, verificationShaSchema } from '@autocatalyst/api-contract';
 import { buildCumulativeImplementationSummary, buildImplementationSummaryRoundInputs, summarizeChangedPaths } from './implementation-summary.js';
 import { readCompletedBuildReview } from './exact-candidate.js';
@@ -201,6 +203,7 @@ export interface ConvergenceEngineOptions {
   readonly getPolicy?: (workflow: RunWorkflowDefinition, step: RunStepId) => ResolvedStepConvergencePolicy;
   readonly logger?: { warn(message: string, details?: unknown): void };
   readonly clock?: () => string;
+  readonly repairRelaunchSleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly idGenerator?: () => string;
   readonly reviewerPrincipal?: Principal;
   readonly feedbackLifecycle?: FeedbackLifecycleDependencies;
@@ -421,6 +424,7 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
       for (let retry = 0; ; retry++) {
         if (input.signal?.aborted) return cancelledConvergence;
         if (input.guardRepairLaunch && !await input.guardRepairLaunch(roleInput.role)) return held;
+        if (input.signal?.aborted) return cancelledConvergence;
         const launchId = randomUUID();
         let result = await options.dispatcher.runRole({
           ...roleInput, repair: { ...roleInput.repair, launchId }
@@ -458,6 +462,21 @@ export function createConvergenceEngine(options: ConvergenceEngineOptions): Conv
         })) return held;
         if (!failure) return result;
         if (!relaunch) return { ...result, workResult: { directive: 'fail', reason: 'repair_session_retries_exhausted' } };
+        if (failure.kind === 'session_lost') {
+          const delayMs = retry === 0 ? 5_000 : 30_000;
+          options.logger?.warn('Relaunching the repair Codex role.', {
+            event: 'codex_session_relaunch', runId: input.runId, runStepId: roleInput.repair.occurrenceId,
+            step: roleInput.run.currentStep, role: roleInput.role, round: roleInput.round, retry: retry + 1, delayMs
+          });
+          try {
+            const sleep = options.repairRelaunchSleep;
+            if (sleep) await abortable(input.signal, () => sleep(delayMs, input.signal));
+            else await repairDelay(delayMs, undefined, { signal: input.signal });
+          } catch (error) {
+            if (input.signal?.aborted) return cancelledConvergence;
+            throw error;
+          }
+        }
       }
     };
 

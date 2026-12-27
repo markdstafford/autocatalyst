@@ -904,3 +904,21 @@ Use the established initial tags as examples:
   shows the recovery decision or CI wait and links to existing verification evidence.
 - Deterministic tests: `apps/control-plane/src/publication-git.spec.ts` shared-repair and early-draft
   recovery cases, `packages/core/src/ci-repair-rerun.spec.ts`, and `apps/web/src/runs/run-detail-pane.spec.tsx`.
+
+### Temporary outage retries (#285)
+
+- `publication-git.ts` classifies bounded C-locale stderr only at the leased integration fetch.
+  `orchestrator.ts` admits retries for verification-slot integrations and owns the monotonic deadline.
+  The admission callback runs after Git preflight; ref cleanup and lease release precede any wait.
+- `native-verification.ts` keeps one attempt-2 reservation and retries just its normally failed setup,
+  with fresh disposable checkouts and the same checkout/host leases. Exhaustion is a blocked outcome,
+  not a failed check or repair input.
+- `codex-app-server.ts` owns the startup deadline, exact wire error classification and process-group
+  drain. `execution-run-unit-of-work.ts` settles reviewed spec custody and chooses a fresh turn;
+  `convergence-engine.ts` waits only after repair rollback. `repair-lane.ts` validates lost launches
+  in the same evidence projected by Activity. See [outage retry custody](../decisions/outage-retry-custody.md).
+- Focused coverage: control-plane `publication-git.spec.ts` (integration fetch outage custody),
+  `native-verification.spec.ts` (reserved rerun setup), and `integration.spec.ts` (production reviewed
+  Codex reuse and loss); adapter `codex-app-server.spec.ts` pins wire variants and shutdown.
+  The pinned JSON-RPC startup error envelope has no sandbox discriminator: only positively
+  incompatible config/grants are a sandbox refusal, not a generic RPC error.

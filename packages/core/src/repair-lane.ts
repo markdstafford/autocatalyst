@@ -89,7 +89,7 @@ export const repairSessionFailureEvidenceSchema = z.object({
   retry: z.number().int().min(0).max(2), launchId: z.string().uuid(),
   sessionId: z.string().min(1).optional(), timestamp: z.string().datetime(),
   candidateSha: verificationShaSchema,
-  kind: z.enum(['result_missing', 'result_invalid', 'transient_provider']),
+  kind: z.enum(['result_missing', 'result_invalid', 'transient_provider', 'session_lost']),
   reason: z.string().min(1), resultReason: z.string().min(1).optional(),
   providerStatus: z.number().int().min(100).max(599).optional()
 }).strict();
