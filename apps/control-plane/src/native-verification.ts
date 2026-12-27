@@ -327,7 +327,9 @@ sleep: (ms: number, signal: AbortSignal) => Promise<void> = (ms, signal) => dela
                 if (!await input.authorize()) return blocked('verification_executor_unavailable');
                 if (input.signal.aborted) return { outcome: 'canceled', phases };
                 if (input.reportProgress) {
-                  phases[phaseIndex] = { commandIndex: index, attempt: evidence.attempt, phase: evidence.phase, name: evidence.name,
+                  // Omit an absent attempt: saved evidence rejects explicit undefined.
+                  phases[phaseIndex] = { commandIndex: index, phase: evidence.phase, name: evidence.name,
+                    ...(evidence.attempt === undefined ? {} : { attempt: evidence.attempt }),
                     status: 'running', command: declaration.command, platform: hostPlatform, logKey };
                   if (!await progress()) {
                     phases[phaseIndex] = evidence;
