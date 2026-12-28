@@ -1,8 +1,9 @@
+import { isDeepStrictEqual } from 'node:util';
 import { and, asc, eq, inArray, isNull, or } from 'drizzle-orm';
 import { requiredCheckEvidenceSchema, type JsonValue, type PullRequest, type RunStep } from '@autocatalyst/api-contract';
 import { activeRepairStates, buildEntryRunStep, fullGitSha, getRunStepDefinition, matchesRepairReceipt,
   type RepairDecision, type RepairMove, type RepairRepository, type RepairState } from '@autocatalyst/core';
-import { buildRunStepInsideTransaction, DrizzleRunRepository } from './domain-repositories.js';
+import { buildRunStepInsideTransaction, DrizzleRunRepository, rowToPullRequestEntity } from './domain-repositories.js';
 import { conversations, projects, prCiRepairHeads as repairs, pullRequests, runs, runSteps, runWorkspaceMetadata, topics } from './schema.js';
 import { asInternalSqliteDatabase, type SqliteDatabase } from './sqlite.js';
 
@@ -139,9 +140,11 @@ export class DrizzleRepairRepository implements RepairRepository {
       const row = tx.select().from(repairs).where(key(from.pullRequestId, from.headSha)).get();
       if (row?.state !== from.state || row.currentStepId !== occurrenceId || row.ownerEpoch !== from.ownerEpoch ||
           row.publishHeadSha !== from.publishHeadSha || (row.pushReceiptJson !== null && input.pushReceipt !== undefined)) return null;
+      const expectedMergePr = input.prTerminal === 'merged' ? input.expectedMergePr : undefined;
       const pr = tx.select().from(pullRequests).where(and(eq(pullRequests.id, from.pullRequestId),
-        eq(pullRequests.runId, from.runId), eq(pullRequests.tenant, from.tenant), eq(pullRequests.state, 'open'))).get();
-      if (pr === undefined) return null;
+        eq(pullRequests.runId, from.runId), eq(pullRequests.tenant, from.tenant), eq(pullRequests.state, expectedMergePr?.state ?? 'open'))).get();
+      if (pr === undefined || (expectedMergePr && (row.workspaceHold ||
+          !isDeepStrictEqual(rowToPullRequestEntity(pr), expectedMergePr)))) return null;
       const run = tx.select().from(runs).where(and(eq(runs.id, pr.runId), eq(runs.tenant, pr.tenant))).get();
       const source = openOccurrence(tx, occurrenceId, pr.runId);
       if (run === undefined || run.terminal || source?.step !== run.currentStep) return null;

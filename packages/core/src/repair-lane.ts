@@ -188,6 +188,7 @@ export interface RepairLaneStore {
     readonly retry?: true;
     readonly guided?: true;
     readonly expectedRecovery?: RunStep;
+    /** Exact recorded PR row for a verified merge, including a recorded close. */
     readonly expectedMergePr?: PullRequest;
     readonly hold?: true;
     readonly retainWriter?: true;

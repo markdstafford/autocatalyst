@@ -1887,7 +1887,7 @@ export class DrizzlePullRequestRepository implements PullRequestRepository {
   }
 }
 
-function rowToPullRequestEntity(row: typeof pullRequests.$inferSelect): PullRequest {
+export function rowToPullRequestEntity(row: typeof pullRequests.$inferSelect): PullRequest {
   return validateEntity(pullRequestSchema, {
     id: row.id,
     runId: row.runId,

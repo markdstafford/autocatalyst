@@ -51,6 +51,8 @@ export type RepairMove = {
   readonly prTerminal?: 'merged' | 'closed';
   /** Immutable PR binding from a receipt-backed open observation. */
   readonly observedPr?: PullRequest;
+  /** Exact recorded non-open row which a later verified merge may supersede. */
+  readonly expectedMergePr?: PullRequest;
 };
 
 export interface RepairRepository {

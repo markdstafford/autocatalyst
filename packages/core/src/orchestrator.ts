@@ -4904,13 +4904,15 @@ export class DefaultOrchestrator implements Orchestrator {
           event: 'repair_ci_job_enrichment', ...fields
         }),
         terminal: async (run, pr, facts, source, sourceStepId) => {
-          const current = await this.#runs.findById(run.id);
           const attempt = await lane.store.active(run.id);
-          if (!current || !attempt || attempt.stepId !== sourceStepId || attempt.evidence.pr?.id !== pr.id ||
-              attempt.evidence.pr.draft || !await this.#repairLaneSettled(current, attempt)) return false;
-          const initial = trackedMergeCheckpoint(run, sourceStepId, facts, this.#repairClock(), source);
-          await this.#moveLane(current, { attempt, state: 'superseded', terminalPr: 'merged', nextStep: 'done', initial }, 'advance');
-          return true;
+          if (!attempt) return false;
+          if (attempt.stepId !== sourceStepId || attempt.evidence.pr?.id !== pr.id || attempt.evidence.pr.draft) return prConflict('binding_changed');
+          if (!await this.#repairLaneSettled(run, attempt)) return prConflict('run_busy');
+          const initial = trackedMergeCheckpoint(run, pr, sourceStepId, facts, this.#repairClock(), source);
+          const moved = await this.#moveLane(run, { attempt, state: 'superseded', terminalPr: 'merged', nextStep: 'done', initial,
+            ...(pr.state !== 'open' ? { expectedMergePr: pr } : {})
+          }, 'advance').catch(error => { if (error instanceof StaleDispatchError) return null; throw error; });
+          return moved ? true : prConflict('binding_changed');
         },
         wakePublication: async (run, observation) => this.#withRunMutation({ runId: run.id, tenant: run.tenant }, async (_apply, admit) => {
           const attempt = await lane.store.active(run.id);
@@ -5538,8 +5540,7 @@ export class DefaultOrchestrator implements Orchestrator {
         }
         if (lane && (lane.stepId !== current.id || lane.evidence.pr?.id !== pr.id)) return prConflict('binding_changed');
         const now = this.#repairClock();
-        const initial = { ...trackedMergeCheckpoint(run, current.id, facts, now, source),
-          ...(pr.state === 'closed' ? { closedPullRequest: { number: pr.number, url: pr.url, timestamp: pr.updatedAt } } : {}) };
+        const initial = trackedMergeCheckpoint(run, pr, current.id, facts, now, source);
         const moved = lane ? await this.#moveLane(run, { attempt: lane, expectedRecovery: current, state: 'superseded',
           terminalPr: 'merged', expectedMergePr: pr, nextStep: 'done', initial,
           ...(pending ? { checkpoint: closeCiReruns(current.checkpointResult, 'run_ended') } : {}) }, 'advance')

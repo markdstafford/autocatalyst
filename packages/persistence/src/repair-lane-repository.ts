@@ -7,7 +7,7 @@ import { ciRerunBinding, ciRerunRecords, buildEntryRunStep, fullGitSha, getRunSt
   readRepairRecovery, repairEvidenceSchema, repairFailureSchema, repairSessionFailureEvidenceSchema, repairHandoff,
   repairIntegrationStep, repairOccurrence, repairReturnSchema, verificationCheckpoint,
   type CiRepairAvailability, type RepairAdmission, type RepairAttempt, type RepairAttemptState, type RepairLaneStore, type RepairPosition } from '@autocatalyst/core';
-import { buildRunStepInsideTransaction, DrizzleRunRepository, insertFeedback } from './domain-repositories.js';
+import { buildRunStepInsideTransaction, DrizzleRunRepository, insertFeedback, rowToPullRequestEntity } from './domain-repositories.js';
 import { feedback, pullRequests, runs, runSteps, runWorkspaceMetadata } from './schema.js';
 import { asInternalSqliteDatabase, type SqliteDatabase } from './sqlite.js';
 
@@ -117,8 +117,8 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
       bound.base === (draft?.base ?? this.#base(run.id)) && (draft?.headSha ?? pr.autocatalystHeadSha) === bound.headSha &&
       Boolean(draft) === Boolean(bound.draft) && (!draft || draft.repository === bound.repository) && pr.branch === bound.branch &&
       pr.url.toLowerCase() === `https://github.com/${bound.repository}/pull/${pr.number}`.toLowerCase() &&
-      (!observed || (observed.id === pr.id && observed.provider === pr.provider && observed.number === pr.number &&
-        observed.url === pr.url && (!allowTerminalMerge || observed.updatedAt === pr.updatedAt))) &&
+      (allowTerminalMerge ? isDeepStrictEqual(rowToPullRequestEntity(pr), observed) :
+        !observed || (observed.id === pr.id && observed.provider === pr.provider && observed.number === pr.number && observed.url === pr.url)) &&
       db.select().from(runWorkspaceMetadata).where(eq(runWorkspaceMetadata.runId, run.id)).get()?.workspaceHandle === pr.branch;
   }
   async activity(run: Run, steps: readonly RunStep[]) {
@@ -541,8 +541,9 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
           current.stepId !== expected.stepId || current.state !== expected.state || current.ownerEpoch !== expected.ownerEpoch) return null;
       if (input.expectedRecovery && (source.step.checkpointResultJson !== JSON.stringify(input.expectedRecovery.checkpointResult) ||
           input.expectedRecovery.id !== source.step.id || !readRepairRecovery(input.expectedRecovery))) return null;
-      const expectedMergePr = input.expectedRecovery && input.terminalPr === 'merged' ? input.expectedMergePr : undefined;
-      if (input.expectedRecovery && current.evidence.pr &&
+      const expectedMergePr = input.terminalPr === 'merged' ? input.expectedMergePr : undefined;
+      if (expectedMergePr && this.#held(expected.runId)) return null;
+      if ((input.expectedRecovery || expectedMergePr) && current.evidence.pr &&
           !this.#matchesPr(tx, { id: expected.runId, tenant: source.run.tenant },
             tx.select().from(pullRequests).where(eq(pullRequests.runId, expected.runId)).get(),
             current.evidence.pr, expectedMergePr, expectedMergePr !== undefined)) return null;

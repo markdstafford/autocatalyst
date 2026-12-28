@@ -11,7 +11,9 @@ import {
   DefaultOrchestrator,
   InMemoryRunEventBus,
   RunDispatchQueue,
+  applyRunDirective,
   createCodeHostRegistry,
+  createPrActivityReader,
   defaultReviewerWorkspacePolicy,
   hardcodedDevelopmentPrincipal,
   permissivePolicyDecisionPoint,
@@ -25,7 +27,7 @@ import {
   type SpecFreezeDependencies,
   type WorkspaceFileSystemPort
 } from '@autocatalyst/core';
-import type { ConvergenceCheckpoint, NonModelPrincipal, Principal, PullRequest } from '@autocatalyst/api-contract';
+import type { ConvergenceCheckpoint, NonModelPrincipal, Principal, PullRequest, RunStep } from '@autocatalyst/api-contract';
 import {
   pullRequestReconciliationPath,
   reconcilePullRequestsSuccessStatusCode,
@@ -35,6 +37,8 @@ import {
   DrizzleConversationIngressRepository,
   DrizzleConfigurationRecordRepository,
   DrizzleProbeResourceRepository,
+  DrizzleRepairLaneRepository,
+  DrizzleRepairRepository,
   SqliteSecretStore,
   asInternalSqliteDatabase,
   createDrizzleDomainRepositories,
@@ -1519,6 +1523,119 @@ describe('PR lifecycle integration: closed-without-merge containment', () => {
       harness.database.close();
     }
   }, 20000);
+});
+
+describe('PR refresh with a parked repair', () => {
+  it.each(['repair lane', 'legacy CI attempt'] as const)('completes a merge after a recorded close: %s', async kind => {
+    const database = createSqliteDatabase({ path: ':memory:' });
+    try {
+      await migrateSqliteDatabase(database);
+      const repos = createDrizzleDomainRepositories(database);
+      const ingress = new DrizzleConversationIngressRepository(database);
+      const lanes = new DrizzleRepairLaneRepository(database);
+      const legacy = new DrizzleRepairRepository(database);
+      const tenant = owner.tenantId;
+      const branch = 'feature/parked-repair';
+      const headSha = 'a'.repeat(40);
+      const startedAt = '2026-06-15T00:00:00.000Z';
+      const closedAt = '2026-06-16T01:00:00.000Z';
+      const mergedAt = '2026-06-17T02:00:00.000Z';
+      const observedAt = '2026-06-17T03:00:00.000Z';
+      let time = startedAt;
+      const clock = () => time;
+      const project = await repos.projects.create({
+        owner, tenant, displayName: 'Parked repair', repoUrl: `https://github.com/${REPO_SLUG}`,
+        hostRepository: { provider: 'github', owner: REPO_OWNER, name: REPO_NAME },
+        workspaceRootOverride: null, issueTrackerSetting: null, credentialRefs: [],
+        codeHostSetting: { provider: 'github', credentialRef: { id: 'host-secret', purpose: 'code_host' } }
+      });
+      const { run } = await ingress.createConversationTopicMessageAndRun({
+        conversation: { projectId: project.id, owner, tenant, identity: 'parked repair', activeTopicId: null },
+        topic: { owner, tenant, title: 'Parked repair', kind: 'main' },
+        message: { owner, tenant, author: owner, direction: 'inbound', body: 'Parked repair' },
+        run: { owner, tenant, workKind: 'chore', currentStep: 'pr.open', terminal: false },
+        runStep: { phase: 'pr', step: 'pr.open', role: 'none', startedAt, endedAt: null, durationMs: null }
+      });
+      const scope = { runId: run.id, tenant };
+      await repos.runWorkspaceMetadata.upsert({ runId: run.id, workspaceHandle: branch, workspaceRepoRoot: '/unused', createdAt: startedAt });
+      const pr = await repos.pullRequests.create({ ...scope, owner, provider: 'github', number: PR_NUMBER, url: PR_URL, branch, state: 'open' });
+      const gate = await applyRunDirective({ runs: repos.runs, runId: run.id, directive: 'advance', clock,
+        publicationProvenance: { pullRequestId: pr.id, headSha } });
+
+      let state: PullRequest['state'] = 'merged';
+      const unused = async (): Promise<never> => { throw new Error('Unexpected repair work or host write'); };
+      const orchestrator = new DefaultOrchestrator({
+        runs: repos.runs, runSteps: repos.runSteps, conversationIngress: ingress, clock,
+        events: new InMemoryRunEventBus(), dispatchQueue: new RunDispatchQueue({ maxConcurrent: 1 }),
+        autoDispatch: { enabled: false },
+        pullRequestOpenDependencies: {
+          projects: repos.projects, topics: repos.topics, conversations: repos.conversations, pullRequests: repos.pullRequests,
+          resolveCredential: async () => ({ token: TEST_TOKEN }),
+          codeHosts: createCodeHostRegistry([{ provider: 'github', create: () => ({
+            create: unused, findByBranch: unused,
+            read: async () => ({ provider: 'github', number: PR_NUMBER, url: PR_URL, state, branch,
+              ...(state === 'merged' ? { mergedAt } : {}) })
+          }) }]),
+          repairLane: { store: lanes, engine: { run: unused }, cap: 2, ciLimit: 2 },
+          repair: { repository: legacy, limit: 2, legacyAdmission: false }
+        }
+      });
+      const refresh = () => orchestrator.refreshRunPullRequest(scope);
+      const readActivity = createPrActivityReader({ repairs: legacy, laneActivity: lanes.activity.bind(lanes),
+        pullRequests: repos.pullRequests, coverage: async () => 'ticker_disabled' });
+      let parked: RunStep;
+      if (kind === 'repair lane') {
+        const admitted = await lanes.admit({ run: gate.run, origin: gate.runStep, observedPr: pr, now: time, cap: 2,
+          returnStep: 'pr.finalize', evidence: { pr: { id: pr.id, repository: REPO_SLUG, base: 'main', branch, headSha },
+            cause: { kind: 'pr_conflict', targetSha: 'b'.repeat(40) } } });
+        expect(admitted?.code).toBe('repair_queued');
+        const claimed = await lanes.claim((await lanes.active(run.id))!, 'worker', time);
+        expect(claimed?.state).toBe('claimed');
+        expect(await refresh()).toEqual({ kind: 'conflict', reason: 'run_busy' });
+        parked = (await lanes.move({ attempt: claimed!, state: 'awaiting_human', position: 'human_review',
+          nextStep: 'implementation.human_review', now: time }))!.runStep;
+      } else {
+        const admitted = await legacy.admit({ run: gate.run, pr, gateId: gate.runStep.id, headSha, baseRef: 'main', repository: REPO_SLUG,
+          failures: [{ kind: 'check_run', id: '1', name: 'Tests', conclusion: 'failure' }], limit: 2, now: time, deadlineMs: Infinity });
+        expect(admitted?.decision.state).toBe('queued');
+        const running = await legacy.move({ from: admitted!.decision, state: 'running', now: time, ownerEpoch: 'worker' });
+        expect(running?.decision.state).toBe('running');
+        expect(await refresh()).toEqual({ kind: 'conflict', reason: 'run_busy' });
+        parked = (await legacy.move({ from: running!.decision, state: 'awaiting_human', now: time,
+          nextStep: 'implementation.awaiting_input', candidateSha: headSha }))!.transition!.runStep;
+      }
+
+      state = 'closed';
+      time = closedAt;
+      expect(await refresh()).toMatchObject({ kind: 'refreshed', run: { currentStep: parked.step },
+        pullRequest: { id: pr.id, state: 'closed', updatedAt: closedAt } });
+      if (kind === 'repair lane') expect(await lanes.active(run.id)).toMatchObject({ state: 'awaiting_human', stepId: parked.id });
+      else expect(await legacy.listByRun(run.id, tenant)).toMatchObject([{ state: 'awaiting_human', currentStepId: parked.id }]);
+
+      state = 'merged';
+      time = observedAt;
+      const merged = await refresh();
+      expect(merged).toMatchObject({ kind: 'refreshed', run: { currentStep: 'done', terminal: true },
+        pullRequest: { id: pr.id, state: 'merged', updatedAt: observedAt } });
+      expect(await refresh()).toEqual(merged);
+      expect(await lanes.active(run.id)).toBeNull();
+      if (kind === 'legacy CI attempt') expect(await legacy.listByRun(run.id, tenant))
+        .toMatchObject([{ state: 'superseded', currentStepId: null }]);
+      const history = await repos.runSteps.listByRun(run.id);
+      expect(history.find(step => step.id === parked.id)?.endedAt).toBe(observedAt);
+      expect(history.filter(step => step.step === 'done')).toMatchObject([{ checkpointResult: {
+        kind: 'pull_request_merged', sourceStepId: parked.id, mergedAt, observedAt,
+        closedPullRequest: { number: PR_NUMBER, url: PR_URL, timestamp: closedAt }
+      } }]);
+      const activity = (await readActivity((await repos.runs.findById(run.id))!, history)).flatMap(step => step.systemActivity ?? []);
+      expect(activity.filter(entry => entry.kind === 'pull_request_closed'))
+        .toMatchObject([{ number: PR_NUMBER, url: PR_URL, timestamp: closedAt }]);
+      expect(activity.filter(entry => entry.kind === 'pull_request_merged'))
+        .toMatchObject([{ number: PR_NUMBER, url: PR_URL, timestamp: mergedAt, sourceStep: parked.step, source: 'refresh' }]);
+    } finally {
+      database.close();
+    }
+  });
 });
 
 describe('PR refresh through createControlPlaneServer', () => {

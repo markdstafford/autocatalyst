@@ -92,7 +92,7 @@ export interface PullRequestLifecycleDependencies {
       } | undefined>;
     readonly admit: (run: Run, pr: PullRequest, gate: RunStep, observation: Extract<PullRequestReadOutcome, { kind: 'observed' }>,
       deadlineMs: number, diagnostics: CiJobDiagnostic[] | undefined, generation: number, timeout?: RepairAdmission['ciSettleTimeout'], rerun?: CiRerunRecord) => Promise<void>;
-    readonly terminal: (run: Run, pr: PullRequest, facts: CodeHostPullRequestFacts, source: TrackedSource, sourceStepId: string | null) => Promise<boolean>;
+    readonly terminal: (run: Run, pr: PullRequest, facts: CodeHostPullRequestFacts, source: TrackedSource, sourceStepId: string | null) => Promise<boolean | PullRequestConflict>;
     readonly wakePublication: (run: Run, observation: Extract<PullRequestReadOutcome, { kind: 'observed' }>) => Promise<void>;
     readonly diagnosticsMeasured?: (fields: { elapsedMs: number; timeoutCount: number; budgetSkipCount: number }) => void;
   };
@@ -255,11 +255,12 @@ export async function pullRequestTargetCurrent(run: Run, project: Project, deps:
     JSON.stringify(live.codeHostSetting) === JSON.stringify(project.codeHostSetting);
 }
 
-export function trackedMergeCheckpoint(run: Run, sourceStepId: string | null, facts: CodeHostPullRequestFacts,
+export function trackedMergeCheckpoint(run: Run, pr: PullRequest, sourceStepId: string | null, facts: CodeHostPullRequestFacts,
   observedAt: string, source: TrackedSource) {
   if (!validMergeTime(facts.mergedAt)) throw new Error('Merge time is unavailable.');
   return { kind: 'pull_request_merged', provider: facts.provider, number: facts.number, url: facts.url,
-    mergedAt: facts.mergedAt, observedAt, sourceStep: run.currentStep, sourceStepId, source };
+    mergedAt: facts.mergedAt, observedAt, sourceStep: run.currentStep, sourceStepId, source,
+    ...(pr.state === 'closed' ? { closedPullRequest: { number: pr.number, url: pr.url, timestamp: pr.updatedAt } } : {}) };
 }
 
 /** Provider I/O has already finished. Caller holds the run mutation lock. */
@@ -459,21 +460,22 @@ async function commitTrackedOutcome(
     return pr.state === 'merged' ? unavailablePullRequest : { kind: 'refreshed', ...pair };
   }
   if (pr.state === 'merged' && state === 'closed') return unavailablePullRequest;
-  if (pr.state === 'open' && state === 'merged' && await deps.repairLane?.terminal(pair.run, pr, facts, source, sourceStepId)) {
+  if (state === 'merged') {
+    const lane = await deps.repairLane?.terminal(pair.run, pr, facts, source, sourceStepId);
+    if (lane && lane !== true) return lane;
+    if (!lane) {
+      const attempt = (await deps.repair?.repository.listByRun(run.id, run.tenant))?.find(row => row.currentStepId !== null);
+      if (!attempt) return completeKnownMerge({ run, project, facts, expectedPullRequest: pr, sourceStepId, source }, deps);
+      const now = (deps.clock ?? systemClock)();
+      const initialCheckpoint = trackedMergeCheckpoint(run, pr, sourceStepId, facts, now, source);
+      if (attempt.pullRequestId !== pr.id || attempt.currentStepId !== sourceStepId || await deps.repair?.move({
+        from: attempt, state: 'superseded', now, prTerminal: 'merged', nextStep: 'done', stopCode: 'repair_pr_merged', initialCheckpoint,
+        ...(pr.state !== 'open' ? { expectedMergePr: pr } : {})
+      }) == null) return prConflict('binding_changed');
+    }
     const updated = await loadPair(pr, deps);
     return 'kind' in updated ? updated : { kind: 'refreshed', ...updated };
   }
-  const attempt = (await deps.repair?.repository.listByRun(run.id, run.tenant))?.find(row => row.currentStepId !== null);
-  if (attempt !== undefined && state === 'merged') {
-    const now = (deps.clock ?? systemClock)();
-    const initialCheckpoint = trackedMergeCheckpoint(run, sourceStepId, facts, now, source);
-    if (attempt.pullRequestId !== pr.id || attempt.currentStepId !== sourceStepId || await deps.repair?.move({
-      from: attempt, state: 'superseded', now, prTerminal: 'merged', nextStep: 'done', stopCode: 'repair_pr_merged', initialCheckpoint
-    }) == null) return prConflict('binding_changed');
-    const updated = await loadPair(pr, deps);
-    return 'kind' in updated ? updated : { kind: 'refreshed', ...updated };
-  }
-  if (state === 'merged') return completeKnownMerge({ run, project, facts, expectedPullRequest: pr, sourceStepId, source }, deps);
 
   if (run.currentStep === 'pr.human_review' && await deps.busy?.(pair.run)) return prConflict('run_busy');
   const pullRequest = pr.state === 'closed' ? pr : await deps.pullRequests.updateState({
