@@ -27,7 +27,8 @@ async function withRepositories(
 
 async function createRunForTenant(
   repos: DrizzleDomainRepositories,
-  input: { readonly tenant: string; readonly owner: typeof owner; readonly identity: string }
+  input: { readonly tenant: string; readonly owner: typeof owner; readonly identity: string },
+  currentStep: 'pr.open' | 'failed' | 'canceled' | 'done' = 'pr.open'
 ) {
   const project = await repos.projects.create({
     owner: input.owner,
@@ -59,8 +60,8 @@ async function createRunForTenant(
     owner: input.owner,
     tenant: input.tenant,
     workKind: 'feature',
-    currentStep: 'pr.open',
-    terminal: false
+    currentStep,
+    terminal: currentStep !== 'pr.open'
   });
   return { project, conversation, topic, run };
 }
@@ -228,7 +229,7 @@ describe('DrizzlePullRequestRepository — updateState and listOpen', () => {
     });
   });
 
-  it('listOpen returns only open PRs for the tenant', async () => {
+  it('listOpen excludes closed PRs', async () => {
     await withRepositories(async (repos) => {
       const { run: run1 } = await createRunForTenant(repos, { owner, tenant: 'tenant_1', identity: 'list-open-1' });
       const { run: run2 } = await createRunForTenant(repos, { owner, tenant: 'tenant_1', identity: 'list-open-2' });
@@ -294,10 +295,12 @@ describe('DrizzlePullRequestRepository — updateState and listOpen', () => {
     });
   });
 
-  it('listOpen returns empty array when no open PRs exist', async () => {
+  it.each([
+    ['pr.open', true], ['failed', true], ['canceled', true], ['done', false]
+  ] as const)('listOpen checks a legacy merged PR at %s only if the run still needs completion', async (step, selected) => {
     await withRepositories(async (repos) => {
-      const { run } = await createRunForTenant(repos, { owner, tenant: 'tenant_1', identity: 'empty-open' });
-      await repos.pullRequests.create({
+      const { run } = await createRunForTenant(repos, { owner, tenant: 'tenant_1', identity: 'legacy-merge' }, step);
+      const pr = await repos.pullRequests.create({
         runId: run.id,
         owner,
         tenant: 'tenant_1',
@@ -315,8 +318,8 @@ describe('DrizzlePullRequestRepository — updateState and listOpen', () => {
         updatedAt: '2026-06-16T16:00:00.000Z'
       });
 
-      const open = await repos.pullRequests.listOpen({ tenant: 'tenant_1', limit: 100 });
-      expect(open).toHaveLength(0);
+      const candidates = await repos.pullRequests.listOpen({ tenant: 'tenant_1', limit: 100 });
+      expect(candidates).toEqual(selected ? [expect.objectContaining({ id: pr.id, state: 'merged' })] : []);
     });
   });
 

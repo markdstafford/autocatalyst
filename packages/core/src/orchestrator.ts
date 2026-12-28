@@ -5028,7 +5028,8 @@ export class DefaultOrchestrator implements Orchestrator {
     generation: number; deadlineMs: number; allowance: { remainingMs: number };
     observation: Pick<CodeHostCiObservation, 'failures' | 'repairPending' | 'rerun' | 'collectJobDiagnostics'>;
     selection: JsonValue; settling: boolean; settleTimeout: boolean;
-    conflict?: boolean; recovery?: boolean; validate: () => Promise<RunStep | undefined>; preflight?: () => Promise<boolean>;
+    conflict?: boolean; recovery?: boolean; observeOnly?: boolean;
+    validate: () => Promise<RunStep | undefined>; preflight?: () => Promise<boolean>;
   }): Promise<{ admit: boolean; availability: CiRepairAvailability; maxEnrichmentMs: number;
     record?: CiRerunRecord; diagnostics?: CiJobDiagnostic[] } | undefined> {
     const { run, pr, bound, gate, observation, generation } = input;
@@ -5090,6 +5091,8 @@ export class DefaultOrchestrator implements Orchestrator {
       availability, maxEnrichmentMs, ...(record?.binding === binding && record.generation === generation ? { record } : {}) });
     if (!record || !enabled(availability)) return ordinary();
     const live = record;
+    // A targeted refresh can settle an existing attempt, but must not request a rerun.
+    if (input.observeOnly && !live.deadline) return;
     const unresolvedTimeout = (live.state === 'timed_out' || live.state === 'failed_again' || live.state === 'not_cleared' ||
       live.state === 'bypassed' && !!live.refusal) && live.binding === binding && live.originId === gate.id;
     const pending = observation.repairPending === true;
@@ -5488,7 +5491,7 @@ export class DefaultOrchestrator implements Orchestrator {
     const record = pending && latestCiReruns(history).get(pending.key);
     const generation = pending ? this.#nextCiReadGeneration(Math.max(record?.generation ?? 0, pending.generation)) : 0;
     const observation = await readPullRequest(run, pr, this.#pullRequestLifecycleDependencies(), true, deadlineMs,
-      source === 'reconcile' && !!pending, pending ? originalNames : undefined, draft?.requiredCheckNames);
+      !!pending, pending ? originalNames : undefined, draft?.requiredCheckNames);
     const exact = observation.kind === 'observed' && this.#matchesRecoveryObservation(pr, pin, observation);
     const samePause = async () => {
       const live = await this.#runs.findById(run.id);
@@ -5535,17 +5538,19 @@ export class DefaultOrchestrator implements Orchestrator {
         }
         if (lane && (lane.stepId !== current.id || lane.evidence.pr?.id !== pr.id)) return prConflict('binding_changed');
         const now = this.#repairClock();
-        const initial = trackedMergeCheckpoint(run, current.id, facts, now, source);
+        const initial = { ...trackedMergeCheckpoint(run, current.id, facts, now, source),
+          ...(pr.state === 'closed' ? { closedPullRequest: { number: pr.number, url: pr.url, timestamp: pr.updatedAt } } : {}) };
         const moved = lane ? await this.#moveLane(run, { attempt: lane, expectedRecovery: current, state: 'superseded',
-          terminalPr: 'merged', nextStep: 'done', initial,
+          terminalPr: 'merged', expectedMergePr: pr, nextStep: 'done', initial,
           ...(pending ? { checkpoint: closeCiReruns(current.checkpointResult, 'run_ended') } : {}) }, 'advance')
-          : await store?.moveRecovery?.({ run, source: current, nextStep: 'done', terminalPr: 'merged', pr: pin, initial,
+          .catch(error => { if (error instanceof StaleDispatchError) return null; throw error; })
+          : await store?.moveRecovery?.({ run, source: current, nextStep: 'done', terminalPr: 'merged', pr: pin, initial, expectedMergePr: pr,
             now, reason: 'pull_request_merged' });
         if (!lane && moved) await this.#publishLaneMove(run, moved, 'advance');
         return moved ? { kind: 'merged' } as const : prConflict('binding_changed');
       });
     }
-    if (source === 'refresh' || pr.state === 'closed') return observation.kind === 'observed' ? { kind: 'open' } as const : observation;
+    if (pr.state === 'closed') return observation.kind === 'observed' ? { kind: 'open' } as const : observation;
     if (!pending || !pause.ci) return observation.kind === 'observed' ? { kind: 'open' } as const : observation;
     const lane = await store?.active(run.id);
     const steps = this.#runSteps;
@@ -5588,7 +5593,7 @@ export class DefaultOrchestrator implements Orchestrator {
     if (currentBinding && record?.binding === ci.selection &&
         (isLiveRerun(record) && (inWindow || record.deadline) || record.execution && record.deadline && record.state !== 'passed')) {
       await this.#reconcileCiRerun({ run, pr, bound: pin, gate: accepted, observation, generation, deadlineMs, allowance,
-        selection, recovery: true, settling: false, settleTimeout: false,
+        selection, recovery: true, ...(source === 'refresh' ? { observeOnly: true } : {}), settling: false, settleTimeout: false,
         validate: async () => await localCurrent() && await observation.repairBindingCurrent?.() !== false ? currentRead() : undefined,
         preflight: localCurrent });
     }

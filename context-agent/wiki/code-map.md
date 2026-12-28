@@ -29,6 +29,15 @@ Last updated: 2026-12-28 (Complete runs on PR merge, #232).
 - `POST /v1/runs/{id}/pull-request/link` / SDK `linkRunPullRequest` uses the same commit after
   validating the authorized repository, base, and GitHub issue or stored local branch evidence.
   Provider merge time is distinct from local observation time.
+- `publication-git.spec.ts` exercises draft, recovery, and CI rerun terminal observations against
+  Git and SQLite. The off-gate draft cases disable automatic dispatch to keep the source idle.
+  An unmerged close keeps a parked recovery occurrence and lane intact; the closed record refuses
+  recovery actions that require an open PR. If refresh later observes a merge, the non-draft
+  recovery transaction in `repair-lane-repository.ts` still checks the pinned publication and the
+  observed row's state and update time. The done checkpoint retains the former close. Targeted
+  refresh can also settle a pending check in an existing recovery lane, but cannot request a
+  rerun or admit repair. `pull-request-repository.spec.ts` covers batch selection of legacy merged
+  rows that still need completion.
 
 ## Satisfied review notes (#275)
 

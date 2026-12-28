@@ -110,13 +110,15 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
     return this.#ciDecision(pr.id, pr.headSha, limit).code;
   }
   #matchesPr(db: Pick<Tx, 'select'>, run: Pick<Run, 'id' | 'tenant'>, pr: typeof pullRequests.$inferSelect | undefined,
-    bound: NonNullable<RepairAdmission['evidence']['pr']>, observed?: RepairAdmission['observedPr']) {
+    bound: NonNullable<RepairAdmission['evidence']['pr']>, observed?: RepairAdmission['observedPr'],
+    allowTerminalMerge = false) {
     const draft = pr?.publicationStage === 'draft' && pr.draftJson ? draftPullRequestBindingSchema.parse(JSON.parse(pr.draftJson)) : null;
-    return pr && pr.id === bound.id && pr.state === 'open' && pr.tenant === run.tenant &&
+    return pr && pr.id === bound.id && pr.state === (allowTerminalMerge ? observed?.state : 'open') && pr.tenant === run.tenant &&
       bound.base === (draft?.base ?? this.#base(run.id)) && (draft?.headSha ?? pr.autocatalystHeadSha) === bound.headSha &&
       Boolean(draft) === Boolean(bound.draft) && (!draft || draft.repository === bound.repository) && pr.branch === bound.branch &&
       pr.url.toLowerCase() === `https://github.com/${bound.repository}/pull/${pr.number}`.toLowerCase() &&
-      (!observed || (observed.id === pr.id && observed.provider === pr.provider && observed.number === pr.number && observed.url === pr.url)) &&
+      (!observed || (observed.id === pr.id && observed.provider === pr.provider && observed.number === pr.number &&
+        observed.url === pr.url && (!allowTerminalMerge || observed.updatedAt === pr.updatedAt))) &&
       db.select().from(runWorkspaceMetadata).where(eq(runWorkspaceMetadata.runId, run.id)).get()?.workspaceHandle === pr.branch;
   }
   async activity(run: Run, steps: readonly RunStep[]) {
@@ -288,7 +290,8 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
       if (!current || current.run.tenant !== run.tenant || this.#read(run.id) ||
           current.step.checkpointResultJson !== (source.checkpointResult === null ? null : JSON.stringify(source.checkpointResult))) return null;
       const pr = tx.select().from(pullRequests).where(eq(pullRequests.runId, run.id)).get();
-      if (input.pr && !this.#matchesPr(tx, run, pr, input.pr)) return null;
+      const expectedMergePr = input.terminalPr === 'merged' ? input.expectedMergePr : undefined;
+      if (input.pr && !this.#matchesPr(tx, run, pr, input.pr, expectedMergePr, expectedMergePr !== undefined)) return null;
       if (input.terminalPr) {
         if (!pr || !input.pr) return null;
         tx.update(pullRequests).set({ state: input.terminalPr, updatedAt: now }).where(eq(pullRequests.id, pr.id)).run();
@@ -538,9 +541,11 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
           current.stepId !== expected.stepId || current.state !== expected.state || current.ownerEpoch !== expected.ownerEpoch) return null;
       if (input.expectedRecovery && (source.step.checkpointResultJson !== JSON.stringify(input.expectedRecovery.checkpointResult) ||
           input.expectedRecovery.id !== source.step.id || !readRepairRecovery(input.expectedRecovery))) return null;
+      const expectedMergePr = input.expectedRecovery && input.terminalPr === 'merged' ? input.expectedMergePr : undefined;
       if (input.expectedRecovery && current.evidence.pr &&
           !this.#matchesPr(tx, { id: expected.runId, tenant: source.run.tenant },
-            tx.select().from(pullRequests).where(eq(pullRequests.runId, expected.runId)).get(), current.evidence.pr)) return null;
+            tx.select().from(pullRequests).where(eq(pullRequests.runId, expected.runId)).get(),
+            current.evidence.pr, expectedMergePr, expectedMergePr !== undefined)) return null;
       if (input.guided) {
         const decision = readRepairRecovery(input.expectedRecovery);
         if (!input.retry || current.state !== 'awaiting_human' || decision?.phase !== 'decision' ||
@@ -560,7 +565,7 @@ export class DrizzleRepairLaneRepository implements RepairLaneStore {
       if (input.terminalPr) {
         if (!pr || input.state !== 'superseded') return null;
         if (tx.update(pullRequests).set({ state: input.terminalPr, updatedAt: now })
-          .where(and(eq(pullRequests.id,pr.id),eq(pullRequests.state,'open'))).run().changes !== 1) return null;
+          .where(and(eq(pullRequests.id,pr.id),eq(pullRequests.state,expectedMergePr?.state ?? 'open'))).run().changes !== 1) return null;
       }
       if (input.draftPromotion) {
         const promotion = input.draftPromotion;
