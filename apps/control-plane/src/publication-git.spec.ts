@@ -310,6 +310,10 @@ describe('early draft publication', () => {
           expect(created).toBe(false);
           created = true;
           if (waitCreate) { createStarted?.(); await waitCreate; }
+          // Move the target before this step returns: automatic dispatch can start integration
+          // as soon as it does, and a later push could send the run back to integrate again.
+          await f.commit(f.target, 'target.txt', 'target change before integration');
+          await git(f.target, 'push', 'origin', 'main');
           return facts();
         },
         findByBranch: async () => created ? facts() : null,
@@ -491,11 +495,12 @@ describe('early draft publication', () => {
         expect(await marker()).toBeNull();
         return;
       }
-      await f.commit(f.target, 'target.txt', 'target change before integration');
-      await git(f.target, 'push', 'origin', 'main');
-      await dispatch('implementation.verify');
-      await dispatch('implementation.testing_guide');
-      await dispatch('implementation.human_review');
+      // Automatic dispatch owns these steps; dispatching them here as well would race it.
+      await vi.waitFor(async () => expect(await gate()).not.toBeNull(), { timeout: 10_000 });
+      expect((await repos.runSteps.listByRun(scope.runId)).sort((x, y) => x.occurrence.index - y.occurrence.index)
+        .map(step => step.step).slice(-4)).toEqual([
+        'implementation.integrate', 'implementation.verify', 'implementation.testing_guide', 'implementation.human_review'
+      ]);
       const b = (await review())!.candidateSha;
       expect(b).not.toBe(a);
       expect((await review())?.ci).toBeUndefined();
