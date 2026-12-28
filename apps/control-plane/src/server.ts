@@ -913,7 +913,10 @@ export function createDelegatingExecutionEntryPoint(input: {
         runner,
         ...(input.logReviewerResultSchemaFailure ? { logReviewerResultSchemaFailure: input.logReviewerResultSchemaFailure } : {}),
         materialize: async context => {
-          const env = await materializeWithScratch(context, resolvedProfile);
+          // Rebuild only attempt-specific prompt/result setup; never provision on a timeout relaunch.
+          const env = entryInput.preservedWorkspace
+            ? { ...entryInput.preservedWorkspace.environment, context }
+            : await materializeWithScratch(context, resolvedProfile);
           const publicationReview = input.resolvePublicationReview?.(context);
           if (publicationReview) {
             if (!entryInput.attemptId || env.workspace.shape !== 'two_roots') {
@@ -2173,6 +2176,7 @@ export async function createControlPlaneServer(
           const workspaceRoot = project?.workspaceRootOverride ?? workspace?.roots?.workspacesRoot;
           const port = createReviewedAttemptPort({
             repository: agentConversations, roleInput, prepareFreshConversation,
+            workspaceHeld: () => orchestrator.workspaceHeld({ runId: workInput.runId, tenant: workInput.tenant }),
             live: reviewedLiveConversations,
             recordReuse: ({ id, runId, step, role, round, occurrenceId }, evidence) => {
               app.log.info({ event: 'reviewed_conversation_reuse', runId, phase: step.split('.')[0], step, role, round,

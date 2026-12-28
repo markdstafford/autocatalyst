@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { ExecutionContext } from '@autocatalyst/api-contract';
-import type { ExecutionBoundaryEvent, ExecutionEntryPoint, ExecutionEntryPointInput, RunnerSessionMetadata } from '@autocatalyst/execution';
-import { CodexSessionError, ClassifiedProviderFailureError, PreTerminalRunnerFailure, RunnerProtocolError } from '@autocatalyst/execution';
+import type { ExecutionBoundaryEvent, ExecutionEntryPoint, ExecutionEntryPointInput, MaterializedExecutionEnvironment, ResolvedAgentRunnerProfile, RunnerSessionMetadata } from '@autocatalyst/execution';
+import { CodexSessionError, ClassifiedProviderFailureError, NativeResumeRefused, PreTerminalRunnerFailure, RunnerProtocolError } from '@autocatalyst/execution';
 import type { Session } from '@autocatalyst/api-contract';
 import type { SessionRepository } from './domain-repositories.js';
 import type { RunWorkInput, RunWorkResult } from './orchestrator.js';
@@ -15,6 +15,8 @@ import {
 import type { DirectStepExecutionPort } from './execution-run-unit-of-work.js';
 import { InMemoryRetainedRunEventStore } from './run-events.js';
 import { ExecutionSessionRecordingError } from './execution-session-recorder.js';
+import { runWorkflows } from './run-workflows.js';
+import type { RunRoleWorkInput } from './reviewed-role-dispatcher.js';
 
 const runId = 'run_1';
 const tenant = 'tenant_1';
@@ -888,3 +890,75 @@ it.each(['exhausted', 'writer held', 'retired', 'cancel first', 'cancel second',
     else expect(result).toMatchObject({ directive: 'fail', reason: scenario === 'writer held' ? 'runner_close_failed' : 'codex_session_lost' });
   }
 );
+
+const timeoutCause = new CodexSessionError('timeout', 'active_turn', 'session_timeout');
+const timeoutMeta = { ...baseSessionMetadata, outcome: 'timeout' } as const;
+const timeoutFixtureEnvironment: MaterializedExecutionEnvironment = {
+  context: makeContext(),
+  workspace: { shape: 'none', workspaceRoots: [] },
+  environment: { variables: {}, secretVariableNames: [] },
+  toolPolicy: { allowedTools: [], workspaceRoots: [] },
+  skills: { requested: [], resolved: [] },
+  capabilities: { shell: { kind: 'bash', available: false }, paths: {}, lsp: { requested: false, available: false } }
+};
+
+it.each([
+  { step: 'spec.author', role: 'reviewer', providerKind: 'codex' },
+  { step: 'implementation.build', role: 'reviewer', providerKind: 'codex' },
+  { step: 'implementation.build', role: 'implementer', providerKind: 'codex', ciRepair: { failedHead: 'test', failures: [] } },
+  { step: 'implementation.testing_guide', role: 'implementer', providerKind: 'codex' },
+  { step: 'docs.update', role: 'implementer', providerKind: 'codex' },
+  { step: 'pr.finalize', role: 'implementer', providerKind: 'codex' },
+  { step: 'implementation.build', role: 'implementer', providerKind: 'anthropic' }
+] as const)('leaves timeout restart disabled for excluded role or provider: %j', async ({ step, role, providerKind, ...roleFields }) => {
+  let launches = 0;
+  const execute = vi.fn(async function* (input: ExecutionEntryPointInput): AsyncIterable<ExecutionBoundaryEvent> {
+    await input.prepareConversation?.(timeoutFixtureEnvironment, { providerKind } as ResolvedAgentRunnerProfile);
+    if (++launches === 1) throw new PreTerminalRunnerFailure(timeoutCause, timeoutMeta);
+    yield makeTerminalEvent('advance');
+  });
+  const sleep = vi.fn();
+  const unit = createExecutionRunUnitOfWork({ execute: { execute }, resolveContext: async () => makeContext(), sleep,
+    reviewedAttempt: () => ({ prepare: async () => undefined, finish: async () => true }) });
+  const input = makeInput();
+  expect(await unit.run({ ...input, run: { ...input.run, currentStep: step }, role, round: 1, ...roleFields,
+    ...(step === 'spec.author' ? { specReview: { resultFile: 'spec.json', focus: 'fixture' } } : {}),
+    reviewedOccurrence: { id: 'step', workflow: runWorkflows.feature, stillOwns: async () => true }
+  } as RunRoleWorkInput)).toEqual({ directive: 'fail', reason: 'timeout' });
+  expect(execute).toHaveBeenCalledTimes(1);
+  if (providerKind === 'codex') expect(execute.mock.calls[0]?.[0].recoverCodexTimeout).toBeUndefined();
+  expect(sleep).not.toHaveBeenCalled();
+});
+
+it.each([
+  { maxRetries: 1, released: true, attempts: 2, delays: [], reason: 'timeout' },
+  { maxRetries: 2, released: true, attempts: 3, delays: [30_000], reason: 'advance' },
+  { maxRetries: 2, released: false, attempts: 2, delays: [], reason: 'runner_close_failed' }
+])('shares the no-submit budget and requires retained writer release: %j', async test => {
+  let launches = 0;
+  const execute = vi.fn(async function* (input: ExecutionEntryPointInput): AsyncIterable<ExecutionBoundaryEvent> {
+    const launch = ++launches;
+    await input.prepareConversation?.(timeoutFixtureEnvironment, { providerKind: 'codex' } as ResolvedAgentRunnerProfile);
+    if (launch === 1) throw new NativeResumeRefused('missing', false);
+    if (launch === 2) throw new PreTerminalRunnerFailure(timeoutCause, timeoutMeta);
+    yield makeTerminalEvent('advance');
+  });
+  const sleep = vi.fn();
+  const prepare = vi.fn(async () => launches < 3 ? {
+    mode: 'retained' as const, verifyLaunch: async () => true, completed: () => undefined
+  } : { mode: 'fresh_only' as const, verifiedNonPersistence: false });
+  const unit = createExecutionRunUnitOfWork({ execute: { execute }, resolveContext: async () => makeContext(), sleep,
+    sessionRetry: { maxRetries: test.maxRetries },
+    reviewedAttempt: () => ({
+      prepare, finish: async () => launches !== 2 || test.released,
+      captureTimeoutWorkspace: async () => async () => undefined
+    }) });
+  const input = makeInput();
+  expect(await unit.run({ ...input, run: { ...input.run, currentStep: 'spec.author' }, role: 'implementer', round: 1,
+    specReview: { resultFile: 'spec.json', focus: 'fixture' },
+    reviewedOccurrence: { id: 'step', workflow: runWorkflows.feature, stillOwns: async () => true }
+  } as RunRoleWorkInput)).toEqual(test.reason === 'advance' ? { directive: 'advance' } : { directive: 'fail', reason: test.reason });
+  expect(execute).toHaveBeenCalledTimes(test.attempts);
+  expect(sleep.mock.calls.map(([ms]) => ms)).toEqual(test.delays);
+  if (test.attempts === 3) expect(execute.mock.calls[2]?.[0].freshHandoff).toContain('An earlier session timed out.');
+});

@@ -200,7 +200,9 @@ export type CodexSessionFailureKind = 'spawn_failed' | 'startup_no_reply' | 'req
 
 export class CodexSessionError extends ProviderConnectionError {
   constructor(code: ProviderConnectionErrorCode, readonly stage: CodexSessionStage, readonly kind: CodexSessionFailureKind,
-    readonly observation: { exitCode?: number; signal?: string; turnStatus?: string } = {}) {
+    readonly observation: { exitCode?: number; signal?: string; turnStatus?: string } = {},
+    /** The attempt reached its deadline even when writer settlement failed. */
+    readonly sessionTimedOut = kind === 'session_timeout') {
     super(code, 'Codex app-server session failed.');
     this.name = 'CodexSessionError';
   }

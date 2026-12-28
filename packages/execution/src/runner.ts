@@ -37,6 +37,8 @@ export interface RunnerRunInput {
   readonly modelMemory?: AgentModelMemoryContinuity;
   readonly disableModelMemory?: boolean;
   readonly nativeConversation?: NativeConversationTurn;
+  /** The host can recover a full Codex deadline, but not necessarily transport loss. */
+  readonly recoverCodexTimeout?: boolean;
   readonly onAttemptLaunch?: (launch: Pick<RunnerSessionMetadata, 'model' | 'inferenceSettings' | 'startedAt'>) => void;
 }
 

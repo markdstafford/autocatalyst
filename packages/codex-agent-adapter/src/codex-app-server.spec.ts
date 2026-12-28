@@ -89,7 +89,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
      writableRoots:v.workspaceRoots,excludeSlashTmp:true,excludeTmpdirEnvVar:true} : {type:'readOnly',networkAccess:false},
      ...(process.env.AC_MODE==='wrong-permissions' ? {} : {activePermissionProfile:{id:selected,extends:candidate ? ':workspace' : ':read-only'}})});
   }
+ } else if (p.method === 'fixture/packets') {
+  for (const packet of v.packets) send(packet);
+  respond({});
  } else if (p.method === 'turn/start') {
+  if (process.env.AC_MODE === 'activity-wire') { respond({turn:{id:'current-turn'}}); return; }
   if (selected && (v.permissions !== selected || v.sandboxPolicy)) process.exit(16);
   if (process.env.AC_CAPTURE === 'yes') fs.writeFileSync('turn-start-wire', JSON.stringify(v));
   fs.writeFileSync('turn-started','yes');
@@ -264,8 +268,9 @@ describe('Codex app-server wire boundary', () => {
     ['workspace', 'workspace_unverified'], ['closed', 'transport_closed'], ['pre-submit-close', 'transport_closed'],
     ['pre-submit-error', 'transport_error'], ['pre-submit-timeout', 'pre_submit_timeout'], ['account-change', 'account_changed'],
     ['instructions-change', 'launch_changed'], ['config-change', 'launch_changed'],
-    ['config-key-order', undefined], ['post-submit-timeout', undefined]
-  ] as const)('handles %s before sending a second prompt', async (mode, decision) => {
+    ['config-key-order', undefined], ['post-submit-timeout', undefined],
+    ['pre-submit-timeout', undefined, true]
+  ] as const)('handles %s before sending a second prompt (refusal=%s, recovery=%s)', async (mode, decision, recoverTimeout) => {
     await withCli(async (binary, cwd) => {
       const launch = codexSessionLaunch(binary);
       let resource: NativeConversationResource | undefined;
@@ -282,15 +287,17 @@ describe('Codex app-server wire boundary', () => {
         if (mode === 'closed') resource?.close();
         const attempt = async () => {
           for await (const event of launch({ ...options, timeoutMs: 250,
+            ...(recoverTimeout ? { recoverTimeout } : {}),
             ...(mode === 'instructions-change' ? { instructions: 'Changed' } : {}),
             conversation: { ...conversation, resource: resource!, verifyLaunch: async () => mode !== 'workspace' }
           })) void event;
         };
         if (decision) await expect(attempt()).rejects.toMatchObject({ name: 'NativeResumeRefused', decision, launched: false });
+        else if (recoverTimeout) await expect(attempt()).rejects.toMatchObject({ name: 'CodexSessionError', code: 'timeout', kind: 'session_timeout' });
         else if (mode === 'post-submit-timeout') {
           await expect(attempt()).rejects.toMatchObject({ name: 'ProviderConnectionError', code: 'timeout' });
         } else await attempt();
-        expect(submissions).toBe(decision ? 1 : 2);
+        expect(submissions).toBe(decision || recoverTimeout ? 1 : 2);
       } finally { resource?.close(); }
     });
   });
@@ -531,8 +538,10 @@ describe('Codex startup and turn loss evidence', () => {
       let now = performance.now();
       const monotonic = vi.spyOn(performance, 'now').mockImplementation(() => now);
       const controller = new AbortController();
+      const onSessionTimeout = vi.fn();
       try {
         const result = consume(binary, { ...launchOptions(cwd, 'init-hang'), signal: controller.signal,
+          onSessionTimeout,
           timeoutMs: scenario === 'full timer' ? 30_000 : 60_000 }).catch(error => error);
         for (let i = 0; i < 200; i++) {
           if (await readFile(path.join(cwd, 'initialize-received')).then(() => true, () => false)) break;
@@ -548,6 +557,8 @@ describe('Codex startup and turn loss evidence', () => {
           ...(scenario === 'startup' ? { kind: 'startup_no_reply', code: 'codex_session_lost' } :
             scenario === 'full timer' ? { kind: 'session_timeout', code: 'timeout' } :
               { kind: 'canceled', code: 'process_launch_failed' }) });
+        expect(onSessionTimeout.mock.calls).toEqual(scenario === 'full timer'
+          ? [[{ lastActivity: 'unknown', lastActivityAgeMs: null }]] : []);
       } finally { controller.abort(); monotonic.mockRestore(); vi.useRealTimers(); }
     });
   });
@@ -572,6 +583,53 @@ describe('Codex startup and turn loss evidence', () => {
     }
   );
 
+  it.runIf(process.platform === 'darwin' || process.platform === 'linux')(
+    'logs one full deadline and preserves usage when group shutdown cannot be proved', async () => {
+      await withCli(async (binary, cwd) => {
+        const kill = process.kill.bind(process);
+        const now = performance.now.bind(performance);
+        let probeTime: number | undefined;
+        const group = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+          if (pid < 0 && signal === 0) { probeTime ??= now(); return true; }
+          return kill(pid, signal);
+        });
+        const fastDrain = vi.spyOn(performance, 'now').mockImplementation(() =>
+          probeTime === undefined ? now() : probeTime + 2_100);
+        const onSessionTimeout = vi.fn();
+        const onUsage = vi.fn();
+        try {
+          // Turn deadline protection alone must not opt a build into loss recovery.
+          const attempt = (async () => {
+            for await (const event of codexSessionLaunch(binary)({ ...launchOptions(cwd, 'timeout-with-usage'),
+              timeoutMs: 600, recoverTimeout: true, onSessionTimeout, onUsage })) {
+              expect(event.type).not.toBe('result');
+            }
+          })();
+          await expect(attempt).rejects.toMatchObject({ code: 'runner_close_failed', kind: 'stop_unproved', sessionTimedOut: true });
+          expect(onSessionTimeout).toHaveBeenCalledExactlyOnceWith({ lastActivity: 'waiting_for_model', lastActivityAgeMs: expect.any(Number) });
+          expect(onUsage).toHaveBeenCalledWith(expect.objectContaining({
+            usage: expect.objectContaining({ coverage: 'partial', totals: expect.objectContaining({ freshInput: 40, cacheRead: 60, output: 10, reasoningOutput: 4 }) })
+          }), expect.any(Array));
+        } finally { group.mockRestore(); fastDrain.mockRestore(); }
+      });
+    }
+  );
+
+  it('gives a build full deadline proof without classifying startup or turn loss as retryable', async () => {
+    await withCli(async (binary, cwd) => {
+      const onSessionTimeout = vi.fn();
+      async function run(mode: string) {
+        for await (const event of codexSessionLaunch(binary)({ ...launchOptions(cwd, mode),
+          recoverTimeout: true, onSessionTimeout, timeoutMs: 500 })) void event;
+      }
+      await expect(run('init-close')).rejects.toMatchObject({ code: 'process_launch_failed', kind: 'transport_closed' });
+      await expect(run('active-close')).rejects.toMatchObject({ code: 'process_launch_failed', kind: 'transport_closed' });
+      expect(onSessionTimeout).not.toHaveBeenCalled();
+      await expect(run('hang')).rejects.toMatchObject({ code: 'timeout', kind: 'session_timeout', sessionTimedOut: true });
+      expect(onSessionTimeout).toHaveBeenCalledExactlyOnceWith({ lastActivity: 'waiting_for_model', lastActivityAgeMs: expect.any(Number) });
+    });
+  });
+
   it('keeps proved runtime, account, and requested sandbox refusals permanent', async () => {
     await withCli(async (binary, cwd) => {
       await expect(consume(binary + '-missing', launchOptions(cwd))).rejects.toMatchObject({ stage: 'launch', kind: 'runtime_missing' });
@@ -586,6 +644,67 @@ describe('Codex startup and turn loss evidence', () => {
   it.each(['foreign-failure', 'completed-close'])('does not reject an accepted turn for %s', async mode => {
     await withCli(async (binary, cwd) => {
       expect((await consume(binary, launchOptions(cwd, mode))).at(-1)?.type).toBe('result');
+    });
+  });
+});
+
+describe('Codex deadline activity at the wire', () => {
+  const item = (method: string, type: string, id: string, threadId = 'current-thread', turnId = 'current-turn') => ({
+    method, params: { threadId, turnId, item: { type, id, command: 'PRIVATE_COMMAND', path: '/PRIVATE_PATH', text: 'PRIVATE_OUTPUT' } }
+  });
+  it.each([
+    { type: 'commandExecution', method: 'item/started', kind: 'running_command' },
+    { type: 'fileChange', method: 'item/started', kind: 'editing_files' },
+    { type: 'commandExecution', method: 'item/completed', kind: 'waiting_for_model' },
+    { type: 'fileChange', method: 'item/completed', kind: 'waiting_for_model' },
+    { type: 'agentMessage', method: 'item/started', kind: 'waiting_for_model' },
+    { type: 'reasoning', method: 'item/completed', kind: 'waiting_for_model' }
+  ])('snapshots $type $method with its exact age, ignoring foreign and duplicate packets', async ({ type, method, kind }) => {
+    await withCli(async (binary, cwd) => {
+      const client = await openCodexAppServer({ binary, cwd, env: { AC_MODE: 'activity-wire' } });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      let now = 1_000;
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+      const log = vi.fn();
+      try {
+        client.watch(100, undefined, undefined, { onSessionTimeout: log });
+        await client.rpc('turn/start', { threadId: 'current-thread' });
+        now += 20;
+        const accepted = item(method, type, 'accepted');
+        await client.rpc('fixture/packets', { packets: [accepted] });
+        now += 30;
+        await client.rpc('fixture/packets', { packets: [
+          accepted, item('item/started', 'fileChange', 'foreign-thread', 'foreign'),
+          item('item/started', 'fileChange', 'foreign-turn', 'current-thread', 'older'),
+          item('item/started', 'unknown-item', 'unknown'),
+          { method: 'thread/tokenUsage/updated', params: { threadId: 'current-thread', turnId: 'current-turn' } },
+          { method: 'turn/completed', params: { threadId: 'current-thread', turn: { id: 'current-turn', status: 'completed' } } }
+        ] });
+        now = 1_100;
+        await vi.advanceTimersByTimeAsync(100);
+        // The deadline wins over the buffered completion and stops further activity observations.
+        await expect(client.next()).rejects.toMatchObject({ code: 'timeout' });
+        expect(log).toHaveBeenCalledExactlyOnceWith({ lastActivity: kind, lastActivityAgeMs: 80 });
+        expect(JSON.stringify(log.mock.calls)).not.toContain('PRIVATE_');
+      } finally { client.close(); clock.mockRestore(); vi.useRealTimers(); await client.drain(); }
+    });
+  });
+
+  it('clears prior activity on the same live client before any current turn starts', async () => {
+    await withCli(async (binary, cwd) => {
+      const client = await openCodexAppServer({ binary, cwd, env: { AC_MODE: 'activity-wire' } });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const log = vi.fn();
+      try {
+        client.watch(100);
+        await client.rpc('turn/start', { threadId: 'current-thread' });
+        await client.rpc('fixture/packets', { packets: [item('item/started', 'commandExecution', 'first-turn')] });
+        client.watch(100, undefined, undefined, { onSessionTimeout: log });
+        await client.rpc('fixture/packets', { packets: [item('item/started', 'fileChange', 'late-first-turn')] });
+        await vi.advanceTimersByTimeAsync(100);
+        await expect(client.next()).rejects.toMatchObject({ code: 'timeout' });
+        expect(log).toHaveBeenCalledExactlyOnceWith({ lastActivity: 'unknown', lastActivityAgeMs: null });
+      } finally { client.close(); vi.useRealTimers(); await client.drain(); }
     });
   });
 });

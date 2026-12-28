@@ -39,7 +39,7 @@ import {
   type CodexAuthMode,
   type CodexAuthProbe
 } from './codex-auth.js';
-import { CodexSandboxRefusal, codexAuthProbe, codexSessionLaunch } from './codex-app-server.js';
+import { CodexSandboxRefusal, codexAuthProbe, codexSessionLaunch, type CodexTimeoutActivity } from './codex-app-server.js';
 
 import {
   materializeCodexSkills,
@@ -105,6 +105,8 @@ export interface CodexSessionLaunchOptions {
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
   readonly lossRecovery?: boolean;
+  readonly recoverTimeout?: boolean;
+  readonly onSessionTimeout?: (activity: CodexTimeoutActivity) => void;
   readonly startupTimeoutMs?: number;
   readonly workspaceRoots?: readonly string[];
   readonly model: string;
@@ -613,6 +615,8 @@ export function createCodexAgentAdapter(
         throw new UnsupportedProviderCapabilityError('tool_policy_unsupported', 'Codex does not support the testing guide tool policy.');
       }
       const role = resolveRole(input);
+      const onSessionTimeout = ({ lastActivity, lastActivityAgeMs }: CodexTimeoutActivity) =>
+        safeLog('warn', 'codex.adapter.session_timeout', { runId, step, role, lastActivity, lastActivityAgeMs });
       const privateRead = isReviewedSpecCapture(input.structuredResultCapture) ||
         input.structuredResultCapture?.schemaId === DOCS_UPDATE_SCHEMA_ID ||
         input.structuredResultCapture?.schemaId === PR_FINALIZE_SCHEMA_ID;
@@ -732,7 +736,8 @@ export function createCodexAgentAdapter(
           // The supervised App Server checks plan and exact account on the actual connection.
           const authenticatesOnTurn = lossRecovery && !options.probeCodexAuth && !options.launchCodexSession;
           const authResult = supervised || authenticatesOnTurn ? { status: 'authenticated' as const }
-            : await probeAuth({ env: safeEnvironment, signal: cancellation.signal, ...(cwd !== undefined ? { cwd } : {}) });
+            : await probeAuth({ env: safeEnvironment, signal: cancellation.signal, onSessionTimeout,
+              ...(cwd !== undefined ? { cwd } : {}) });
           if (authResult.status !== 'authenticated') {
             safeLog('error', 'codex.adapter.auth_failed', {
               runId,
@@ -795,6 +800,8 @@ export function createCodexAgentAdapter(
             signal: cancellation.signal,
             timeoutMs: profile.endpoint.requestTimeoutMs ?? 600_000,
             ...(lossRecovery ? { lossRecovery: true } : {}),
+            ...(runInput.recoverCodexTimeout ? { recoverTimeout: true } : {}),
+            onSessionTimeout,
             workspaceRoots: workspace.workspaceRoots,
             sandbox,
             allowedTools,

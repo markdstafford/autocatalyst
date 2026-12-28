@@ -97,6 +97,7 @@ describe('run recovery (production server wiring)', () => {
     readonly phase: 'implementation' | 'spec' | 'pr';
     readonly commitWork: boolean;
     readonly leaveActive?: boolean;
+    readonly reason?: 'timeout';
   }): Promise<SeededFailedRun> {
     const { repos } = options;
     const project = await repos.projects.create({
@@ -150,7 +151,7 @@ describe('run recovery (production server wiring)', () => {
     if (!options.leaveActive) {
       await repos.runs.recordRunStepTransition({
         expectedStep: options.failedStep,
-        runId, currentStep: 'failed', terminal: true, failureReason: 'provider_auth_failed',
+        runId, currentStep: 'failed', terminal: true, failureReason: options.reason ?? 'provider_auth_failed',
         sourceRunStepId: failedStepId,
         runStep: { phase: null, step: 'failed', role: 'none', startedAt: new Date().toISOString(), endedAt: null, durationMs: null }
       });
@@ -395,6 +396,51 @@ describe('run recovery (production server wiring)', () => {
       await app.close();
     }
   });
+
+  it.each(['spec.author', 'implementation.build'] as const)(
+    'explicit Resume redispatches a timed-out %s on its retained branch with unfinished edits', async failedStep => {
+      const database = createSqliteDatabase({ path: databasePath });
+      await migrateSqliteDatabase(database);
+      const seeded = await seedRecoveryRun({ repos: createDrizzleDomainRepositories(database), title: 'Timed-out implementer',
+        failedStep, phase: failedStep === 'spec.author' ? 'spec' : 'implementation', commitWork: false, reason: 'timeout' });
+      database.close();
+      await fs.writeFile(path.join(seeded.repoRoot, 'README.md'), 'staged\n');
+      await git(['add', 'README.md'], seeded.repoRoot);
+      await fs.writeFile(path.join(seeded.repoRoot, 'README.md'), 'unstaged\n');
+      await fs.writeFile(path.join(seeded.repoRoot, 'new.txt'), 'untracked\n');
+      await fs.writeFile(path.join(seeded.scratchRoot, 'notes.txt'), 'scratch notes\n');
+      const observed = vi.fn();
+      const observe = async (step: string) => {
+        observed({
+          step,
+          branch: await git(['symbolic-ref', '--short', 'HEAD'], seeded.repoRoot),
+          staged: await git(['show', ':README.md'], seeded.repoRoot),
+          unstaged: await fs.readFile(path.join(seeded.repoRoot, 'README.md'), 'utf8'),
+          untracked: await fs.readFile(path.join(seeded.repoRoot, 'new.txt'), 'utf8'),
+          scratch: await fs.readFile(path.join(seeded.scratchRoot, 'notes.txt'), 'utf8')
+        });
+        return { directive: 'fail', reason: 'timeout' } as const;
+      };
+      const app = await createControlPlaneServer({
+        databasePath, bearerToken: 'token', masterSecret: 'correct-master-secret',
+        workspaceRoots: { reposRoot, workspacesRoot }, autoDispatch: { enabled: true },
+        unitOfWork: { run: ({ run }) => observe(run.currentStep) },
+        ...(failedStep === 'spec.author' ? { convergenceEngine: {
+          run: vi.fn(), runSpec: ({ run }) => observe(run.currentStep)
+        } } : {})
+      });
+      try {
+        const result = await app.inject({ method: 'POST', url: `/v1/runs/${seeded.runId}/recover`, headers: authorization,
+          payload: { mode: 'resume' } });
+        expect(result.statusCode).toBe(200);
+        expect(result.json()).toMatchObject({ mode: 'resume', run: { currentStep: failedStep } });
+        await expect.poll(() => observed.mock.calls, { timeout: 7_000 }).toEqual([[
+          { step: failedStep, branch: seeded.branchName, staged: 'staged', unstaged: 'unstaged\n',
+            untracked: 'untracked\n', scratch: 'scratch notes\n' }
+        ]]);
+      } finally { await app.close(); }
+    }, 15_000
+  );
 
   it.each([
     { commitWork: true, mode: undefined, expected: 'resume' },
