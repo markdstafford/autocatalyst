@@ -202,3 +202,28 @@ it('keeps escaped rerun evidence when a review no longer owns the live wait', ()
   expect(screen.queryByText(/CI rerun in progress/u)).toBeNull();
   expect(screen.getByText(log)).toBeTruthy();
 });
+
+it.each(['refresh', 'link'] as const)('renders one durable merge with host time and the prior step (%s)', source => {
+  const previous = { number: 41, url: 'https://github.com/acme/widgets/pull/41' };
+  const merged = { number: 42, url: 'https://github.com/acme/widgets/pull/42' };
+  const run = { ...makeRun({ status: 'done', waitingOn: 'none' }), terminal: true, currentStep: 'done' };
+  const steps = [attempt('implementation.human_review', 0, 1, 2), {
+    ...attempt('done', 1, 2, null),
+    systemActivity: [
+      { kind: 'pull_request_merged' as const, key: 'merge', ...merged,
+        timestamp: at(0), sourceStep: 'implementation.human_review', source,
+        ...(source === 'link' ? { previousPullRequest: previous } : {}) },
+      ...(source === 'link' ? [{ kind: 'pull_request_closed' as const, key: 'close', ...previous, timestamp: at(1) }] : [])
+    ]
+  }];
+  const { container } = render(<RunActivity run={run} activity={activity({ pending: false, value: steps })}
+    sessions={{ status: 'success', value: [] }} active={false} />);
+  expect(screen.getAllByRole('link', { name: 'PR #42' })).toHaveLength(1);
+  expect(screen.getByRole('link', { name: 'PR #42' }).getAttribute('href')).toBe(merged.url);
+  expect(screen.getByText(/observed at Implementation review/)).toBeDefined();
+  expect(container.querySelector(`time[datetime="${at(0)}"]`)).not.toBeNull();
+  if (source === 'link') {
+    expect(screen.getByRole('link', { name: 'Previous PR #41' }).getAttribute('href')).toBe(previous.url);
+    expect(screen.getAllByText(/closed without merging/)).toHaveLength(1);
+  }
+});

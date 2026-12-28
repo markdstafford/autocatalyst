@@ -28,7 +28,7 @@ same call the desktop app would make.
 
 ## The operator actions
 
-The service provides five authenticated operator actions:
+The service provides six authenticated operator actions:
 
 - **Cancel (`cancel`).** End an unfinished run without waiting for a running session. The run
   becomes `canceled` and does not count as a failure. The session can finish and appear in history,
@@ -41,6 +41,10 @@ The service provides five authenticated operator actions:
   This is distinct from recovery, which is available only for failed runs (see `hitl`).
 - **Rename.** Change the topic title shown on every run that shares the topic, including archived
   runs. The linked issue keeps its own title.
+- **Link a merged pull request.** Complete a failed or canceled run whose work was merged in a pull
+  request that the run doesn't track. The pull request must be merged into the project's base branch.
+  It must also close the run's issue or come from the run's branch. The run becomes `done` and keeps
+  its history and failure reason.
 
 Each action passes the policy point that authorizes the acting principal (see Principal on every
 call).
@@ -98,9 +102,9 @@ present on every call alike.
 
 ## Relationships
 
-- `api` — owns the resource surface these actions live in: `cancel`, `archive`, `unarchive`, and
-  `set-step` are action sub-resources, rename uses `PATCH /v1/runs/{id}`, and reads are ordinary REST
-  endpoints.
+- `api` — owns the resource surface these actions live in: `cancel`, `archive`, `unarchive`,
+  `set-step`, and linking a merged pull request are action sub-resources, rename uses
+  `PATCH /v1/runs/{id}`, and reads are ordinary REST endpoints.
 - `orchestrator` — the single authority every operator action routes through, so each preserves the
   single-writer guarantee on run state.
 - `run` — owns the step machine `set-step` validates against and the `canceled` terminal state
@@ -121,7 +125,7 @@ present on every call alike.
 - A `purge` requires a two-step request-then-confirm in the API contract; archive is unconfirmed.
 - An operator action addresses a run by `run.id`; a chat adapter resolves its own thread-to-run
   mapping (cross-cutting #9).
-- The built-in action set is cancel, archive, unarchive, set step, and rename.
+- The built-in action set is cancel, archive, unarchive, set step, rename, and link a merged pull request.
 
 ## Open edges
 

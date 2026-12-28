@@ -21,6 +21,7 @@ import { createControlPlaneStepResultContractRegistry, createDelegatingExecution
 import { createReviewedExecutionDispatcher } from './reviewed-execution-dispatcher.js';
 
 const exec = promisify(execFile);
+const hostMergedAt = '2026-01-01T00:00:00.000Z';
 async function fixture(test: (ctx: Awaited<ReturnType<typeof setup>>) => Promise<void>) {
   const root = await mkdtemp(join(tmpdir(), 'publication-git-'));
   try { await test(await setup(root)); } finally { await rm(root, { recursive: true, force: true }); }
@@ -243,7 +244,7 @@ function spendCiSlot(database: ReturnType<typeof createSqliteDatabase>, prId: st
 }
 
 describe('early draft publication', () => {
-  it.each(['repair and promote', 'docs and promote', 'create refused then resumed', 'create uncertain', 'cancel during create', 'external close', 'bounded target refresh', 'off',
+  it.each(['repair and promote', 'docs and promote', 'create refused then resumed', 'create uncertain', 'cancel during create', 'external close', 'external merge', 'bounded target refresh', 'off',
     'recovery draft decision close', 'recovery draft pending merge',
     'rerun pass', 'rerun repeat', 'rerun refusal', 'rerun timeout', 'rerun timeout unverified before edit',
     'rerun pass with budget', 'rerun repeat with budget', 'rerun refusal with budget', 'rerun workflow unfinished', 'rerun disabled then decided',
@@ -259,6 +260,7 @@ describe('early draft publication', () => {
       const ciRerun = variant.startsWith('rerun ') ? rerunFixture(variant.startsWith('rerun pass') || variant === 'rerun same-head promotion' ? 'pass'
         : variant.startsWith('rerun refusal') ? 'refusal' : variant.startsWith('rerun timeout') ? 'timeout' : 'repeat') : undefined;
       const docsFlow = variant === 'docs and promote' || variant === 'rerun same-head promotion';
+      const externalTerminal = variant === 'external close' || variant === 'external merge';
       let ciLimit = variant === 'rerun disabled then decided' ? 0 : 1;
       const recoveryDraft = variant.startsWith('recovery draft ');
       const draftRepairEdit = vi.fn();
@@ -294,6 +296,7 @@ describe('early draft publication', () => {
       let readStarted: (() => void) | undefined;
       const facts = async () => ({
         provider: 'github', number: 42, url: 'https://github.com/test/repo/pull/42', state: providerState,
+        ...(providerState === 'merged' ? { mergedAt: hostMergedAt } : {}),
         branch, baseBranch: 'main', headRepository: 'test/repo', headSha: reportedHead ?? (await f.gitPort.readSource(f.input))!, draft: providerDraft,
         ...(providerContent ? { content: providerContent } : {})
       });
@@ -355,6 +358,7 @@ describe('early draft publication', () => {
         });
         return new DefaultOrchestrator({
           runs: repos.runs, conversationIngress: new DrizzleConversationIngressRepository(database),
+          ...(externalTerminal ? { autoDispatch: { enabled: false } } : {}),
           ...(docsFlow ? {
             workflowResolver: createPinnedRunWorkflowResolver(repos.runs, true),
             checkDocsReadiness: async () => null,
@@ -465,11 +469,25 @@ describe('early draft publication', () => {
       const marker = () => repos.pullRequests.readPublishedHead({ ...scope, pullRequestId: draft.id });
       expect(draft).toMatchObject({ publicationStage: 'draft', draft: { headSha: a } });
       expect(await marker()).toBeNull();
-      if (variant === 'external close') {
-        providerState = 'closed';
-        await host.detectMerges(scope.tenant);
-        expect((await repos.runs.findById(scope.runId))?.failureReason).toBe('draft_no_longer_open');
-        expect(await repos.pullRequests.findByRun(scope.runId)).toMatchObject({ id: draft.id, state: 'closed', publicationStage: 'draft' });
+      if (externalTerminal) {
+        const source = await repos.runs.findLatestOpenRunStep({ runId: scope.runId, step: 'implementation.integrate' });
+        expect(source).not.toBeNull();
+        providerState = variant === 'external close' ? 'closed' : 'merged';
+        expect(await host.detectMerges(scope.tenant)).toMatchObject({ [providerState]: 1, failed: 0 });
+        const saved = await repos.pullRequests.findByRun(scope.runId);
+        expect(saved).toMatchObject({ id: draft.id, state: providerState, publicationStage: 'draft' });
+        if (providerState === 'closed') {
+          expect(await repos.runs.findById(scope.runId)).toMatchObject({ currentStep: 'implementation.integrate', terminal: false });
+          expect(await repos.runs.findLatestOpenRunStep({ runId: scope.runId, step: 'implementation.integrate' })).toEqual(source);
+          time += 1000;
+          expect(await host.refreshRunPullRequest(scope)).toMatchObject({ kind: 'refreshed', pullRequest: saved });
+        } else {
+          expect(await repos.runs.findById(scope.runId)).toMatchObject({ currentStep: 'done', terminal: true });
+          expect(await repos.runs.findLatestOpenRunStep({ runId: scope.runId, step: 'done' })).toMatchObject({
+            checkpointResult: { kind: 'pull_request_merged', mergedAt: hostMergedAt, sourceStep: source!.step }
+          });
+        }
+        expect([pushes, readyCalls]).toEqual([1, 0]);
         expect(await marker()).toBeNull();
         return;
       }
@@ -502,11 +520,23 @@ describe('early draft publication', () => {
         await host.stopDispatching();
         ciLimit = 0;
         restart();
-        await host.refreshRunPullRequest(scope);
-        expect(await repos.runs.findById(scope.runId)).toMatchObject({ currentStep: 'failed', failureReason: 'draft_no_longer_open' });
-        expect(await repos.pullRequests.findByRun(scope.runId)).toMatchObject({ id: draft.id, state: providerState, publicationStage: 'draft' });
-        expect(await lanes.active(scope.runId)).toBeNull();
-        await expect(host.replyToRun(reply)).rejects.toMatchObject({ details: { code: 'stale_pause' } });
+        const activeBeforeRefresh = await lanes.active(scope.runId);
+        const outcome = await host.refreshRunPullRequest(scope);
+        expect(outcome).toMatchObject({ kind: 'refreshed', pullRequest: { id: draft.id, state: providerState, publicationStage: 'draft' } });
+        if (providerState === 'merged') {
+          expect(outcome).toMatchObject({ run: { currentStep: 'done', terminal: true } });
+          expect(await repos.runs.findLatestOpenRunStep({ runId: scope.runId, step: 'done' })).toMatchObject({
+            checkpointResult: { kind: 'pull_request_merged', mergedAt: hostMergedAt, sourceStep: 'implementation.awaiting_input' }
+          });
+          expect(await lanes.active(scope.runId)).toBeNull();
+          await expect(host.replyToRun(reply)).rejects.toMatchObject({ details: { code: 'stale_pause' } });
+        } else {
+          expect(outcome).toMatchObject({ run: { currentStep: 'implementation.awaiting_input', terminal: false } });
+          expect(await gate()).toBeNull();
+          expect(await repos.runs.findLatestOpenRunStep({ runId: scope.runId, step: 'implementation.awaiting_input' })).toEqual(pause);
+          expect(await lanes.active(scope.runId)).toEqual(activeBeforeRefresh);
+          await expect(host.replyToRun(reply)).rejects.toMatchObject({ details: { code: 'pull_request_not_open' } });
+        }
         expect(await marker()).toBeNull();
         expect(await f.gitPort.readSource(f.input)).toBe(b);
         expect([draftRepairEdit.mock.calls.length, readyCalls]).toEqual([1, 0]);
@@ -1068,6 +1098,7 @@ describe('guarded publication and repair through the run orchestrator', () => {
         }
         return {
           number: 42, provider: 'github', state: merged ? 'merged' as const : 'open' as const, branch,
+          ...(merged ? { mergedAt: hostMergedAt } : {}),
           url: 'https://github.com/test/repo/pull/42', headRepository: 'test/repo', baseBranch: 'main', headSha: providerHead ?? sourceHead
         };
       };
@@ -1567,6 +1598,8 @@ describe('shared repair workflow', () => {
         source: 'failure_block', text: 'AssertionError: fixture failure', truncated: false } as const;
       let prClosed = false;
       let prMerged = false;
+      let releaseConflictEdit!: () => void;
+      const conflictEdit = remoteClose ? new Promise<void>(resolve => { releaseConflictEdit = resolve; }) : undefined;
       let builds = 0;
       let edits = 0;
       let verified = 0;
@@ -1616,6 +1649,7 @@ describe('shared repair workflow', () => {
       }
       const readRemote = () => f.gitPort.readSource(f.input);
       const facts = async () => ({ number: 42, provider: 'github', state: prClosed ? 'closed' as const : prMerged ? 'merged' as const : 'open' as const, branch, url,
+        ...(prMerged ? { mergedAt: hostMergedAt } : {}),
         headRepository: 'test/repo', baseBranch: 'main', headSha: reportedRepairHead ?? (lagging ? published : await readRemote() ?? undefined),
         ...(targetConflict ? { conflictingTargetSha: targetConflict } : {}) });
       const codeHosts = createCodeHostRegistry([{ provider: 'github', create: () => ({
@@ -1785,11 +1819,7 @@ describe('shared repair workflow', () => {
             expect(await readFile(join(f.work, 'shared.txt'), 'utf8')).toContain('<<<<<<<');
             await writeFile(join(f.work, 'shared.txt'), 'both sides');
             if (rejectedConflict && edits === 1) return { workResult: { directive: 'fail', reason: 'structured_result_missing' } };
-            if (remoteClose) {
-              const signal = input.signal!;
-              if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
-              return { workResult: { directive: 'cancelled' } };
-            }
+            if (conflictEdit) await conflictEdit;
           } else {
             if (recoveryCiTimeout && edits === 2) await rm(join(f.work, 'fix.txt'));
             else if (scenario !== 'last candidate no baseline change' && !(inheritedCandidate && input.repair?.lastFailure) &&
@@ -2064,12 +2094,35 @@ describe('shared repair workflow', () => {
           orchestrator = createOrchestrator(0);
           prClosed = scenario === 'recovery CI decision close';
           prMerged = !prClosed;
-          await orchestrator.refreshRunPullRequest(scope);
-          expect(await repos.runs.findById(scope.runId)).toMatchObject(prClosed
-            ? { currentStep: 'failed', failureReason: 'pull_request_closed_without_merge' } : { currentStep: 'done' });
-          expect(await repos.pullRequests.findByRun(scope.runId)).toMatchObject({ state: prClosed ? 'closed' : 'merged' });
-          expect(await lanes.active(scope.runId)).toBeNull();
-          await expect(orchestrator.replyToRun(reply)).rejects.toMatchObject({ details: { code: 'stale_pause' } });
+          const outcome = await orchestrator.refreshRunPullRequest(scope);
+          expect(outcome).toMatchObject({ kind: 'refreshed',
+            run: { currentStep: prClosed ? 'implementation.awaiting_input' : 'done', terminal: !prClosed },
+            pullRequest: { state: prClosed ? 'closed' : 'merged' }
+          });
+          if (prClosed) {
+            expect(await repos.runs.findLatestOpenRunStep({ runId: scope.runId, step: 'implementation.awaiting_input' })).toEqual(pause);
+            expect(await lanes.active(scope.runId)).toEqual(attempt);
+          } else {
+            expect(await repos.runs.findLatestOpenRunStep({ runId: scope.runId, step: 'done' })).toMatchObject({
+              checkpointResult: { kind: 'pull_request_merged', mergedAt: hostMergedAt, sourceStep: 'implementation.awaiting_input' }
+            });
+            expect(await lanes.active(scope.runId)).toBeNull();
+          }
+          await expect(orchestrator.replyToRun(reply)).rejects.toMatchObject({
+            details: { code: prClosed ? 'pull_request_not_open' : 'stale_pause' }
+          });
+          if (prClosed) {
+            const closed = (await repos.pullRequests.findByRun(scope.runId))!;
+            prClosed = false;
+            prMerged = true;
+            expect(await orchestrator.refreshRunPullRequest(scope)).toMatchObject({
+              kind: 'refreshed', run: { currentStep: 'done' }, pullRequest: { state: 'merged' }
+            });
+            expect(await repos.runs.findLatestOpenRunStep({ runId: scope.runId, step: 'done' })).toMatchObject({
+              checkpointResult: { mergedAt: hostMergedAt, closedPullRequest: { number: closed.number, url: closed.url, timestamp: closed.updatedAt } }
+            });
+            expect(await lanes.active(scope.runId)).toBeNull();
+          }
           expect(repairAccounting(database)).toEqual({ decisions: [repairQueued], lanes: 1, attempts: 1 });
           expect([verified, pushes]).toEqual([0, 0]);
           return;
@@ -2211,7 +2264,7 @@ describe('shared repair workflow', () => {
           await orchestrator.stopDispatching();
           orchestrator = createOrchestrator(1, 2, otherDatabase ? new DrizzleRepairLaneRepository(otherDatabase) : lanes);
           await orchestrator.restoreRepairs();
-          await orchestrator.refreshRunPullRequest(scope);
+          const outcome = await orchestrator.refreshRunPullRequest(scope);
           if (scenario === 'recovery CI unresolved') {
             const decision = await waitPause('ci_recheck_unresolved', pause.id);
             expect(readRepairRecovery(decision)?.basis).toMatchObject({ kind: 'ci', candidateSha: head });
@@ -2219,7 +2272,18 @@ describe('shared repair workflow', () => {
             expect(verified).toBe(0);
             expect(pushes).toBe(0);
             await guideFromCi(decision);
-          } else expect((await repos.runs.findById(scope.runId))?.currentStep).toBe(prClosed ? 'failed' : prMerged ? 'done' : 'pr.human_review');
+          } else {
+            expect(outcome).toMatchObject({ kind: 'refreshed',
+              run: { currentStep: prClosed ? 'implementation.awaiting_input' : prMerged ? 'done' : 'pr.human_review' },
+              pullRequest: { state: prClosed ? 'closed' : prMerged ? 'merged' : 'open' }
+            });
+            if (prClosed) {
+              expect(await repos.runs.findLatestOpenRunStep({ runId: scope.runId, step: 'implementation.awaiting_input' })).toMatchObject({
+                id: accepted.runStep.id, checkpointResult: accepted.runStep.checkpointResult
+              });
+              expect(await lanes.active(scope.runId)).toMatchObject({ stepId: accepted.runStep.id, state: 'awaiting_human' });
+            }
+          }
           if (recoveryRerun) {
             observedFailures = true; // The same-head review gate cannot request another rerun.
             await orchestrator.detectMerges(scope.tenant, true);
@@ -2772,16 +2836,23 @@ describe('shared repair workflow', () => {
         return;
       }
       if (remoteClose) {
-        await vi.waitFor(() => expect(edits).toBe(1), { timeout: 7500 });
-        prClosed = true;
-        await orchestrator.detectMerges(scope.tenant,true);
+        try {
+          await vi.waitFor(() => expect(edits).toBe(1), { timeout: 7500 });
+          const active = await lanes.active(scope.runId);
+          prClosed = true;
+          expect((await orchestrator.detectMerges(scope.tenant, true)).closed).toBe(0);
+          expect(await orchestrator.refreshRunPullRequest(scope)).toEqual({ kind: 'conflict', reason: 'run_busy' });
+          expect(await lanes.active(scope.runId)).toEqual(active);
+          expect(await repos.pullRequests.findByRun(scope.runId)).toMatchObject({ state: 'open' });
+        } finally { releaseConflictEdit(); }
+        // The in-work publication guard, not reconciliation, refuses the close before a push.
         await vi.waitFor(async () => {
           expect(await repos.runs.findById(scope.runId)).toMatchObject({
             currentStep: 'failed', failureReason: 'pull_request_closed_without_merge'
           });
           expect(await lanes.held(scope.runId)).toBe(false);
         }, { timeout: 7500 });
-        expect(await f.gitPort.readCandidate(f.input)).toBe(head);
+        expect(await readRemote()).toBe(head);
         expect(await repos.pullRequests.findByRun(scope.runId)).toMatchObject({ state: 'closed' });
         expect((await repos.runSteps.listByRun(scope.runId)).filter(step => step.step === 'pr.human_review')).toHaveLength(1);
         expect(sql.prepare('SELECT state FROM repair_attempts').pluck().all()).toEqual(['superseded']);

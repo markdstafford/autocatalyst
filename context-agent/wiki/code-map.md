@@ -7,10 +7,37 @@
 - Runtime Micromanager source, pin, synchronization, fidelity checks and E2E handoff: [micromanager-runtime.md](micromanager-runtime.md).
 - Web client design system (tokens, shell dimensions, alignment rules, component rules): [design-system.md](design-system.md).
 
-Last updated: 2026-12-19 (Satisfied review notes, #275).
+Last updated: 2026-12-28 (Complete runs on PR merge, #232).
 
 > How agents navigate the codebase. Keep this current: whenever you add, move, or significantly
 > change a module, update the relevant section in the same change.
+
+## Pull request terminal outcomes (#232)
+
+- Core `pr-lifecycle.ts` reads host evidence outside the tenant/run mutation lock. Batch
+  `listOpen` includes legacy merged rows on unfinished, failed, and canceled runs; legacy rows
+  must be re-read for the actual merge time. A `done`/merged pair replays without provider I/O.
+- `DefaultOrchestrator` checks dispatch reservations, queue jobs, documentation, repair, and
+  workspace custody before committing a terminal observation. Existing idle repair-specific merge
+  transitions keep their binding checks. Draft recovery can retire its parked repair in the shared
+  transaction. The checks cannot detect a detached writer for which no custody was recorded.
+- `DrizzleRunRepository.completePullRequest` uses one immediate transaction for PR ownership,
+  binding and occurrence checks, PR state, and the `done` occurrence. It leaves feedback, failure
+  history, archive state, and the filesystem alone. Ordinary creation and exact/draft attachment
+  also check tenant-scoped canonical ownership. `pr-system-activity.ts` projects only the
+  destination merge checkpoint, not its compatibility copy on the PR review occurrence.
+- `POST /v1/runs/{id}/pull-request/link` / SDK `linkRunPullRequest` uses the same commit after
+  validating the authorized repository, base, and GitHub issue or stored local branch evidence.
+  Provider merge time is distinct from local observation time.
+- `publication-git.spec.ts` exercises draft, recovery, and CI rerun terminal observations against
+  Git and SQLite. The off-gate draft cases disable automatic dispatch to keep the source idle.
+  An off-gate close leaves parked repairs in place. If refresh later observes a merge,
+  `repair-lane-repository.ts` and `pr-ci-repair-repository.ts` can settle the repair from the exact
+  recorded non-open PR snapshot. Lane moves also check the pinned publication. The `done`
+  checkpoint retains the former close. `pr-lifecycle.integration.spec.ts` covers both parked repair
+  paths against migrated SQLite. Targeted refresh can also settle a pending check in an existing
+  recovery lane, but cannot request a rerun or admit repair. `pull-request-repository.spec.ts`
+  covers batch selection of legacy merged rows that still need completion.
 
 ## Satisfied review notes (#275)
 

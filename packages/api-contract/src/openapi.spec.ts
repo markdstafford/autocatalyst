@@ -10,6 +10,24 @@ import {
 } from './index.js';
 
 describe('OpenAPI generation', () => {
+  it('documents merged pull request linking with strict input and typed refusals', () => {
+    const document = generateOpenApiDocument();
+    expect(document.paths['/v1/runs/{id}/pull-request/link']?.post).toMatchObject({
+      security: [{ bearerAuth: [] }],
+      requestBody: { required: true, content: { 'application/json': {
+        schema: { $ref: '#/components/schemas/LinkRunPullRequestRequest' }
+      } } },
+      responses: {
+        '200': { description: 'Merged pull request and completed run.' },
+        '409': { content: { 'application/json': { schema: { $ref: '#/components/schemas/LinkRunPullRequestConflict' } } } },
+        '502': { description: expect.any(String) }
+      }
+    });
+    expect(document.components?.schemas?.['LinkRunPullRequestRequest']).toMatchObject({
+      required: ['url'], additionalProperties: false, properties: { url: { type: 'string' } }
+    });
+  });
+
   it('documents native concurrency and exact attempt log selection', () => {
     const document = generateOpenApiDocument();
     const components = document['components'] as { schemas?: Record<string, unknown> } | undefined;

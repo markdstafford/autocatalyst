@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { githubPullRequestUrlPattern } from './pull-request.js';
 import { verificationActivitySchema } from './verification-activity.js';
 
 const sha = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u);
@@ -91,8 +92,24 @@ export const repairCiRerunActivitySchema = z.object({
     (!['waiting_for_workflow', 'waiting_for_start', 'running'].includes(entry.state) || !!entry.deadlineAt);
 });
 
+const prActivityIdentity = {
+  number: z.number().int().positive(),
+  url: z.string().regex(githubPullRequestUrlPattern)
+};
+export const pullRequestMergedActivitySchema = z.object({
+  ...metadata, ...prActivityIdentity, timestamp: z.string().datetime({ offset: true }),
+  kind: z.literal('pull_request_merged'), sourceStep: label,
+  source: z.enum(['reconcile', 'refresh', 'link']),
+  previousPullRequest: z.object(prActivityIdentity).strict().optional()
+}).strict();
+export const pullRequestClosedActivitySchema = z.object({
+  ...metadata, ...prActivityIdentity, kind: z.literal('pull_request_closed')
+}).strict();
+
 export const runSystemActivitySchema = z.union([
   docsActivitySchema,
+  pullRequestMergedActivitySchema,
+  pullRequestClosedActivitySchema,
   repairCiRerunActivitySchema,
   z.object({ ...metadata, kind: z.literal('repair_observation_health'),
     status: z.enum(['unavailable','external_head']) }).strict(),

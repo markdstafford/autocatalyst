@@ -36,6 +36,7 @@ export type PolicyResourceDescriptor =
   | { readonly kind: 'pull_request_reconciliation'; readonly path: '/v1/pull-requests/reconcile' }
   | { readonly kind: 'run_pull_request'; readonly id: string; readonly path: '/v1/runs/:id/pull-request' }
   | { readonly kind: 'run_pull_request_refresh'; readonly id: string; readonly path: '/v1/runs/:id/pull-request/refresh' }
+  | { readonly kind: 'run_pull_request_link'; readonly id: string; readonly path: '/v1/runs/:id/pull-request/link' }
   | { readonly kind: 'run_sessions'; readonly id: string; readonly path: '/v1/runs/:id/sessions' };
 
 export const runOperatorPolicy = {
@@ -89,6 +90,7 @@ export type PolicyAction =
   | 'pull_request.reconcile'
   | 'run_pull_request.read'
   | 'run_pull_request.refresh'
+  | 'run_pull_request.link'
   | 'run_sessions.list';
 
 export interface PolicyDecisionInput {

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFile } from 'node:child_process';
@@ -11,7 +11,9 @@ import {
   DefaultOrchestrator,
   InMemoryRunEventBus,
   RunDispatchQueue,
+  applyRunDirective,
   createCodeHostRegistry,
+  createPrActivityReader,
   defaultReviewerWorkspacePolicy,
   hardcodedDevelopmentPrincipal,
   permissivePolicyDecisionPoint,
@@ -25,7 +27,7 @@ import {
   type SpecFreezeDependencies,
   type WorkspaceFileSystemPort
 } from '@autocatalyst/core';
-import type { ConvergenceCheckpoint, NonModelPrincipal, Principal, PullRequest } from '@autocatalyst/api-contract';
+import type { ConvergenceCheckpoint, NonModelPrincipal, Principal, PullRequest, RunStep } from '@autocatalyst/api-contract';
 import {
   pullRequestReconciliationPath,
   reconcilePullRequestsSuccessStatusCode,
@@ -35,6 +37,8 @@ import {
   DrizzleConversationIngressRepository,
   DrizzleConfigurationRecordRepository,
   DrizzleProbeResourceRepository,
+  DrizzleRepairLaneRepository,
+  DrizzleRepairRepository,
   SqliteSecretStore,
   asInternalSqliteDatabase,
   createDrizzleDomainRepositories,
@@ -1521,8 +1525,125 @@ describe('PR lifecycle integration: closed-without-merge containment', () => {
   }, 20000);
 });
 
+describe('PR refresh with a parked repair', () => {
+  it.each(['repair lane', 'legacy CI attempt'] as const)('completes a merge after a recorded close: %s', async kind => {
+    const database = createSqliteDatabase({ path: ':memory:' });
+    try {
+      await migrateSqliteDatabase(database);
+      const repos = createDrizzleDomainRepositories(database);
+      const ingress = new DrizzleConversationIngressRepository(database);
+      const lanes = new DrizzleRepairLaneRepository(database);
+      const legacy = new DrizzleRepairRepository(database);
+      const tenant = owner.tenantId;
+      const branch = 'feature/parked-repair';
+      const headSha = 'a'.repeat(40);
+      const startedAt = '2026-06-15T00:00:00.000Z';
+      const closedAt = '2026-06-16T01:00:00.000Z';
+      const mergedAt = '2026-06-17T02:00:00.000Z';
+      const observedAt = '2026-06-17T03:00:00.000Z';
+      let time = startedAt;
+      const clock = () => time;
+      const project = await repos.projects.create({
+        owner, tenant, displayName: 'Parked repair', repoUrl: `https://github.com/${REPO_SLUG}`,
+        hostRepository: { provider: 'github', owner: REPO_OWNER, name: REPO_NAME },
+        workspaceRootOverride: null, issueTrackerSetting: null, credentialRefs: [],
+        codeHostSetting: { provider: 'github', credentialRef: { id: 'host-secret', purpose: 'code_host' } }
+      });
+      const { run } = await ingress.createConversationTopicMessageAndRun({
+        conversation: { projectId: project.id, owner, tenant, identity: 'parked repair', activeTopicId: null },
+        topic: { owner, tenant, title: 'Parked repair', kind: 'main' },
+        message: { owner, tenant, author: owner, direction: 'inbound', body: 'Parked repair' },
+        run: { owner, tenant, workKind: 'chore', currentStep: 'pr.open', terminal: false },
+        runStep: { phase: 'pr', step: 'pr.open', role: 'none', startedAt, endedAt: null, durationMs: null }
+      });
+      const scope = { runId: run.id, tenant };
+      await repos.runWorkspaceMetadata.upsert({ runId: run.id, workspaceHandle: branch, workspaceRepoRoot: '/unused', createdAt: startedAt });
+      const pr = await repos.pullRequests.create({ ...scope, owner, provider: 'github', number: PR_NUMBER, url: PR_URL, branch, state: 'open' });
+      const gate = await applyRunDirective({ runs: repos.runs, runId: run.id, directive: 'advance', clock,
+        publicationProvenance: { pullRequestId: pr.id, headSha } });
+
+      let state: PullRequest['state'] = 'merged';
+      const unused = async (): Promise<never> => { throw new Error('Unexpected repair work or host write'); };
+      const orchestrator = new DefaultOrchestrator({
+        runs: repos.runs, runSteps: repos.runSteps, conversationIngress: ingress, clock,
+        events: new InMemoryRunEventBus(), dispatchQueue: new RunDispatchQueue({ maxConcurrent: 1 }),
+        autoDispatch: { enabled: false },
+        pullRequestOpenDependencies: {
+          projects: repos.projects, topics: repos.topics, conversations: repos.conversations, pullRequests: repos.pullRequests,
+          resolveCredential: async () => ({ token: TEST_TOKEN }),
+          codeHosts: createCodeHostRegistry([{ provider: 'github', create: () => ({
+            create: unused, findByBranch: unused,
+            read: async () => ({ provider: 'github', number: PR_NUMBER, url: PR_URL, state, branch,
+              ...(state === 'merged' ? { mergedAt } : {}) })
+          }) }]),
+          repairLane: { store: lanes, engine: { run: unused }, cap: 2, ciLimit: 2 },
+          repair: { repository: legacy, limit: 2, legacyAdmission: false }
+        }
+      });
+      const refresh = () => orchestrator.refreshRunPullRequest(scope);
+      const readActivity = createPrActivityReader({ repairs: legacy, laneActivity: lanes.activity.bind(lanes),
+        pullRequests: repos.pullRequests, coverage: async () => 'ticker_disabled' });
+      let parked: RunStep;
+      if (kind === 'repair lane') {
+        const admitted = await lanes.admit({ run: gate.run, origin: gate.runStep, observedPr: pr, now: time, cap: 2,
+          returnStep: 'pr.finalize', evidence: { pr: { id: pr.id, repository: REPO_SLUG, base: 'main', branch, headSha },
+            cause: { kind: 'pr_conflict', targetSha: 'b'.repeat(40) } } });
+        expect(admitted?.code).toBe('repair_queued');
+        const claimed = await lanes.claim((await lanes.active(run.id))!, 'worker', time);
+        expect(claimed?.state).toBe('claimed');
+        expect(await refresh()).toEqual({ kind: 'conflict', reason: 'run_busy' });
+        parked = (await lanes.move({ attempt: claimed!, state: 'awaiting_human', position: 'human_review',
+          nextStep: 'implementation.human_review', now: time }))!.runStep;
+      } else {
+        const admitted = await legacy.admit({ run: gate.run, pr, gateId: gate.runStep.id, headSha, baseRef: 'main', repository: REPO_SLUG,
+          failures: [{ kind: 'check_run', id: '1', name: 'Tests', conclusion: 'failure' }], limit: 2, now: time, deadlineMs: Infinity });
+        expect(admitted?.decision.state).toBe('queued');
+        const running = await legacy.move({ from: admitted!.decision, state: 'running', now: time, ownerEpoch: 'worker' });
+        expect(running?.decision.state).toBe('running');
+        expect(await refresh()).toEqual({ kind: 'conflict', reason: 'run_busy' });
+        parked = (await legacy.move({ from: running!.decision, state: 'awaiting_human', now: time,
+          nextStep: 'implementation.awaiting_input', candidateSha: headSha }))!.transition!.runStep;
+      }
+
+      state = 'closed';
+      time = closedAt;
+      expect(await refresh()).toMatchObject({ kind: 'refreshed', run: { currentStep: parked.step },
+        pullRequest: { id: pr.id, state: 'closed', updatedAt: closedAt } });
+      if (kind === 'repair lane') expect(await lanes.active(run.id)).toMatchObject({ state: 'awaiting_human', stepId: parked.id });
+      else expect(await legacy.listByRun(run.id, tenant)).toMatchObject([{ state: 'awaiting_human', currentStepId: parked.id }]);
+
+      state = 'merged';
+      time = observedAt;
+      const merged = await refresh();
+      expect(merged).toMatchObject({ kind: 'refreshed', run: { currentStep: 'done', terminal: true },
+        pullRequest: { id: pr.id, state: 'merged', updatedAt: observedAt } });
+      expect(await refresh()).toEqual(merged);
+      expect(await lanes.active(run.id)).toBeNull();
+      if (kind === 'legacy CI attempt') expect(await legacy.listByRun(run.id, tenant))
+        .toMatchObject([{ state: 'superseded', currentStepId: null }]);
+      const history = await repos.runSteps.listByRun(run.id);
+      expect(history.find(step => step.id === parked.id)?.endedAt).toBe(observedAt);
+      expect(history.filter(step => step.step === 'done')).toMatchObject([{ checkpointResult: {
+        kind: 'pull_request_merged', sourceStepId: parked.id, mergedAt, observedAt,
+        closedPullRequest: { number: PR_NUMBER, url: PR_URL, timestamp: closedAt }
+      } }]);
+      const activity = (await readActivity((await repos.runs.findById(run.id))!, history)).flatMap(step => step.systemActivity ?? []);
+      expect(activity.filter(entry => entry.kind === 'pull_request_closed'))
+        .toMatchObject([{ number: PR_NUMBER, url: PR_URL, timestamp: closedAt }]);
+      expect(activity.filter(entry => entry.kind === 'pull_request_merged'))
+        .toMatchObject([{ number: PR_NUMBER, url: PR_URL, timestamp: mergedAt, sourceStep: parked.step, source: 'refresh' }]);
+    } finally {
+      database.close();
+    }
+  });
+});
+
 describe('PR refresh through createControlPlaneServer', () => {
-  const at = '2026-06-17T00:00:00.000Z';
+  const at = '2026-06-16T00:00:00.000Z';
+  const mergedAt = '2026-06-17T00:00:00.000Z';
+  const trackedIssue = { number: 19, title: 'Tracked', state: 'open' as const, body: '', labels: [],
+    url: `https://github.com/${REPO_SLUG}/issues/19` };
+  const urlFor = (number: number) => `https://github.com/${REPO_SLUG}/pull/${number}`;
 
   async function withRefreshServer(test: (fixtures: {
     app: FastifyInstance;
@@ -1530,11 +1651,15 @@ describe('PR refresh through createControlPlaneServer', () => {
     fakeGh: FakeGhHandle;
     projectId: string;
     refresh(runId: string): Promise<LightMyRequestResponse>;
-    seedRun(label: string, step?: string, state?: PullRequest['state']): Promise<string>;
+    seedRun(label: string, step?: string, state?: PullRequest['state'] | null, archived?: boolean): Promise<string>;
+    link(runId: string, url?: string): Promise<LightMyRequestResponse>;
+    setFacts(number: number, facts: Record<string, unknown>): void;
+    beforeNextHostRead(work: () => Promise<void>): void;
+    repos: ReturnType<typeof createDrizzleDomainRepositories>;
     setPrincipal(principal: Principal): void;
     rejectHostRead(code: GhExecError['code']): void;
     failPrWrite(): void;
-  }) => Promise<void>) {
+  }) => Promise<void>, guarded = false) {
     const dir = await mkdtemp(join(tmpdir(), 'ac-pr-refresh-'));
     const databasePath = join(dir, 'refresh.sqlite');
     const database = createSqliteDatabase({ path: databasePath });
@@ -1557,44 +1682,71 @@ describe('PR refresh through createControlPlaneServer', () => {
       const fakeGh = makeFakeGh({ branch });
       const ingress = new DrizzleConversationIngressRepository(database);
 
-      async function seedRun(label: string, step = 'pr.human_review', state: PullRequest['state'] = 'open') {
+      let nextPr = PR_NUMBER;
+      const prFacts = new Map<number, Record<string, unknown>>();
+      async function seedRun(label: string, step = 'pr.human_review', state: PullRequest['state'] | null = 'open', archived = false) {
         const { run } = await ingress.createConversationTopicMessageAndRun({
           conversation: { projectId: project.id, owner, tenant: owner.tenantId, identity: label, activeTopicId: null },
           topic: { owner, tenant: owner.tenantId, title: label, kind: 'main' },
           message: { owner, tenant: owner.tenantId, author: owner, direction: 'inbound', body: label },
-          run: { owner, tenant: owner.tenantId, workKind: 'feature', currentStep: step, terminal: false },
-          runStep: { phase: 'pr', step, role: 'none', startedAt: at, endedAt: null, durationMs: null }
+          run: { owner, tenant: owner.tenantId, workKind: 'feature', currentStep: step,
+            terminal: ['failed', 'canceled', 'done'].includes(step), trackedIssue },
+          runStep: { phase: step.startsWith('implementation.') ? 'implementation' : step.startsWith('pr.') ? 'pr' : null, step, role: 'none', startedAt: at, endedAt: null, durationMs: null }
         });
-        await repos.pullRequests.create({
-          runId: run.id, owner, tenant: owner.tenantId, provider: 'github', number: PR_NUMBER, url: PR_URL, state: 'open', branch
-        });
-        if (state !== 'open') {
-          await repos.pullRequests.updateState({ runId: run.id, tenant: owner.tenantId, state, updatedAt: at, expectedState: 'open' });
+        if (step === 'failed') asInternalSqliteDatabase(database).client.prepare('UPDATE runs SET failure_reason=? WHERE id=?')
+          .run('runner_failed', run.id);
+        if (archived) await repos.runs.setArchived(run.id, owner.tenantId, at);
+        await repos.runWorkspaceMetadata.upsert({ runId: run.id, workspaceHandle: branch,
+          workspaceRepoRoot: dir, provisionedBaseRef: 'main', createdAt: at });
+        if (state !== null) {
+          const number = nextPr++;
+          await repos.pullRequests.create({ runId: run.id, owner, tenant: owner.tenantId, provider: 'github',
+            number, url: urlFor(number), state: 'open', branch });
+          if (state !== 'open') {
+            await repos.pullRequests.updateState({ runId: run.id, tenant: owner.tenantId, state, updatedAt: at, expectedState: 'open' });
+          }
         }
         return run.id;
       }
 
       let principal: Principal = owner;
       let readError: GhExecError['code'] | undefined;
+      let beforeRead: (() => Promise<void>) | undefined;
       let service: ControlPlaneService | undefined;
       const bearerToken = 'targeted-refresh-token';
       const server = await createControlPlaneServer({
         databasePath, masterSecret, bearerToken,
         resolvePrincipal: () => principal,
         autoDispatch: { enabled: false },
+        ...(guarded ? { workspaceRoots: { reposRoot: dir, workspacesRoot: dir } } : {}),
         pullRequestReconciliationTicker: { enabled: false, tenant: owner.tenantId, intervalMs: 50 },
         onControlPlaneReady: (ready) => { service = ready; },
         codeHost: {
           executeGh: async (input) => {
             if (readError !== undefined) throw new GhExecError(readError, 'SECRET_SENTINEL provider credential ' + TEST_TOKEN);
-            return fakeGh.executeGh(input);
+            const result = await fakeGh.executeGh(input);
+            if (input.args[0] !== 'pr' || input.args[1] !== 'view') return result;
+            const number = Number(input.args[2]);
+            const facts = prFacts.get(number);
+            if (facts?.['unreadable']) throw new GhExecError('gh_resource_not_found', 'SECRET_SENTINEL');
+            const work = beforeRead;
+            beforeRead = undefined;
+            await work?.();
+            return { ...result, stdout: JSON.stringify({ ...JSON.parse(result.stdout), number, url: urlFor(number),
+              baseRefName: 'main', headRepository: { name: REPO_NAME }, headRepositoryOwner: { login: REPO_OWNER }, ...facts }) };
           }
         }
       });
       app = server;
       if (service === undefined) throw new Error('Control plane not ready');
       await test({
-        app: server, service, fakeGh, projectId: project.id,
+        app: server, service, fakeGh, projectId: project.id, repos,
+        setFacts: (number, facts) => { prFacts.set(number, facts); },
+        beforeNextHostRead: (work) => { beforeRead = work; },
+        link: (runId, url = PR_URL) => server.inject({
+          method: 'POST', url: `/v1/runs/${runId}/pull-request/link`,
+          headers: { authorization: `Bearer ${bearerToken}`, 'content-type': 'application/json' }, payload: { url }
+        }),
         refresh: (runId) => server.inject({
           method: 'POST', url: `/v1/runs/${runId}/pull-request/refresh`,
           headers: { authorization: `Bearer ${bearerToken}`, 'content-type': 'application/json' }, payload: '{}'
@@ -1604,7 +1756,7 @@ describe('PR refresh through createControlPlaneServer', () => {
         rejectHostRead: (code) => { readError = code; },
         failPrWrite: () => {
           asInternalSqliteDatabase(database).client.exec(
-            "CREATE TRIGGER fail_pr_write BEFORE UPDATE ON pull_requests " +
+            "CREATE TRIGGER fail_done_write BEFORE INSERT ON run_steps WHEN NEW.step = 'done' " +
             "BEGIN SELECT RAISE(ABORT, 'SECRET_SENTINEL local write fault'); END;"
           );
         }
@@ -1660,63 +1812,46 @@ describe('PR refresh through createControlPlaneServer', () => {
     });
   }, 15000);
 
-  it('masks foreign runs and distinguishes ineligibility, closure, and provider auth failure', async () => {
-    await withRefreshServer(async ({ service, fakeGh, refresh, seedRun, setPrincipal, rejectHostRead }) => {
-      const offGate = await seedRun('off-gate', 'pr.finalize');
-      const mismatch = await seedRun('mismatch', 'pr.finalize', 'merged');
+  it('masks foreign runs and records an unmerged close once, only failing at PR review', async () => {
+    await withRefreshServer(async ({ service, fakeGh, refresh, seedRun, setPrincipal, rejectHostRead, repos }) => {
+      const offGate = await seedRun('off-gate', 'implementation.human_review');
       const closeRun = await seedRun('close');
       const authRun = await seedRun('auth');
-      const offGateResult = await refresh(offGate);
-      expect(offGateResult.statusCode).toBe(409);
-      expect(offGateResult.json()).toEqual({
-        error: { code: 'conflict', message: 'Run is not waiting at the pull request gate.' }
-      });
-      const incompatible = await refresh(mismatch);
-      expect(incompatible.statusCode).toBe(409);
-      expect(incompatible.json()).toEqual({
-        error: { code: 'conflict', message: 'The stored pull request outcome does not match the run state.' }
-      });
-      const absent = await refresh('missing');
-      expect(absent.statusCode).toBe(404);
+      expect((await refresh('missing')).statusCode).toBe(404);
       setPrincipal({ ...owner, tenantId: 'other_tenant' });
-      const foreign = await refresh(closeRun);
-      expect(foreign.statusCode).toBe(404);
-      expect(foreign.json().error.code).toBe('not_found');
-      // Direct service callers cannot bypass the protected action's model denial.
+      expect((await refresh(closeRun)).statusCode).toBe(404);
       await expect(service.refreshRunPullRequest({
-        principal: { kind: 'model', id: 'model_refresh', tenantId: owner.tenantId },
-        runId: closeRun
+        principal: { kind: 'model', id: 'model_refresh', tenantId: owner.tenantId }, runId: closeRun
       })).rejects.toMatchObject({ code: 'forbidden' });
       expect(fakeGh.calls).toHaveLength(0);
       setPrincipal(owner);
-
       fakeGh.setClosed();
-      const closed = await refresh(closeRun);
-      expect(closed.statusCode).toBe(200);
-      expect(closed.json()).toMatchObject({
-        pullRequest: { state: 'closed' },
-        run: { currentStep: 'failed', status: 'failed', failureReason: 'pull_request_closed_without_merge' }
-      });
-      expect(await transitions(service, closeRun)).toHaveLength(1);
-
+      for (const [runId, step] of [[offGate, 'implementation.human_review'], [closeRun, 'failed']] as const) {
+        const result = await refresh(runId);
+        expect(result.statusCode).toBe(200);
+        expect(result.json()).toMatchObject({ pullRequest: { state: 'closed' }, run: { currentStep: step } });
+        if (step === 'failed') expect(result.json().run.failureReason).toBe('pull_request_closed_without_merge');
+        const recorded = await repos.pullRequests.findByRun(runId);
+        expect((await refresh(runId)).json()).toEqual(result.json());
+        expect(await repos.pullRequests.findByRun(runId)).toEqual(recorded);
+        const { steps } = await service.listRunSteps({ principal: owner, tenant: owner.tenantId, runId });
+        expect(steps.flatMap(step => step.systemActivity ?? []).filter(entry => entry.kind === 'pull_request_closed'))
+          .toMatchObject([{ number: recorded?.number, timestamp: recorded?.updatedAt }]);
+        expect(await transitions(service, runId)).toHaveLength(step === 'failed' ? 1 : 0);
+      }
       rejectHostRead('gh_auth_failed');
-      const scope = { principal: owner, tenant: owner.tenantId, runId: authRun };
-      const before = { ...await service.getRun(scope), ...await service.getRunPullRequest(scope) };
-      const unauthorized = await refresh(authRun);
-      expect(unauthorized.statusCode).toBe(502);
-      expect(unauthorized.json()).toEqual({
-        error: { code: 'pull_request_check_failed', message: 'Could not check the pull request.', details: { reason: 'authentication_failed' } }
-      });
-      expect({ ...await service.getRun(scope), ...await service.getRunPullRequest(scope) }).toEqual(before);
-      expect(await transitions(service, authRun)).toHaveLength(0);
+      const response = await refresh(authRun);
+      expect(response.statusCode).toBe(502);
+      expect(response.json()).toMatchObject({ error: { code: 'pull_request_check_failed', details: { reason: 'authentication_failed' } } });
     });
-  }, 15000);
+  });
 
   it('does not report a SQLite write fault as a failed host check or as a successful merge', async () => {
     await withRefreshServer(async ({ service, fakeGh, refresh, seedRun, failPrWrite }) => {
       const runId = await seedRun('write-fault');
       const scope = { principal: owner, tenant: owner.tenantId, runId };
       const before = { ...await service.getRun(scope), ...await service.getRunPullRequest(scope) };
+      const stepsBefore = await service.listRunSteps(scope);
       failPrWrite();
       fakeGh.setMerged();
 
@@ -1727,25 +1862,242 @@ describe('PR refresh through createControlPlaneServer', () => {
       });
       expect(fakeGh.calls.filter((call) => call.args[1] === 'view')).toHaveLength(1);
       expect({ ...await service.getRun(scope), ...await service.getRunPullRequest(scope) }).toEqual(before);
+      expect(await service.listRunSteps(scope)).toEqual(stepsBefore);
       expect(await transitions(service, runId)).toHaveLength(0);
     });
   }, 15000);
 
-  it('repairs a stored merge and replays it without reading GitHub or touching the PR', async () => {
-    await withRefreshServer(async ({ service, fakeGh, refresh, rejectHostRead, seedRun }) => {
-      const runId = await seedRun('repair', 'pr.human_review', 'merged');
-      rejectHostRead('gh_timeout');
-      const before = await service.getRunPullRequest({ principal: owner, tenant: owner.tenantId, runId });
+  it('rechecks legacy merged rows and completes from the prior step without approving feedback', async () => {
+    await withRefreshServer(async ({ service, fakeGh, refresh, seedRun, repos }) => {
+      const runId = await seedRun('repair', 'implementation.human_review', 'merged');
+      const scope = { principal: owner, tenant: owner.tenantId, runId };
+      const feedback = await repos.feedback.create({
+        runId, owner, tenant: owner.tenantId, target: 'implementation', status: 'open', title: 'Still open', body: 'Do not dispose',
+        thread: [{ id: 'comment', author: owner, body: 'Do not dispose', createdAt: at }]
+      });
+      expect((await refresh(runId)).statusCode).toBe(502);
+      fakeGh.setMerged();
       const result = await refresh(runId);
       expect(result.statusCode).toBe(200);
-      expect(result.json()).toMatchObject({ ...before, run: { currentStep: 'done', status: 'done' } });
+      expect(result.json()).toMatchObject({ run: { currentStep: 'done', status: 'done' }, pullRequest: { state: 'merged' } });
       expect((await refresh(runId)).json()).toEqual(result.json());
-      expect(fakeGh.calls).toHaveLength(0);
+      expect(fakeGh.calls).toHaveLength(2);
       expect(await transitions(service, runId)).toHaveLength(1);
-      const { steps } = await service.listRunSteps({ principal: owner, tenant: owner.tenantId, runId });
-      expect(steps.find((step) => step.step === 'pr.human_review')?.checkpointResult).toEqual({
-        kind: 'pull_request_merged', provider: 'github', number: PR_NUMBER, url: PR_URL, mergedAt: at
+      expect(await repos.feedback.findById(feedback.id)).toEqual(feedback);
+      const { steps } = await service.listRunSteps(scope);
+      expect(steps).toHaveLength(2);
+      expect(steps.find(step => step.step === 'implementation.human_review')).toMatchObject({
+        endedAt: result.json().pullRequest.updatedAt, durationMs: expect.any(Number), checkpointResult: null
+      });
+      const done = steps.find(step => step.step === 'done');
+      expect(done?.checkpointResult).toMatchObject({ kind: 'pull_request_merged', provider: 'github',
+        number: PR_NUMBER, url: PR_URL, mergedAt, observedAt: result.json().pullRequest.updatedAt,
+        source: 'refresh', sourceStep: 'implementation.human_review' });
+      expect(result.json().pullRequest.updatedAt).not.toBe(mergedAt);
+      expect(steps.flatMap(step => step.systemActivity ?? []).filter(entry => entry.kind === 'pull_request_merged')).toMatchObject([
+        { kind: 'pull_request_merged', sourceStep: 'implementation.human_review', timestamp: mergedAt, url: PR_URL }
+      ]);
+    });
+  });
+
+  it('completes a rewound run without approving again or changing its open feedback', async () => {
+    await withRefreshServer(async ({ service, fakeGh, seedRun, refresh, repos }) => {
+      const runId = await seedRun('rewound', 'implementation.human_review');
+      const scope = { principal: owner, tenant: owner.tenantId, runId };
+      await repos.runs.recordRunStepTransition({ runId, expectedStep: 'implementation.human_review',
+        currentStep: 'pr.human_review', terminal: false,
+        runStep: { phase: 'pr', step: 'pr.human_review', role: 'none', startedAt: at, endedAt: null, durationMs: null } });
+      const rewound = await service.setRunStep({ ...scope, request: { step: 'implementation.human_review' } });
+      expect(rewound.run.currentStep).toBe('implementation.human_review');
+      const feedback = await repos.feedback.create({
+        runId, owner, tenant: owner.tenantId, target: 'implementation', status: 'open', title: 'Follow up', body: 'Open issue',
+        thread: [{ id: 'comment', author: owner, body: 'Open issue', createdAt: at }]
+      });
+      fakeGh.setMerged();
+      const merged = await refresh(runId);
+      expect(merged.statusCode).toBe(200);
+      expect(merged.json().run.currentStep).toBe('done');
+      expect(await repos.feedback.findById(feedback.id)).toEqual(feedback);
+      const steps = await repos.runSteps.listByRun(runId);
+      const gate = steps.filter(step => step.step === 'implementation.human_review').at(-1)!;
+      expect(gate.occurrence.attempt).toBe(2);
+      expect(gate.endedAt).not.toBeNull();
+      expect(steps.find(step => step.step === 'done')?.checkpointResult).toMatchObject({
+        sourceStep: gate.step, sourceStepId: gate.id, mergedAt
       });
     });
-  }, 15000);
+  });
+
+  it.each(['implementation.build', 'implementation.awaiting_input'])('completes an identity-matched idle draft at %s', async step => {
+    await withRefreshServer(async ({ fakeGh, refresh, seedRun, setFacts, repos }) => {
+      const runId = await seedRun('draft', step, null);
+      const meta = (await repos.runWorkspaceMetadata.findByRunId(runId))!;
+      const headSha = 'a'.repeat(40);
+      const draft = { repository: REPO_SLUG, base: 'main', headSha };
+      const pr = await repos.pullRequests.create({ runId, tenant: owner.tenantId, owner, provider: 'github',
+        state: 'open', number: PR_NUMBER, url: PR_URL, branch: meta.workspaceHandle, draft });
+      if (step === 'implementation.awaiting_input') {
+        const gate = (await repos.runs.findLatestOpenRunStep({ runId, step }))!;
+        await repos.runSteps.updateCheckpoint({ runId, tenant: owner.tenantId, runStepId: gate.id, expectedOpen: true,
+          checkpointResult: { repairRecovery: {
+            version: 1, runId, originStepId: gate.id, phase: 'decision', reason: 'verification_failed',
+            candidateSha: headSha, targetSha: 'b'.repeat(40), declarationDigest: 'declaration', workspaceBinding: 'workspace',
+            repository: REPO_SLUG, base: 'main', branch: meta.workspaceHandle, returnStep: 'implementation.testing_guide',
+            placement: 'after_build', pr: { ...draft, id: pr.id, branch: meta.workspaceHandle, draft: true }
+          } } });
+      }
+      fakeGh.setMerged();
+      setFacts(PR_NUMBER, { headRefName: 'different-branch' });
+      const mismatch = await refresh(runId);
+      expect(mismatch.statusCode).toBe(409);
+      expect((await repos.pullRequests.findByRun(runId))?.state).toBe('open');
+      const nextRunId = step === 'implementation.build' ? await seedRun('draft-identity-match', step, null) : runId;
+      if (nextRunId !== runId) {
+        expect(await repos.runs.findById(runId)).toMatchObject({ currentStep: 'failed', failureReason: 'draft_binding_changed' });
+        await repos.pullRequests.create({ runId: nextRunId, tenant: owner.tenantId, owner, provider: 'github',
+          state: 'open', number: PR_NUMBER + 1, url: urlFor(PR_NUMBER + 1), branch: meta.workspaceHandle, draft });
+      } else {
+        expect((await repos.runs.findById(runId))?.currentStep).toBe(step);
+        setFacts(PR_NUMBER, {});
+      }
+      const result = await refresh(nextRunId);
+      expect(result.statusCode).toBe(200);
+      expect(result.json()).toMatchObject({ run: { currentStep: 'done' }, pullRequest: { state: 'merged' } });
+      expect(fakeGh.calls.map(call => call.args[1])).toEqual(['view', 'view']);
+    }, true);
+  });
+
+  it('skips a completed pair on a second batch and completes a failed or canceled tracked run', async () => {
+    await withRefreshServer(async ({ service, seedRun, fakeGh, repos }) => {
+      const failed = await seedRun('failed', 'failed');
+      const canceled = await seedRun('canceled', 'canceled');
+      fakeGh.setMerged();
+      const batch = () => service.reconcilePullRequests({ principal: owner, tenant: owner.tenantId });
+      expect(await batch()).toMatchObject({ merged: 2, failed: 0 });
+      expect(fakeGh.calls).toHaveLength(2);
+      expect(await repos.runs.findById(failed)).toMatchObject({ currentStep: 'done', terminal: true, failureReason: 'runner_failed' });
+      expect(await repos.runs.findById(canceled)).toMatchObject({ currentStep: 'done', terminal: true });
+      expect(await batch()).toMatchObject({ checked: 0, merged: 0, failed: 0 });
+      expect(fakeGh.calls).toHaveLength(2);
+      expect(await transitions(service, failed)).toHaveLength(1);
+      expect(await transitions(service, canceled)).toHaveLength(1);
+    });
+  });
+
+  it.each(['failed', 'canceled'])('links a merged PR to an archived %s run without writing to the host', async step => {
+    await withRefreshServer(async ({ service, fakeGh, link, seedRun, setFacts, repos }) => {
+      const runId = await seedRun('no-pr', step, null, true);
+      fakeGh.setMerged();
+      setFacts(PR_NUMBER, { headRefName: 'renamed-after-squash', closingIssuesReferences: [{ url: trackedIssue.url }] });
+      const workspace = await repos.runWorkspaceMetadata.findByRunId(runId);
+      const retained = join(workspace!.workspaceRepoRoot, 'uncommitted.txt');
+      await writeFile(retained, 'keep my work');
+      const response = await link(runId);
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({ run: { currentStep: 'done', status: 'done', archivedAt: at,
+        ...(step === 'failed' ? { failureReason: 'runner_failed' } : {}) }, pullRequest: { state: 'merged', number: PR_NUMBER } });
+      expect(await repos.runWorkspaceMetadata.findByRunId(runId)).toEqual(workspace);
+      expect(await readFile(retained, 'utf8')).toBe('keep my work');
+      expect(fakeGh.calls.map(call => call.args[1])).toEqual(['view']);
+      expect(fakeGh.calls[0]?.args).toEqual(expect.arrayContaining([REPO_SLUG, String(PR_NUMBER)]));
+      expect(fakeGh.calls[0]?.args.at(-1)).toContain('closingIssuesReferences');
+      expect((await link(runId)).json()).toEqual(response.json());
+      expect(fakeGh.calls).toHaveLength(1);
+      expect(await transitions(service, runId)).toHaveLength(1);
+    });
+  });
+
+  it('links a same-repository branch and preserves a replaced PR and its close in Activity', async () => {
+    await withRefreshServer(async ({ service, fakeGh, link, seedRun, setFacts }) => {
+      const runId = await seedRun('replaced', 'failed', 'closed');
+      const target = PR_NUMBER + 1;
+      fakeGh.setMerged();
+      setFacts(PR_NUMBER, { state: 'CLOSED', mergedAt: null });
+      const response = await link(runId, urlFor(target));
+      expect(response.statusCode).toBe(200);
+      expect(fakeGh.calls.map(call => call.args[2])).toEqual([String(target), String(PR_NUMBER)]);
+      const { steps } = await service.listRunSteps({ principal: owner, tenant: owner.tenantId, runId });
+      const activity = steps.flatMap(step => step.systemActivity ?? []);
+      expect(activity.filter(entry => entry.kind === 'pull_request_merged')).toMatchObject([{
+        source: 'link', sourceStep: 'failed', timestamp: mergedAt, number: target, previousPullRequest: { url: PR_URL, number: PR_NUMBER }
+      }]);
+      expect(activity.filter(entry => entry.kind === 'pull_request_closed')).toMatchObject([{ url: PR_URL, timestamp: at }]);
+    });
+  });
+
+  it('returns sanitized link refusal reasons and does not trust a fork branch or the input as a host destination', async () => {
+    await withRefreshServer(async ({ fakeGh, link, seedRun, setFacts, setPrincipal, app }) => {
+      const runId = await seedRun('refusals', 'failed');
+      const live = await seedRun('active', 'pr.finalize', null);
+      const target = PR_NUMBER + 5;
+      const url = urlFor(target);
+      const expectReason = async (promise: Promise<LightMyRequestResponse>, reason: string) => {
+        const result = await promise;
+        expect(result.statusCode).toBe(409);
+        expect(result.json()).toMatchObject({ error: { code: 'conflict', details: { reason } } });
+      };
+      expect((await app.inject({ method: 'POST', url: `/v1/runs/${runId}/pull-request/link`, payload: { url } })).statusCode).toBe(401);
+      expect((await link(runId, 'https://example.com/test/pull/1')).statusCode).toBe(400);
+      setPrincipal({ ...owner, kind: 'system' });
+      expect((await link(runId, url)).statusCode).toBe(403);
+      setPrincipal({ ...owner, tenantId: 'another' });
+      expect((await link(runId, url)).statusCode).toBe(404);
+      setPrincipal(owner);
+      await expectReason(link(live, url), 'run_ineligible');
+      await expectReason(link(runId, `https://github.com/OTHER/REPO/pull/${target}`), 'wrong_repository');
+      expect(fakeGh.calls).toHaveLength(0);
+      await expectReason(link(runId, url), 'pr_not_merged');
+      fakeGh.setMerged();
+      setFacts(target, { baseRefName: 'Main' });
+      await expectReason(link(runId, url), 'wrong_base_branch');
+      setFacts(target, { headRepositoryOwner: { login: 'fork' }, closingIssuesReferences: [{ url: trackedIssue.url.replace('/19', '/99') }] });
+      await expectReason(link(runId, url), 'work_not_proven');
+      setFacts(target, { mergedAt: null });
+      expect((await link(runId, url)).statusCode).toBe(502);
+      setFacts(target, {});
+      await expectReason(link(runId, url), 'previous_pr_merged');
+      setFacts(PR_NUMBER, { unreadable: true });
+      const unreadable = await link(runId, url);
+      expect(unreadable.statusCode).toBe(502);
+      expect(unreadable.body).not.toContain('SECRET_SENTINEL');
+      expect(fakeGh.calls.every(call => call.args[1] === 'view')).toBe(true);
+    });
+  });
+
+  it.each(['resume', 'binding'])('does not follow a manual link across a concurrent %s change', async change => {
+    await withRefreshServer(async ({ fakeGh, link, beforeNextHostRead, seedRun, repos, service }) => {
+      const runId = await seedRun('stale-link', 'failed', null);
+      fakeGh.setMerged();
+      beforeNextHostRead(async () => {
+        if (change === 'resume') {
+          await repos.runs.recoverFailedRun({ runId, reDispatchStep: 'implementation.build',
+            runStep: { step: 'implementation.build', phase: 'implementation', role: 'none',
+              startedAt: at, endedAt: null, durationMs: null } });
+        } else {
+          await repos.pullRequests.create({ runId, owner, tenant: owner.tenantId, state: 'open', provider: 'github',
+            number: PR_NUMBER + 1, url: urlFor(PR_NUMBER + 1), branch: fakeGh.state.branch });
+        }
+      });
+      const result = await link(runId);
+      expect(result.statusCode).toBe(409);
+      expect(result.json()).toMatchObject({ error: { details: { reason: 'binding_changed' } } });
+      expect((await repos.runs.findById(runId))?.currentStep).toBe(change === 'resume' ? 'implementation.build' : 'failed');
+      expect(await transitions(service, runId)).toHaveLength(0);
+    });
+  });
+
+  it('arbitrates competing canonical URL claims without exposing the archived owner', async () => {
+    await withRefreshServer(async ({ fakeGh, link, seedRun, repos }) => {
+      const a = await seedRun('claim-a', 'failed', null, true);
+      const b = await seedRun('claim-b', 'canceled', null, true);
+      fakeGh.setMerged();
+      const results = await Promise.all([link(a), link(b, PR_URL.replace(REPO_SLUG, REPO_SLUG.toUpperCase()))]);
+      expect(results.map(result => result.statusCode).sort()).toEqual([200, 409]);
+      const loser = results.find(result => result.statusCode === 409)!;
+      expect(loser.json()).toMatchObject({ error: { details: { reason: 'pr_owned_by_another_run' } } });
+      expect(loser.body).not.toContain(a);
+      expect(loser.body).not.toContain(b);
+      expect((await repos.pullRequests.findByRun(a) !== null) !== (await repos.pullRequests.findByRun(b) !== null)).toBe(true);
+    });
+  });
 });

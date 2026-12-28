@@ -108,3 +108,31 @@ describe('ControlPlaneClient.refreshRunPullRequest', () => {
     });
   });
 });
+
+describe('ControlPlaneClient.linkRunPullRequest', () => {
+  const { owner, tenant, createdAt, updatedAt, url } = pullRequestResponse.pullRequest;
+  const input = { url };
+
+  it('posts a strict URL body and decodes the completed pair', async () => {
+    const success = { pullRequest: { ...pullRequestResponse.pullRequest, state: 'merged' }, run: {
+      id: 'run_1', owner, tenant, topicId: 'topic_1', workKind: 'feature', createdAt, updatedAt,
+      currentStep: 'done', terminal: true, status: 'done', failureReason: 'runner_failed'
+    } };
+    const fetch = vi.fn().mockResolvedValue(Response.json(success));
+    const client = createControlPlaneClient({ baseUrl: 'https://api.test', bearerToken: 'token', fetch });
+    await expect(client.linkRunPullRequest('run_1', input)).resolves.toEqual(success);
+    expect(String(fetch.mock.calls[0]?.[0])).toBe('https://api.test/v1/runs/run_1/pull-request/link');
+    expect(fetch.mock.calls[0]?.[1]).toEqual({
+      method: 'POST', headers: { authorization: 'Bearer token', 'content-type': 'application/json' }, body: JSON.stringify(input)
+    });
+    await expect(client.linkRunPullRequest('run_1', { url: url + '?redirect=1' })).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves a retryable conflict on the SDK error', async () => {
+    const error = { code: 'conflict', message: 'Run is busy.', details: { reason: 'run_busy' } };
+    const fetch = vi.fn().mockResolvedValue(Response.json({ error }, { status: 409 }));
+    const client = createControlPlaneClient({ baseUrl: 'https://api.test', fetch });
+    await expect(client.linkRunPullRequest('run_1', input)).rejects.toMatchObject({ status: 409, response: { error } });
+  });
+});

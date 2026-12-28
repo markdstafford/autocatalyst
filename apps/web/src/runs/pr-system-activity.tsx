@@ -1,3 +1,5 @@
+import { docsStepLabel } from './docs-review-state.js';
+import { verificationStepLabels } from './verification-evidence.js';
 import type { RunStep, RunSystemActivity } from '@autocatalyst/api-contract';
 
 type RepairActivity = Extract<RunSystemActivity, { kind: 'repair_trigger' | 'repair_attempt' | 'repair_round' | 'repair_observation_health' | 'repair_ci_settling' | 'repair_ci_rerun' }>;
@@ -5,6 +7,38 @@ function isLaneActivity(entry: RunSystemActivity): entry is RepairActivity {
   return entry.kind === 'repair_ci_settling' || entry.kind === 'repair_ci_rerun' || entry.kind === 'repair_observation_health' || entry.kind === 'repair_trigger' || entry.kind === 'repair_attempt' || entry.kind === 'repair_round';
 }
 type PrActivity = Extract<RunSystemActivity, { kind: 'integration' | 'ci_decision' | 'ci_guidance' | 'ci_outcome' }>;
+type PrTerminalActivity = Extract<RunSystemActivity, { kind: 'pull_request_merged' | 'pull_request_closed' }>;
+const isTerminalActivity = (entry: RunSystemActivity): entry is PrTerminalActivity =>
+  entry.kind === 'pull_request_merged' || entry.kind === 'pull_request_closed';
+
+function observedStepLabel(step: string) {
+  switch (step) {
+    case 'implementation.human_review': return 'Implementation review';
+    case 'pr.human_review': return 'Pull request review';
+    case 'spec.human_review': return 'Spec review';
+    case 'failed': return 'Failed';
+    case 'canceled': return 'Canceled';
+    default: return verificationStepLabels[step] ?? docsStepLabel(step);
+  }
+}
+
+function PrOutcome({ entry }: { entry: PrTerminalActivity }) {
+  return <div>
+    <p className="font-medium">
+      {entry.kind === 'pull_request_merged' && entry.source === 'link' ? 'Linked merged ' : ''}
+      <a href={entry.url} target="_blank" rel="noreferrer" className="text-primary underline">PR #{entry.number}</a>
+      {entry.kind === 'pull_request_closed' ? ' closed without merging' : <>
+        {entry.source !== 'link' ? ' merged' : ''} · observed at {observedStepLabel(entry.sourceStep)}
+      </>}
+    </p>
+    <p className="text-subtext"><CiDeadline deadlineAt={entry.timestamp} /></p>
+    {entry.kind === 'pull_request_merged' && entry.previousPullRequest ?
+      <a href={entry.previousPullRequest.url} target="_blank" rel="noreferrer" className="text-primary underline">
+        Previous PR #{entry.previousPullRequest.number}
+      </a> : null}
+  </div>;
+}
+
 const short = (sha: string) => sha.slice(0, 12);
 const integrationReasons = {
   binding_unavailable: 'The project repository or credential could not be resolved.',
@@ -63,12 +97,14 @@ export function PrSystemActivity({ step, hideCiWait = false }: { step: RunStep; 
     .map(entry => entry.kind === 'repair_ci_rerun' && isCiRerunWaiting(entry) && (hideCiWait || step.endedAt !== null)
       ? { ...entry, state: 'superseded' as const, reason: 'binding_changed' as const } : entry) ?? [];
   const entries = step.systemActivity?.filter((entry): entry is PrActivity =>
-    !isLaneActivity(entry) && entry.kind !== 'docs' && entry.kind !== 'target_integration' && entry.kind !== 'project_verification');
+    !isLaneActivity(entry) && !isTerminalActivity(entry) && entry.kind !== 'docs' && entry.kind !== 'target_integration' && entry.kind !== 'project_verification');
+  const outcomes = step.systemActivity?.filter(isTerminalActivity) ?? [];
   const note = step.prCiCoverage === 'ticker_disabled' || step.prCiCoverage === 'tenant_not_covered';
-  if (step.prCiCoverage === undefined && (entries?.length ?? 0) === 0 && repair.length === 0) return null;
+  if (step.prCiCoverage === undefined && (entries?.length ?? 0) === 0 && repair.length === 0 && outcomes.length === 0) return null;
   return <div className="space-y-2 break-words border-l border-border py-1 pl-3 ml-3">
     {step.prCiCoverage === 'enabled' ? <p className="text-subtext">Periodic CI watching is enabled for this run.</p> : null}
     {note ? <p className="text-subtext">Periodic CI watching is off for this run. Check CI on GitHub or ask an operator to enable watching for this tenant.</p> : null}
+    {outcomes.map(entry => <PrOutcome key={entry.key} entry={entry} />)}
     {repair.map(entry => <RepairEntry key={entry.key} entry={entry} />)}
     {entries?.map(entry => <div key={entry.key} className="space-y-1">
       <p className="font-medium">{label(entry)}</p>

@@ -159,6 +159,7 @@ export interface RepairLaneStore {
     readonly checkpoint?: JsonValue; readonly initial?: JsonValue;
     readonly pr?: RepairRecoveryRecord['pr'];
     readonly terminalPr?: 'merged' | 'closed'; readonly reason?: string;
+    readonly expectedMergePr?: PullRequest;
   }): Promise<OrchestratedRunResult | null>;
   active(runId: string): Promise<RepairAttempt | null>;
   held(runId: string): Promise<boolean>;
@@ -187,6 +188,8 @@ export interface RepairLaneStore {
     readonly retry?: true;
     readonly guided?: true;
     readonly expectedRecovery?: RunStep;
+    /** Exact recorded PR row for a verified merge, including a recorded close. */
+    readonly expectedMergePr?: PullRequest;
     readonly hold?: true;
     readonly retainWriter?: true;
     readonly candidateSha?: string;

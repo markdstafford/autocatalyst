@@ -1,3 +1,5 @@
+import { linkRunPullRequestRequestSchema, runPullRequestLinkPath, type LinkRunPullRequestResponse } from '@autocatalyst/api-contract';
+import type { RefreshPullRequestOutcome } from './pr-lifecycle.js';
 import { projectRepairRecovery, publicRepairRecoveryCheckpoint, readRepairRecovery } from './repair-recovery.js';
 import type { VerificationActivity } from '@autocatalyst/api-contract';
 import { withoutCiSettleMetadata } from './ci-repair-settle.js';
@@ -294,6 +296,7 @@ export interface ServiceGetRunPullRequestInput {
 }
 
 export type ServiceGetRunPullRequestResult = RunPullRequestResponse;
+export type ServiceLinkRunPullRequestInput = ServiceRefreshRunPullRequestInput & { readonly url: string };
 export type ServiceRefreshRunPullRequestInput = Pick<ServiceGetRunPullRequestInput, 'principal' | 'runId'>;
 
 export interface ServiceListRunSessionsInput {
@@ -338,6 +341,7 @@ export interface ControlPlaneService {
   recoverRun(input: ServiceRecoverRunInput): Promise<ServiceRecoverRunResult>;
   reconcilePullRequests(input: ServiceReconcilePullRequestsInput): Promise<ServiceReconcilePullRequestsResult>;
   refreshRunPullRequest(input: ServiceRefreshRunPullRequestInput): Promise<RunPullRequestRefreshResponse>;
+  linkRunPullRequest(input: ServiceLinkRunPullRequestInput): Promise<LinkRunPullRequestResponse>;
   getRunPullRequest(input: ServiceGetRunPullRequestInput): Promise<ServiceGetRunPullRequestResult>;
   listRunSessions(input: ServiceListRunSessionsInput): Promise<ServiceListRunSessionsResult>;
 }
@@ -1528,11 +1532,31 @@ export class DefaultControlPlaneService implements ControlPlaneService {
       throw new ControlPlaneServiceError('forbidden', 'Forbidden.');
     }
 
+    return this.#projectPullRequestOutcome(runId, () =>
+      this.#orchestrator.refreshRunPullRequest({ runId, tenant: principal.tenantId }));
+  }
+
+  async linkRunPullRequest(input: ServiceLinkRunPullRequestInput): Promise<LinkRunPullRequestResponse> {
+    const { principal, runId, url } = input;
+    const decision = await this.#policy.authorize({
+      principal,
+      action: 'run_pull_request.link',
+      resource: { kind: 'run_pull_request_link', id: runId, path: runPullRequestLinkPath }
+    });
+    if (!decision.allowed || principal.kind !== 'human') throw new ControlPlaneServiceError('forbidden', 'Forbidden.');
+    if (!linkRunPullRequestRequestSchema.safeParse({ url }).success) {
+      throw new ControlPlaneServiceError('invalid_transition', 'Expected a supported GitHub pull request URL.');
+    }
+    return this.#projectPullRequestOutcome(runId, () =>
+      this.#orchestrator.linkRunPullRequest({ runId, tenant: principal.tenantId, url }));
+  }
+
+  async #projectPullRequestOutcome(runId: string, work: () => Promise<RefreshPullRequestOutcome>): Promise<RunPullRequestRefreshResponse> {
     let result;
     try {
-      result = await this.#orchestrator.refreshRunPullRequest({ runId, tenant: principal.tenantId });
+      result = await work();
     } catch {
-      throw persistenceFailed('Failed to refresh run pull request.');
+      throw persistenceFailed('Failed to check run pull request.');
     }
     switch (result.kind) {
       case 'not_found':
@@ -1540,7 +1564,10 @@ export class DefaultControlPlaneService implements ControlPlaneService {
           ? `Run '${runId}' not found.`
           : `Pull request for run '${runId}' not found.`);
       case 'conflict':
-        throw new ControlPlaneServiceError('conflict', result.message);
+        throw new ControlPlaneServiceError('conflict', result.reason === 'run_busy'
+          ? 'Run is busy; try again after its work settles.' : 'The pull request cannot be applied to this run.', {
+          details: { reason: result.reason }
+        });
       case 'read_failed':
         throw new ControlPlaneServiceError(pullRequestCheckFailedErrorCode, pullRequestCheckFailedMessage, {
           details: { reason: result.reason }

@@ -33,6 +33,11 @@ export from `dist/src/index.{js,d.ts}`. Nx orders the `^build` closure (includin
 needed by core and SDK). `execution:build` also runs `execution:verify-skills` and copies
 `dist/src/skills/assets`. That does not replace the package job's upstream/dist check.
 
+In a sandbox checkout that reuses an installed dependency tree, mirror the package-local links,
+not just the root links. `openai-agent-adapter` needs the locked Zod 4 while the workspace root
+uses Zod 3. Linking the adapter to the root Zod can exhaust the TypeScript build heap; restoring
+its package-local link lets `control-plane:build` finish without a tracked dependency change.
+
 The required job ID remains `validate` (displayed as **Validate**). It runs only the
 fail-closed verdict, with three direct dependencies and a two-minute timeout. The job and the
 `verdict` step use `!cancelled()`, so workflow cancellation can stop either without hiding
