@@ -1,4 +1,5 @@
 import { ClassifiedProviderFailureError } from '@autocatalyst/execution';
+import type { CodexTimeoutActivity } from './codex-app-server.js';
 
 // ---------------------------------------------------------------------------
 // Codex ChatGPT sign-in authentication
@@ -22,6 +23,7 @@ export interface CodexAuthProbeInput {
   readonly env: Readonly<Record<string, string>>;
   readonly cwd?: string;
   readonly signal?: AbortSignal;
+  readonly onSessionTimeout?: (activity: CodexTimeoutActivity) => void;
 }
 
 export interface CodexAuthProbeSuccess {

@@ -192,6 +192,13 @@ Last updated: 2026-12-19 (Satisfied review notes, #275).
 - `packages/core/src/spec-convergence.ts` settles provisional author custody only after host candidate acceptance. `pr-repair-worker.ts` passes a proven exact PR binding, which live build roles adopt independently from the stable compatibility key. `pr.finalize` never borrows this lease. The adapters report the native submission boundary and reject proven pre-submit incompatibility without charging an inference Session.
 - The production Codex wire fixture in `apps/control-plane/src/integration.spec.ts` verifies custody, idle close/fallback, local CI repair publication and fresh final review. The [continuity wiki](reviewed-agent-conversations.md) describes the opt-in signed-in fixture, outstanding historic reproduction and separate disk-backed supervisor qualification.
 
+### Codex implementer deadline restart (#279)
+
+- `codex-app-server.ts` snapshots the last accepted wire activity at the winning full deadline, before shutdown. `codex-agent-adapter.ts` logs `codex.adapter.session_timeout`. Deadline-only recovery is separate from startup and transport-loss recovery.
+- Local stop requires the child's exit and an empty writer group. Retained sessions also use the host release receipt in `reviewed-conversation.ts`; bridge exit alone is not proof. `agent-orchestrator-runner.ts` records timeout and observed usage independently of a `runner_close_failed` run reason.
+- `execution-run-unit-of-work.ts` spends the same dispatch-local relaunch budget for loss, one eligible timeout, and no-submit fallback. After a timeout it pins a fresh handoff and the original materialization for the rest of the dispatch. `reviewed-conversation.ts` checks both root instances, linked worktree and branch plus existing holds. `execution-entry-point.ts` checks before attempt setup and just before running; `server.ts` skips provisioning but still prepares the per-attempt prompt and result file.
+- Focused coverage: `codex-app-server.spec.ts` (wire/deadline/stop), `implementer-timeout-restart.spec.ts` (temporary Git workspaces and retry custody), and `run-recovery.e2e.spec.ts` (explicit Resume).
+
 ### Bug triage handoff
 
 - For a bug at `spec.author`, `server.ts` does not use the feature/enhancement spec prompt or result contract. `execution-context-resolver.ts` can emit only the generic step prompt. An advancing agent must write `scratch/step-result.json`: the fallback `any` contract still requires the file and skips native structured capture. Core checkpoints its parsed content, records an issue-canonical `bug_triage` artifact pointing to the existing issue, and moves to `implementation.plan` without a spec gate. Keep the working triage in scratch, not in `context-human/specs/`.

@@ -7,6 +7,7 @@ import {
   type RunnerEvent
 } from '@autocatalyst/api-contract';
 import { abortable, detachCleanup } from './abortable.js';
+import { CodexSessionError } from './agent-provider-adapter.js';
 import type { AgentModelMemoryContinuity } from './agent-model-memory.js';
 
 import type { ExecutionBoundaryEvent, ExecutionTerminalResultEvent } from './execution-boundary-events.js';
@@ -52,6 +53,13 @@ export interface ExecutionEntryPointInput {
   readonly transportRetry?: number;
   readonly attemptId?: string;
   readonly freshHandoff?: string;
+  readonly recoverCodexTimeout?: boolean;
+  /** Host-only materialization from the stopped attempt. Verify before setup and again before running. */
+  readonly preservedWorkspace?: {
+    readonly environment: MaterializedExecutionEnvironment;
+    /** False means the occurrence is no longer owned. Unsafe workspace state throws. */
+    readonly verify: () => Promise<boolean>;
+  };
   /** The reviewed lease owns continuity. With no lease, use only the durable handoff, never scratch memory. */
   readonly reviewedHistoryOnly?: boolean;
   readonly onAttemptLaunch?: import('./runner.js').RunnerRunInput['onAttemptLaunch'];
@@ -139,6 +147,9 @@ export function createExecutionEntryPoint(options: CreateExecutionEntryPointOpti
           endedAt,
           outcome: 'cancelled'
         } : undefined, endedAt);
+      } finally {
+        // A rejected relaunch may have allocated a connection, but never ran an agent.
+        if (input.preservedWorkspace && !closing) detachCleanup(close);
       }
     }
   };
@@ -151,6 +162,11 @@ async function* executeAttempt(
   onAttemptLaunch: ExecutionEntryPointInput['onAttemptLaunch']
 ): AsyncIterable<ExecutionBoundaryEvent> {
   const { signal } = input;
+  if (input.preservedWorkspace && !await input.preservedWorkspace.verify()) {
+    yield cancellationTerminal(input);
+    return;
+  }
+  signal?.throwIfAborted();
   const environment = await options.materialize(input.context);
   signal?.throwIfAborted();
   const expectedRunId = input.context.run.id;
@@ -195,9 +211,9 @@ async function* executeAttempt(
 
   const nativeConversation = input.prepareConversation ? await input.prepareConversation(environment) : input.nativeConversation;
   signal?.throwIfAborted();
-  const freshHandoff = (input.prepareConversation && nativeConversation === undefined && !input.reviewedHistoryOnly) ||
+  const freshHandoff = !input.preservedWorkspace && ((input.prepareConversation && nativeConversation === undefined && !input.reviewedHistoryOnly) ||
     (nativeConversation?.mode === 'retained' && nativeConversation.resumeId) ||
-    (nativeConversation?.mode === 'in_memory' && nativeConversation.resource) ? undefined : input.freshHandoff;
+    (nativeConversation?.mode === 'in_memory' && nativeConversation.resource)) ? undefined : input.freshHandoff;
   const runnerEnvironment = freshHandoff ? {
     ...environment,
     context: { ...environment.context, task: {
@@ -211,6 +227,7 @@ async function* executeAttempt(
     ...(onAttemptLaunch ? { onAttemptLaunch } : {}),
     ...(input.correlationId !== undefined ? { correlationId: input.correlationId } : {}),
     ...(resolvedCapture !== undefined ? { structuredResultCapture: resolvedCapture } : {}),
+    ...(input.recoverCodexTimeout ? { recoverCodexTimeout: true } : {}),
     ...(input.reviewedHistoryOnly ? { disableModelMemory: true } :
       input.modelMemory !== undefined ? { modelMemory: input.modelMemory } : {})
   };
@@ -218,6 +235,11 @@ async function* executeAttempt(
   let closeProtocolError: RunnerProtocolError | undefined;
   let rawTerminal: RawTerminalEvent | undefined;
 
+  if (input.preservedWorkspace && !await input.preservedWorkspace.verify()) {
+    yield cancellationTerminal(input);
+    return;
+  }
+  signal?.throwIfAborted();
   // Validate the raw RunnerEvent stream before result transformation.
   // Non-terminal events are yielded immediately for live delivery; the terminal event
   // is buffered until runner.close() completes and async result validation runs.
@@ -260,7 +282,9 @@ async function* executeAttempt(
       // Repair may discard edits and retry after a failed turn. Do not present
       // a stream failure as a drained writer if closing that runner also failed.
       const repair = input.context.run.currentStep === 'repair';
-      if (repair || (streamError === undefined && rawTerminal !== undefined)) {
+      if (input.recoverCodexTimeout && streamError instanceof CodexSessionError && streamError.sessionTimedOut) {
+        streamError = new CodexSessionError('runner_close_failed', streamError.stage, 'stop_unproved', streamError.observation, true);
+      } else if (repair || (streamError === undefined && rawTerminal !== undefined)) {
         closeProtocolError = new RunnerProtocolError(
           'runner_close_failed',
           repair ? 'Runner close failed.' : 'Runner close failed after successful stream completion.'

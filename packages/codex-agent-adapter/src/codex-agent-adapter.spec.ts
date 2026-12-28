@@ -891,6 +891,28 @@ describe('createCodexAgentAdapter — failure handling', () => {
 // ---------------------------------------------------------------------------
 
 describe('createCodexAgentAdapter — credential redaction', () => {
+  it('emits a correlated timeout warning with only the allowed activity fields', async () => {
+    const warn = vi.fn();
+    const { input } = makeSessionInput({ role: 'implementer', prompt: SECRET_TOKEN,
+      profile: makeProfile({ endpoint: { requestTimeoutMs: 100 } }) });
+    const adapter = createCodexAgentAdapter({
+      probeCodexAuth: AUTHED, logger: { warn, info: vi.fn(), error: vi.fn() },
+      async *launchCodexSession(options) {
+        expect(options.timeoutMs).toBe(100);
+        expect(options.recoverTimeout).toBe(true);
+        expect(options.lossRecovery).toBeUndefined();
+        const observation = { lastActivity: 'running_command' as const, lastActivityAgeMs: 43, output: SECRET_TOKEN };
+        options.onSessionTimeout?.(observation);
+        yield { type: 'result', result: { directive: 'advance' } };
+      }
+    });
+    const session = await adapter.startSession({ ...input, runInput: { ...input.runInput, recoverCodexTimeout: true } });
+    await collect(session.events);
+    expect(warn).toHaveBeenCalledExactlyOnceWith('codex.adapter.session_timeout', {
+      runId: 'run_1', step: 'implement', role: 'implementer', lastActivity: 'running_command', lastActivityAgeMs: 43
+    });
+  });
+
   it('redacts secrets echoed in assistant content and never logs them', async () => {
     const logs: unknown[] = [];
     const { input } = makeSessionInput();

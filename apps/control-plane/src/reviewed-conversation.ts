@@ -98,7 +98,7 @@ type WorkspaceProofInput = Pick<MaterializedExecutionEnvironment, 'workspace'> &
 
 /** This is workspace-instance proof, not proof of native transcript confinement. */
 export async function reviewedWorkspaceProof(
-  environment: WorkspaceProofInput, workspacesRoot: string, hostRepository?: string
+  environment: WorkspaceProofInput, workspacesRoot: string, hostRepository?: string, includeWorktreeInstance = false
 ): Promise<string | null> {
   const ws = environment.workspace;
   if (ws.shape !== 'two_roots') return null;
@@ -131,9 +131,11 @@ export async function reviewedWorkspaceProof(
     }
     if (top !== repo || branch !== `refs/heads/${ws.branchName}` || !strictlyInside(join(common, 'worktrees'), admin) ||
         await realpath(admin) !== admin) return null;
+    const worktree = includeWorktreeInstance ? await identity(admin) : undefined;
     if (await realpath((await readFile(join(admin, 'gitdir'), 'utf8')).trim()) !== join(repo, '.git')) return null;
     const after = await Promise.all([runRoot, ws.repoRoot, ws.scratchRoot].map(identity));
-    return hash(before) === hash(after) ? hash({ repo, scratch, admin, branch, instances: before }) : null;
+    return hash(before) === hash(after) && (!worktree || hash(worktree) === hash(await identity(admin)))
+      ? hash({ repo, scratch, admin, branch, instances: before, ...(worktree ? { worktree } : {}) }) : null;
   } catch {
     return null;
   }
@@ -178,6 +180,7 @@ export function createReviewedAttemptPort(input: {
   readonly workspacesRoot?: string;
   readonly repositoryIdentity?: string;
   readonly hostRepository?: string;
+  readonly workspaceHeld?: () => Promise<boolean>;
   readonly freshHandoff: string;
   /** Internal qualification seam; server composition does not accept overrides. */
   readonly admit?: (environment: MaterializedExecutionEnvironment, generation: string, profile: ResolvedAgentRunnerProfile) => Promise<VerifiedLaunch | undefined>;
@@ -224,6 +227,17 @@ export function createReviewedAttemptPort(input: {
   return {
     freshHandoff: input.freshHandoff,
     ...(normalBuild ? { reviewedHistoryOnly: true } : {}),
+    async captureTimeoutWorkspace(environment) {
+      const { workspacesRoot, hostRepository, workspaceHeld } = input;
+      const target = { context: { run: { id: roleInput.runId } }, workspace: environment.workspace };
+      const proof = workspacesRoot && await reviewedWorkspaceProof(target, workspacesRoot, hostRepository, true);
+      return async () => {
+        const same = workspacesRoot && proof && await reviewedWorkspaceProof(target, workspacesRoot, hostRepository, true) === proof;
+        if (await workspaceHeld?.()) return 'workspace_held';
+        if (!same || !workspaceHeld) return 'workspace_unavailable';
+        return undefined;
+      };
+    },
     async prepare({ attemptId, environment, fallback, fallbackFrom, freshAfterLoss, profile }) {
       await assertOwner();
       const fresh = await prepareFreshConversation(environment, profile);

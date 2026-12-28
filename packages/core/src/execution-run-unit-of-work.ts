@@ -19,7 +19,7 @@ import {
   type DirectOrchestratorCallResult,
   type RunnerSessionMetadata
 } from '@autocatalyst/execution';
-import type { ExecutionEntryPoint } from '@autocatalyst/execution';
+import type { ExecutionEntryPoint, ExecutionEntryPointInput } from '@autocatalyst/execution';
 import type { RunWorkInput, RunWorkResult, RunUnitOfWork } from './orchestrator.js';
 import type { RunRoleWorkInput } from './reviewed-role-dispatcher.js';
 import { consumeRunnerEvents } from './runner-event-consumer.js';
@@ -61,7 +61,17 @@ export interface ReviewedAttemptPort {
   finish(input: { attemptId: string; accepted: boolean; checkpoint?: JsonValue; beforeLaunch?: boolean; usage?: SessionUsage; refusal?: NativeResumeRefusalReason; signal?: AbortSignal }): Promise<void | boolean>;
   freshHandoff?: string;
   reviewedHistoryOnly?: boolean;
+  /** Capture the identity of this attempt's materialization before launching the writer. */
+  captureTimeoutWorkspace?(environment: MaterializedExecutionEnvironment): Promise<() => Promise<TimeoutWorkspaceFailure | undefined>>;
 }
+
+type TimeoutWorkspaceFailure = 'workspace_held' | 'workspace_unavailable';
+
+class TimeoutWorkspaceError extends Error {
+  constructor(readonly reason: TimeoutWorkspaceFailure) { super(reason); }
+}
+
+const TIMEOUT_HANDOFF = 'An earlier session timed out. Its work is still in this workspace. Inspect the current files, staged and unstaged changes, untracked files, and relevant scratch notes before continuing. Edits may be unfinished, and tests may not have run. Verify what is complete, run the checks needed for this turn, and return a new result using the current output contract. Do not treat earlier output as a completed result.';
 
 export interface ExecutionRunUnitOfWorkOptions {
   readonly execute: ExecutionEntryPoint;
@@ -358,6 +368,28 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
       let retriesUsed = 0;
       let fallback = false;
       let freshAfterLoss = false;
+      const owns = roleInput.reviewedOccurrence?.stillOwns;
+      const canRestartTimeout = Boolean(reviewed && owns && roleInput.role === 'implementer' &&
+        !roleInput.ciRepair && !roleInput.repair && !input.recoveryReviewStep &&
+        (reviewedSpec || input.run.currentStep === 'implementation.build'));
+      type AttemptWorkspace = NonNullable<ExecutionEntryPointInput['preservedWorkspace']>;
+      let attemptWorkspace: AttemptWorkspace | undefined;
+      let preservedWorkspace: AttemptWorkspace | undefined;
+      const ownsDispatch = async () => !signal?.aborted && !await options.isRunCanceled?.(input.runId) &&
+        (!owns || await owns()) && !signal?.aborted;
+      const workspaceFailure = (error: unknown) => error instanceof TimeoutWorkspaceError
+        ? { workResult: { directive: 'fail' as const, reason: error.reason } } : undefined;
+      const verifyPreservedWorkspace = async () => {
+        if (!preservedWorkspace) return undefined;
+        try {
+          return await preservedWorkspace.verify() ? undefined : cancelled;
+        } catch (error) {
+          if (!await ownsDispatch()) return cancelled;
+          const failure = workspaceFailure(error);
+          if (failure) return failure;
+          throw error;
+        }
+      };
       let fallbackFrom: string | undefined;
       let attemptId: string | undefined;
       const freshOnly = guideAuthor || docsUpdate || repair || input.run.currentStep === 'pr.finalize';
@@ -378,18 +410,33 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
         attemptId = reviewed || freshOnly ? `sess_${repairLaunch ?? randomUUID()}` : undefined;
         nativeMode = undefined;
         codex = false;
+        attemptWorkspace = undefined;
         const id = attemptId;
+        const handoff = preservedWorkspace
+          ? [reviewed?.freshHandoff, TIMEOUT_HANDOFF].filter(Boolean).join('\n\n') : reviewed?.freshHandoff;
         const events = options.execute.execute({ context, correlationId: input.runId,
           ...(signal ? { signal } : {}),
           ...(id ? { attemptId: id } : {}),
+          ...(canRestartTimeout ? { recoverCodexTimeout: true } : {}),
+          ...(preservedWorkspace ? { preservedWorkspace } : {}),
           ...(reviewed && id ? {
-            ...(reviewed.freshHandoff ? { freshHandoff: reviewed.freshHandoff } : {}),
+            ...(handoff ? { freshHandoff: handoff } : {}),
             ...(reviewed.reviewedHistoryOnly ? { reviewedHistoryOnly: true } : {}),
             onAttemptLaunch: launch => reviewed.launched?.(id, { ...launch, ...issueEvidence }),
             prepareConversation: async (environment: MaterializedExecutionEnvironment, profile?: ResolvedAgentRunnerProfile) => {
+              codex = profile?.providerKind === 'codex';
+              if (canRestartTimeout && codex && !preservedWorkspace) {
+                const check = await reviewed.captureTimeoutWorkspace?.(environment);
+                attemptWorkspace = { environment, async verify() {
+                  if (!await ownsDispatch()) return false;
+                  const reason = check ? await check().catch(() => 'workspace_unavailable' as const) : 'workspace_unavailable';
+                  if (!await ownsDispatch()) return false;
+                  if (reason) throw new TimeoutWorkspaceError(reason);
+                  return true;
+                } };
+              }
               const native = await reviewed.prepare({ attemptId: id, fallback, ...(freshAfterLoss ? { freshAfterLoss } : {}), ...(fallbackFrom ? { fallbackFrom } : {}), environment, ...(profile ? { profile } : {}) });
               nativeMode = native?.mode;
-              codex = profile?.providerKind === 'codex';
               return native;
             }
           } : freshOnly ? options.prepareFreshConversation
@@ -448,10 +495,15 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
           }
           const released = await finish(false, undefined, refusal?.launched === false, refusal?.decision);
           const sessionLoss = actualError instanceof CodexSessionError && actualError.code === 'codex_session_lost';
+          const timeout = canRestartTimeout && codex && actualError instanceof CodexSessionError && actualError.sessionTimedOut;
           if (repair && actualError instanceof CodexSessionError && actualError.kind === 'stop_unproved') throw actualError;
           if (signal?.aborted) return cancelled;
-          if (reviewedSpec && (codex || sessionLoss) &&
-              (released === false || (nativeMode === 'retained' && released !== true))) {
+          if ((timeout || preservedWorkspace) && !await ownsDispatch()) return cancelled;
+          const unsafeWorkspace = workspaceFailure(actualError);
+          if (unsafeWorkspace) return unsafeWorkspace;
+          if (((reviewedSpec && (codex || sessionLoss)) || timeout) &&
+              (released === false || (nativeMode === 'retained' && released !== true) ||
+                (timeout && actualError.code === 'runner_close_failed'))) {
             options.logger?.warn({ runId: input.runId, runStepId: roleInput.reviewedOccurrence?.id, step: input.run.currentStep,
               role: deriveRole(input), round: deriveRound(input), event: 'codex_session_stop_unproved',
               ...(actualError instanceof CodexSessionError ? { stage: actualError.stage } : {}), kind: 'stop_unproved' },
@@ -459,19 +511,27 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
             return { workResult: { directive: 'fail', reason: 'runner_close_failed' } };
           }
           if (refusal?.launched === false && (nativeMode === 'retained' || nativeMode === 'in_memory') && !fallback &&
-              (!reviewedSpec || (released !== false && retriesUsed < maxSessionRetries &&
-                (!roleInput.reviewedOccurrence?.stillOwns || await roleInput.reviewedOccurrence.stillOwns()))) &&
+              (!(reviewedSpec || (canRestartTimeout && codex)) || (released !== false && retriesUsed < maxSessionRetries &&
+                (!owns || await owns()))) &&
               !(await options.isRunCanceled?.(input.runId))) {
+            const blocked = await verifyPreservedWorkspace();
+            if (blocked) return blocked;
             fallback = true;
             fallbackFrom = attemptId;
             retriesUsed += 1;
             continue;
           }
 
-          if (reviewedSpec && sessionLoss) {
+          if ((reviewedSpec && sessionLoss) || (timeout && actualError.code === 'timeout')) {
+            if (!await ownsDispatch()) return cancelled;
+            if (timeout && preservedWorkspace) return { workResult: { directive: 'fail', reason } };
             if (retriesUsed >= maxSessionRetries) return { workResult: { directive: 'fail', reason } };
-            const owns = roleInput.reviewedOccurrence?.stillOwns;
-            if (await options.isRunCanceled?.(input.runId) || (owns && !await owns())) return cancelled;
+            if (timeout) {
+              if (!attemptWorkspace) return { workResult: { directive: 'fail', reason: 'workspace_unavailable' } };
+              preservedWorkspace = attemptWorkspace; // Also marks the one timeout restart as spent.
+            }
+            const blocked = await verifyPreservedWorkspace();
+            if (blocked) return blocked;
             const delayMs = retriesUsed === 0 ? 5_000 : 30_000;
             retriesUsed++;
             options.logger?.warn({ runId: input.runId, runStepId: roleInput.reviewedOccurrence?.id, step: input.run.currentStep,
@@ -481,10 +541,10 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
               if (sleep) await abortable(signal, () => sleep(delayMs, signal));
               else await retryDelay(delayMs, undefined, { signal });
             } catch (error) {
-              if (signal?.aborted) return cancelled;
+              if (!await ownsDispatch()) return cancelled;
               throw error;
             }
-            if (signal?.aborted || await options.isRunCanceled?.(input.runId) || (owns && !await owns())) return cancelled;
+            if (!await ownsDispatch()) return cancelled;
             // A lost turn may have been submitted. A fresh turn is not a
             // no-submit fallback, and must not inherit its resource or outputs.
             freshAfterLoss = true;
@@ -528,22 +588,25 @@ export function createExecutionRunUnitOfWork(options: ExecutionRunUnitOfWorkOpti
               // POST /v1/runs/:id/recover remains available.
               return { workResult: { directive: 'fail', reason: 'transient_provider_session_retries_exhausted' } };
             }
+            const blocked = await verifyPreservedWorkspace();
+            if (blocked) return blocked;
             // Honor cancellation/transition before spending another attempt.
             const canceled = options.isRunCanceled !== undefined
               ? await options.isRunCanceled(input.runId)
               : false;
             if (canceled) {
-              return { workResult: { directive: 'fail', reason } };
+              return preservedWorkspace ? cancelled : { workResult: { directive: 'fail', reason } };
             }
-            const delayMs = sessionRetryBaseDelayMs * Math.pow(2, retriesUsed);
+            const delayMs = preservedWorkspace ? 30_000 : sessionRetryBaseDelayMs * Math.pow(2, retriesUsed);
             retriesUsed += 1;
             try {
               if (sleep) await abortable(signal, () => sleep(delayMs, signal));
               else await retryDelay(delayMs, undefined, { signal });
             } catch (error) {
-              if (signal?.aborted) return cancelled;
+              if (signal?.aborted || (preservedWorkspace && !await ownsDispatch())) return cancelled;
               throw error;
             }
+            if (preservedWorkspace && !await ownsDispatch()) return cancelled;
             continue;
           }
 

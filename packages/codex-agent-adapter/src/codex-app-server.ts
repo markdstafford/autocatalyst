@@ -17,6 +17,14 @@ import type { CodexNativeEvent, CodexSessionLaunch } from './codex-agent-adapter
 export const CODEX_SUPPORTED_VERSION = '0.171.0';
 export const codexSandboxRuntime = (): string => `codex:${CODEX_SUPPORTED_VERSION}:${process.platform}:${process.arch}`;
 type RecordValue = Record<string, unknown>;
+export type CodexTimeoutActivity = {
+  readonly lastActivity: 'unknown' | 'waiting_for_model' | 'running_command' | 'editing_files';
+  readonly lastActivityAgeMs: number | null;
+};
+interface DeadlineOptions {
+  readonly recoverTimeout?: boolean;
+  readonly onSessionTimeout?: (activity: CodexTimeoutActivity) => void;
+}
 function record(value: unknown): RecordValue {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as RecordValue : {};
 }
@@ -154,7 +162,7 @@ export function codexProcessEnvironment(overrides: Readonly<Record<string, strin
 }
 
 /** Version and JSON-RPC boundary used by auth, production turns and no-inference probes. */
-export async function openCodexAppServer(options: {
+export async function openCodexAppServer(options: DeadlineOptions & {
   binary: string; cwd?: string; env?: Readonly<Record<string, string>>;
   timeoutMs?: number; signal?: AbortSignal; experimentalApi?: boolean;
   supervisedProcess?: NativeConversationProcess;
@@ -189,7 +197,8 @@ export async function openCodexAppServer(options: {
       : launchFailure('spawn_failed', true);
   }
   try {
-    client.watch(options.timeoutMs ?? 30_000, options.signal, options.lossRecovery ? options.startupTimeoutMs ?? 30_000 : undefined, started);
+    client.watch(options.timeoutMs ?? 30_000, options.signal,
+      options.lossRecovery ? options.startupTimeoutMs ?? 30_000 : undefined, options, started);
     client.stage = 'initialize';
     await client.rpc('initialize', {
       clientInfo: { name: 'autocatalyst', title: 'Autocatalyst', version: '0.1.0' },
@@ -205,15 +214,22 @@ export async function openCodexAppServer(options: {
 export class CodexAppServerClient {
   readonly #child;
   readonly #group: boolean;
+  readonly #supervised: boolean;
   readonly #lossRecovery: boolean;
+  #recoverTimeout = false;
+  #exitObserved = false;
   #closeObserved = false;
   #exit: { exitCode?: number; signal?: string } = {};
   #drain: Promise<boolean> | undefined;
   #stopStartup: (() => void) | undefined;
   #checkTime: (() => void) | undefined;
   stage: CodexSessionStage = 'launch';
-  readonly #pending = new Map<number, { resolve(value: RecordValue): void; reject(error: Error): void; resumeId?: string }>();
-  readonly #notifications: RecordValue[] = [];
+  readonly #pending = new Map<number, { resolve(value: RecordValue): void; reject(error: Error): void; resumeId?: string;
+    turnStart?: { threadId: string; firstNotification: number } }>();
+  readonly #notifications: { packet: RecordValue; at: number }[] = [];
+  #activity: { kind: CodexTimeoutActivity['lastActivity']; at: number } | undefined;
+  #activityTurn: { threadId: string; turnId: string } | undefined;
+  readonly #activityItems = new Set<string>();
   #wake: (() => void) | undefined;
   #id = 0;
   #error: Error | undefined;
@@ -234,12 +250,13 @@ export class CodexAppServerClient {
     ];
     const options = { env, ...(cwd !== undefined ? { cwd } : {}) };
     this.#group = !supervisor && supportedGroup;
+    this.#supervised = Boolean(supervisor);
     this.#lossRecovery = lossRecovery;
     this.#child = supervisor ? supervisor.spawn({ command: supervisor.executable, args, ...options })
       : spawn(binary, args, { ...options, detached: this.#group, stdio: ['pipe', 'pipe', 'ignore'] });
     this.#child.stderr?.resume();
     this.#child.stdin.on('error', () => {
-      if (this.#child.pid !== undefined) this.#fail(this.error('transport_error'), 'transport_error');
+      if (this.#child.pid !== undefined) this.#transportFailed('transport_error');
     });
     this.#child.on('error', (error: NodeJS.ErrnoException) => {
       const kind = this.#child.pid === undefined
@@ -247,15 +264,19 @@ export class CodexAppServerClient {
         : 'transport_error';
       this.#fail(this.error(kind, kind !== 'runtime_missing', kind === 'spawn_failed' || kind === 'runtime_missing' ? 'launch' : this.stage));
     });
-    this.#child.on('close', (code, signal) => {
-      this.#closeObserved = true;
+    this.#child.on('exit', (code, signal) => {
+      this.#exitObserved = true;
       this.#exit = exitObservation(code, signal);
-      this.#fail(this.error('transport_closed'), 'transport_closed');
+    });
+    this.#child.on('close', () => {
+      this.#closeObserved = true;
+      this.#transportFailed('transport_closed');
     });
     const lines = createInterface({ input: this.#child.stdout });
-    lines.on('error', () => this.#fail(this.error('transport_error')));
-    lines.on('close', () => this.#fail(this.error('transport_closed'), 'transport_closed'));
+    lines.on('error', () => this.#transportFailed('transport_error'));
+    lines.on('close', () => this.#transportFailed('transport_closed'));
     lines.on('line', (line) => {
+      this.#checkTime?.();
       if (line.length > 4_000_000) { this.#fail(); return; }
       try {
         const packet = record(JSON.parse(line));
@@ -272,7 +293,19 @@ export class CodexAppServerClient {
           }
           else if (packet['result'] === null || typeof packet['result'] !== 'object' || Array.isArray(packet['result'])) {
             pending?.reject(this.error('invalid_protocol'));
-          } else pending?.resolve(record(packet['result']));
+          } else if (pending) {
+            const result = record(packet['result']);
+            const turnId = record(result['turn'])['id'];
+            if (pending.turnStart && typeof turnId === 'string' && turnId && !this.#error) {
+              this.#activityTurn = { threadId: pending.turnStart.threadId, turnId };
+              // Some notifications precede the turn/start reply. Count only
+              // the now-acknowledged turn, at each packet's arrival time.
+              for (const queued of this.#notifications.slice(pending.turnStart.firstNotification)) {
+                this.#observeActivity(queued.packet, queued.at);
+              }
+            }
+            pending.resolve(result);
+          }
         } else if (typeof packet['method'] === 'string') {
           // Never approve escalations, shell commands, edits, or dynamic tools.
           if (packet['id'] !== undefined) {
@@ -280,31 +313,59 @@ export class CodexAppServerClient {
             this.#fail();
           } else {
             if (this.#notifications.length >= 4096) { this.#fail(); return; }
-            this.#notifications.push(packet); this.#wake?.();
+            const at = performance.now();
+            this.#observeActivity(packet, at);
+            this.#notifications.push({ packet, at }); this.#wake?.();
           }
         }
       } catch { this.#fail(); }
     });
   }
-  watch(timeoutMs: number, signal?: AbortSignal, startupTimeoutMs?: number, started = performance.now()): void {
+  #observeActivity(packet: RecordValue, at: number): void {
+    const method = packet['method'];
+    if (this.#error || !this.#activityTurn || (method !== 'item/started' && method !== 'item/completed')) return;
+    const params = record(packet['params']);
+    if (params['threadId'] !== this.#activityTurn.threadId || params['turnId'] !== this.#activityTurn.turnId) return;
+    const { type, id } = record(params['item']);
+    if (typeof id !== 'string' || !id || (type !== 'commandExecution' && type !== 'fileChange' &&
+        type !== 'agentMessage' && type !== 'reasoning')) return;
+    const key = JSON.stringify([method, id]);
+    if (this.#activityItems.has(key)) return;
+    this.#activityItems.add(key);
+    this.#activity = { at, kind: method === 'item/completed' ? 'waiting_for_model'
+      : type === 'commandExecution' ? 'running_command' : type === 'fileChange' ? 'editing_files' : 'waiting_for_model' };
+  }
+  watch(timeoutMs: number, signal?: AbortSignal, startupTimeoutMs?: number, options: DeadlineOptions = {}, started = performance.now()): void {
     this.unwatch();
+    this.#recoverTimeout = options.recoverTimeout === true;
+    this.#activity = this.#activityTurn = undefined;
+    this.#activityItems.clear();
     const remaining = (budget: number) => Math.max(0, budget - (performance.now() - started));
     const abort = () => this.#fail(this.#lossRecovery
       ? this.error('canceled', false) : new DOMException('Codex session was cancelled.', 'AbortError'));
+    const timeout = (now: number) => {
+      if (this.#error || this.#closed) return;
+      const activity: CodexTimeoutActivity = {
+        lastActivity: this.#activity?.kind ?? 'unknown',
+        lastActivityAgeMs: this.#activity ? Math.max(0, now - this.#activity.at) : null
+      };
+      this.#fail(this.#lossRecovery || this.#recoverTimeout
+        ? new CodexSessionError('timeout', this.stage, 'session_timeout')
+        : new ProviderConnectionError('timeout', 'Codex app-server timed out.'), 'pre_submit_timeout');
+      try { options.onSessionTimeout?.(activity); } catch { /* Observability cannot affect settlement. */ }
+    };
     this.#checkTime = () => {
-      const elapsed = performance.now() - started;
+      const now = performance.now();
+      const elapsed = now - started;
       if (signal?.aborted) abort();
-      else if (elapsed >= timeoutMs) this.#fail(this.#lossRecovery ?
-        new CodexSessionError('timeout', this.stage, 'session_timeout') :
-        new ProviderConnectionError('timeout', 'Codex app-server timed out.'), 'pre_submit_timeout');
+      else if (elapsed >= timeoutMs) timeout(now);
       else if (startupTimeoutMs !== undefined && elapsed >= startupTimeoutMs) this.#fail(this.error('startup_no_reply'));
     };
     // Timers enforce the deadline even while there is no RPC or notification.
     // The monotonic check also makes cancellation and the full deadline win ties.
     const full = setTimeout(() => {
       if (signal?.aborted) abort();
-      else this.#fail(this.#lossRecovery ? new CodexSessionError('timeout', this.stage, 'session_timeout')
-        : new ProviderConnectionError('timeout', 'Codex app-server timed out.'), 'pre_submit_timeout');
+      else timeout(performance.now());
     }, remaining(timeoutMs));
     if (startupTimeoutMs !== undefined && startupTimeoutMs < timeoutMs) {
       const startup = setTimeout(() => {
@@ -341,6 +402,10 @@ export class CodexAppServerClient {
   error(kind: CodexSessionFailureKind, retry = true, stage = this.stage): CodexSessionError {
     return new CodexSessionError(this.#lossRecovery && retry ? 'codex_session_lost' : 'process_launch_failed', stage, kind, this.#exit);
   }
+  #transportFailed(kind: 'transport_error' | 'transport_closed'): void {
+    this.#checkTime?.();
+    this.#fail(this.error(kind), kind);
+  }
   #fail(error: Error = this.error('invalid_protocol'), reason: NativeResumeRefusalReason = 'transport_error'): void {
     if (!this.#error) this.#unavailable = reason;
     this.#error ??= error;
@@ -356,26 +421,34 @@ export class CodexAppServerClient {
     try { this.assertAvailable(); } catch (error) { return Promise.reject(error); }
     const id = ++this.#id;
     return new Promise((resolve, reject) => {
+      const wire = JSON.stringify({ id, method, params }) + '\n';
       this.#pending.set(id, { resolve, reject,
-        ...(method === 'thread/resume' && typeof params['threadId'] === 'string' ? { resumeId: params['threadId'] } : {})
+        ...(method === 'thread/resume' && typeof params['threadId'] === 'string' ? { resumeId: params['threadId'] } : {}),
+        ...(method === 'turn/start' && typeof params['threadId'] === 'string'
+          ? { turnStart: { threadId: params['threadId'], firstNotification: this.#notifications.length } } : {})
       });
-      this.#child.stdin.write(JSON.stringify({ id, method, params }) + '\n');
+      if (method === 'turn/start') this.#activity = { kind: 'waiting_for_model', at: performance.now() };
+      this.#child.stdin.write(wire);
     });
   }
-  async next(): Promise<RecordValue> {
+  assertTurnDeadline(): void {
     this.#checkTime?.();
-    if (this.#error instanceof ProviderConnectionError && this.#error.code === 'timeout' ||
-        this.#error instanceof CodexSessionError && this.#error.kind === 'canceled' || this.#error?.name === 'AbortError') throw this.#error;
-    while (this.#notifications.length === 0) {
+    if ((this.#error instanceof ProviderConnectionError && this.#error.code === 'timeout') ||
+        (this.#error instanceof CodexSessionError && this.#error.kind === 'canceled') ||
+        this.#error?.name === 'AbortError') throw this.#error;
+  }
+  async next(): Promise<RecordValue> {
+    for (;;) {
+      this.assertTurnDeadline();
+      const next = this.#notifications.shift();
+      this.#wake = undefined;
+      if (next) return next.packet;
       if (this.#error) throw this.#error;
       await new Promise<void>((resolve) => { this.#wake = resolve; });
     }
-    const packet = this.#notifications.shift();
-    this.#wake = undefined;
-    return packet ?? {};
   }
   drainNotifications(): RecordValue[] {
-    return this.#notifications.splice(0);
+    return this.#notifications.splice(0).map(({ packet }) => packet);
   }
   close(): void {
     if (this.#closed) return;
@@ -386,7 +459,8 @@ export class CodexAppServerClient {
     void this.drain();
   }
   drain(): Promise<boolean> {
-    return this.#drain ??= drainWriter(this.#child, this.#group, () => this.#closeObserved).then(stopped => {
+    return this.#drain ??= drainWriter(this.#child, this.#group,
+      () => this.#closeObserved && (this.#exitObserved || this.#child.pid === undefined)).then(stopped => {
       if (!stopped) {
         this.#child.stdin.destroy();
         this.#child.stdout.destroy();
@@ -396,12 +470,22 @@ export class CodexAppServerClient {
     });
   }
   async settleFailure(error: unknown): Promise<Error> {
-    const observed = interruption(error, this.stage);
+    const deadline = this.#error instanceof CodexSessionError && this.#error.kind === 'session_timeout';
+    const observed = interruption(deadline ? this.#error : error, this.stage);
     this.close();
-    if (!this.#lossRecovery) return observed;
-    if (!await this.drain()) return new CodexSessionError('runner_close_failed', this.stage, 'stop_unproved', this.#exit);
+    if (!this.#lossRecovery && !(deadline && this.#recoverTimeout)) return observed;
+    // A supervised deadline still requires the host's writer release receipt.
+    // Local bridge exit cannot prove release of the supervised descendant group.
+    if (deadline && this.#recoverTimeout && this.#supervised) return observed;
+    const drained = await this.drain();
+    // Codex runs each command in its own process group and stops them only when it exits by
+    // itself. After a forced kill, a command can still be writing to the workspace.
+    const forced = deadline && this.#recoverTimeout && this.#exit.signal === 'SIGKILL';
+    if (!drained || forced || (deadline && !this.#group && !this.#supervised && this.#child.pid !== undefined)) {
+      return new CodexSessionError('runner_close_failed', this.stage, 'stop_unproved', this.#exit, deadline);
+    }
     return observed instanceof CodexSessionError
-      ? new CodexSessionError(observed.code, observed.stage, observed.kind, { ...this.#exit, ...observed.observation })
+      ? new CodexSessionError(observed.code, observed.stage, observed.kind, { ...this.#exit, ...observed.observation }, observed.sessionTimedOut)
       : observed;
   }
 }
@@ -440,7 +524,10 @@ function codexAccountFingerprint(account: RecordValue): string | undefined {
 
 export function codexAuthProbe(binary: string, authMode: CodexAuthMode = 'enterprise_sign_in'): CodexAuthProbe {
   return async (input) => {
-    const client = await openCodexAppServer({ binary, env: input.env, ...(input.cwd !== undefined ? { cwd: input.cwd } : {}), ...(input.signal !== undefined ? { signal: input.signal } : {}) });
+    const client = await openCodexAppServer({ binary, env: input.env,
+      ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+      ...(input.signal ? { signal: input.signal } : {}),
+      ...(input.onSessionTimeout ? { onSessionTimeout: input.onSessionTimeout } : {}) });
     try {
       let accountFingerprint: string | undefined;
       await checkAccount(client, authMode, undefined, account => { accountFingerprint = codexAccountFingerprint(account); });
@@ -564,6 +651,8 @@ export function codexSessionLaunch(binary: string, observeProbeCommand?: (item: 
       ...(retention?.supervisedProcess ? { supervisedProcess: retention.supervisedProcess } : {}),
       env: { ...options.env, ...retention?.scopeEnvironment }, timeoutMs: options.timeoutMs ?? 600_000,
       ...(options.lossRecovery ? { lossRecovery: true } : {}),
+      ...(options.recoverTimeout ? { recoverTimeout: true } : {}),
+      ...(options.onSessionTimeout ? { onSessionTimeout: options.onSessionTimeout } : {}),
       ...(options.startupTimeoutMs === undefined ? {} : { startupTimeoutMs: options.startupTimeoutMs }),
       ...(options.signal !== undefined ? { signal: options.signal } : {}) });
     let accounting: CodexUsage | undefined;
@@ -572,7 +661,7 @@ export function codexSessionLaunch(binary: string, observeProbeCommand?: (item: 
     try {
       client.stage = 'account';
       if (previous) client.watch(options.timeoutMs ?? 600_000, options.signal,
-        options.lossRecovery ? options.startupTimeoutMs ?? 30_000 : undefined);
+        options.lossRecovery ? options.startupTimeoutMs ?? 30_000 : undefined, options);
       let accountFingerprint: string | undefined;
       const isolation = await checkAccount(client, options.auth.mode, retention?.verifyAccount, account => {
         accountFingerprint = codexAccountFingerprint(account);
@@ -654,8 +743,8 @@ export function codexSessionLaunch(binary: string, observeProbeCommand?: (item: 
       const turn = record(turnResponse['turn']);
       const turnId = turn['id'];
       if (typeof turnId !== 'string' || !turnId) throw client.error('invalid_protocol');
-      client.acknowledgeTurn();
       accounting.ownTurn(turnId);
+      client.acknowledgeTurn();
       yield { type: 'skills_delivered', refs: (options.skills ?? []).map(skill => skill.ref) };
       let finalText: string | undefined;
       const seen = new Set<string>();
@@ -679,6 +768,8 @@ export function codexSessionLaunch(binary: string, observeProbeCommand?: (item: 
             yield { type: 'tool_call', tool: { name: String(item['type']) }, completed: packet['method'] === 'item/completed' };
           }
         } else if (packet['method'] === 'turn/completed') {
+          client.assertTurnDeadline();
+          options.signal?.throwIfAborted();
           const ownedTurn = record(params['turn']);
           const status = ownedTurn['status'];
           if (status !== 'completed') {
@@ -696,6 +787,7 @@ export function codexSessionLaunch(binary: string, observeProbeCommand?: (item: 
             try { structuredOutput = JSON.parse(finalText); }
             catch { throw new ProviderProtocolError('structured_result_invalid', 'Codex final output is not JSON.'); }
           }
+          client.assertTurnDeadline();
           if (options.lossRecovery && !memory) {
             client.close();
             if (!await client.drain()) throw new CodexSessionError('runner_close_failed', client.stage, 'stop_unproved');

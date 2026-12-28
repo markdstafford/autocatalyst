@@ -21,6 +21,7 @@ import type {
   AgentConnectionTelemetryContext
 } from './agent-provider-adapter.js';
 import {
+  CodexSessionError,
   ProviderConfigurationError,
   ProviderConnectionError
 } from './agent-provider-adapter.js';
@@ -615,6 +616,23 @@ describe('createAgentOrchestratorRunner', () => {
   });
 
   describe('telemetry end event fields', () => {
+    it.each([true, false])('keeps the measured timeout independently of unproved shutdown (usage=%s)', async observed => {
+      const failure = new CodexSessionError('runner_close_failed', 'active_turn', 'stop_unproved', {}, true);
+      const tokens = { input: 4, output: 2, cacheRead: 1, cacheWrite: 0 };
+      const { options } = makeOrchestratorOptions({
+        streamError: failure, sessionMetadata: { tokenUsage: observed ? { available: true, tokens } : { available: false } }
+      });
+      let now = 0;
+      const runner = createAgentOrchestratorRunner({ ...options, clock: () => (now += 125) });
+      await expect(collectEvents(runner, makeRunInput())).rejects.toBe(failure);
+      expect(await runner.getSessionMetadata?.()).toMatchObject({
+        outcome: 'timeout', usageAvailable: observed,
+        startedAt: new Date(125).toISOString(), endedAt: new Date(250).toISOString(),
+        ...(observed ? { tokens } : {})
+      });
+      if (!observed) expect(await runner.getSessionMetadata?.()).not.toHaveProperty('tokens');
+    });
+
     it('emits durationMs, outcome, and degradedCapabilities in session_end', async () => {
       const runId = 'run_test_1';
       const emitMock = vi.fn();

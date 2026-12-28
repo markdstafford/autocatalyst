@@ -11,7 +11,7 @@ import type {
   AgentTokenUsage,
   ResolvedAgentRunnerProfile
 } from './agent-provider-adapter.js';
-import { ProviderConfigurationError, ProviderConnectionError } from './agent-provider-adapter.js';
+import { CodexSessionError, ProviderConfigurationError, ProviderConnectionError } from './agent-provider-adapter.js';
 import type { Runner, RunnerCloseResult, RunnerRunInput, RunnerSessionMetadata } from './runner.js';
 import { RunnerProtocolError } from './runner.js';
 
@@ -209,7 +209,8 @@ export function createAgentOrchestratorRunner(options: CreateAgentOrchestratorRu
           );
         }
       } catch (err) {
-        outcome = err instanceof ProviderConnectionError && err.code === 'timeout' ? 'timeout'
+        outcome = (err instanceof ProviderConnectionError && err.code === 'timeout') ||
+          (err instanceof CodexSessionError && err.sessionTimedOut) ? 'timeout'
           : err instanceof Error && err.name === 'AbortError' ? 'cancelled' : 'failed';
         throw err;
       } finally {
@@ -224,9 +225,8 @@ export function createAgentOrchestratorRunner(options: CreateAgentOrchestratorRu
         // Session close is intentionally NOT called here. Closing is delegated
         // entirely to the public close() method so the execution entry point
         // can observe close failures and surface runner_close_failed on clean
-        // paths. On error paths the entry point's finally still calls close(),
-        // and its catch block suppresses the close error when a stream error is
-        // already in flight.
+        // paths. The entry point still closes on stream errors; repair and
+        // recoverable Codex deadlines must not hide a failed writer shutdown.
 
         const endedAtMs = clock();
         const endedAtIso = new Date(endedAtMs).toISOString();
