@@ -47,6 +47,8 @@ export interface CodeHostPullRequestFacts {
   readonly url: string;
   readonly state: PullRequestState;
   readonly branch: string;
+  readonly mergedAt?: string | undefined;
+  readonly closingIssueUrls?: readonly string[] | undefined;
   readonly draft?: boolean | undefined;
   readonly content?: PullRequestContent;
   readonly headSha?: string | undefined;
@@ -69,6 +71,7 @@ export interface CreateCodeHostPullRequestInput {
 
 export interface ReadCodeHostPullRequestInput {
   readonly withContent?: true;
+  readonly withClosingIssues?: true;
   readonly deadlineMs?: number;
   readonly target: CodeHostTarget;
   readonly number: number;

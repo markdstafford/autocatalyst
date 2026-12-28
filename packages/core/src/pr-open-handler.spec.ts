@@ -71,6 +71,8 @@ function makeProject(overrides: Partial<Project> = {}): Project {
     repoUrl: 'https://github.com/example/demo',
     hostRepository: { provider: 'github', owner: 'example', name: 'demo', url: 'https://github.com/example/demo' },
     workspaceRootOverride: null,
+    allowUnsandboxedHostVerification: false,
+    nativeVerificationConcurrency: 1,
     issueTrackerSetting: null,
     codeHostSetting: {
       provider: 'github',
@@ -337,6 +339,14 @@ describe('handlePullRequestOpen', () => {
     expect(checkpoint.idempotent).toBe(false);
 
     expect(result.run.currentStep).toBe('pr.human_review');
+  });
+
+  it('does not contact the host or fall through to creating a replacement for a recorded close', async () => {
+    const { deps, read, create, findByBranch } = makeDeps({ existingPullRequest: makePullRequest({ state: 'closed' }) });
+    await expect(handlePullRequestOpen('run_1', makeRun().tenant, deps)).rejects.toMatchObject({ code: 'pull_request_recovery_pr_not_open' });
+    expect(read).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+    expect(findByBranch).not.toHaveBeenCalled();
   });
 
   it('is idempotent when an open PR already exists — refreshes via codeHost.read, skips create, and emits event', async () => {

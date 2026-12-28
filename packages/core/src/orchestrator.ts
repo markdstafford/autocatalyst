@@ -44,7 +44,7 @@ import { workflowOwnedSteps } from './run-transition.js';
 import { StaleDispatchError, type CommitDispatchResult } from './dispatch-result-commits.js';
 import { convergenceCheckpointSchema, projectIssueMetadata, type ConvergenceCheckpoint } from '@autocatalyst/api-contract';
 import { randomUUID } from 'node:crypto';
-import { exactRepairBinding, findCurrentRepair, type RepairDecision, type RepairMove, type RepairRepository } from './pr-ci-repair.js';
+import { exactRepairBinding, findCurrentRepair, matchesRepairReceipt, type RepairDecision, type RepairMove, type RepairRepository } from './pr-ci-repair.js';
 import { repairHostCommits, repairIntegrationStep, repairOccurrence, repairReturn, type RepairAdmission, type RepairAttempt, type RepairHostCommit, type RepairLaneStore,
   type RepairPosition } from './repair-lane.js';
 import { noCommittedRepairEdit, validatedTestEditEvidence, withoutTestEditEvidence } from './repair-test-edit-checkpoint.js';
@@ -111,18 +111,28 @@ import type {
   RunWorkspaceMetadataRepository,
   TopicRepository
 } from './domain-repositories.js';
-import type { ResolveCodeHostCredential } from './code-host.js';
+import type { CodeHostPullRequestFacts, ResolveCodeHostCredential } from './code-host.js';
 import type { CodeHostRegistry } from './code-host-registry.js';
 import type { RunWorkspaceGitPort } from './run-workspace-git.js';
 import { handlePullRequestOpen, matchesPublication } from './pr-open-handler.js';
 import { admitVerification, declarationPinSchema, pendingVerificationExecution, pinDeclaration, priorOccurrence, recordVerificationExecution, verificationExecutorMatches, phaseAttempt, isNativeRecheckReason, interruptedPhases, verificationPhaseResults, repairHandoff, repairLastCheck, verificationCheckpoint, verificationRecovery, verificationRecoverySchema, verificationReference,
   verificationSatisfied, verificationSlot, unstartedPhases, type VerificationCheckpoint, type VerificationExecutionPort,
   type VerificationRepairHandoff, type RepairLastCheck } from './run-verification.js';
-import { fullGitSha, initialPullRequestBase, publicationAttestation, publicationAttestationSchema, publicationEpoch, resolveIntegrationBinding, resolvePublicationBinding, resolvePublicationProject, type PublicationGitPort, type PublicationWorkspace } from './pr-publication.js';
+import { fullGitSha, initialPullRequestBase, publicationAttestation, publicationAttestationSchema, publicationEpoch, publicationPushReceiptSchema, resolveIntegrationBinding, resolvePublicationBinding, resolvePublicationProject, type PublicationGitPort, type PublicationWorkspace } from './pr-publication.js';
 import { buildCumulativeImplementationSummary, buildImplementationSummaryRoundInputs, hasFreshBuildIntent,
   normalBuildHistory, publicBuildCheckpoint, readBuildHandoffOccurrence, readStoredBuildSummary } from './implementation-summary.js';
 import {
+  completeKnownMerge,
   detectPullRequestMerges,
+  linkMergedPullRequest,
+  prConflict,
+  pullRequestTargetCurrent,
+  trackedMergeCheckpoint,
+  validMergeTime,
+  samePullRequest,
+  unavailablePullRequest,
+  type PerOutcome,
+  type TrackedSource,
   refreshPullRequest,
   type PullRequestStatusReconciliationResult,
   type RefreshPullRequestDependencies,
@@ -390,6 +400,7 @@ export interface Orchestrator {
   workspaceHeld?(input: DispatchRunInput): Promise<boolean>;
   detectMerges(tenant: string, admitCiRepair?: boolean): Promise<PullRequestStatusReconciliationResult>;
   refreshRunPullRequest(input: DispatchRunInput): Promise<RefreshPullRequestOutcome>;
+  linkRunPullRequest(input: DispatchRunInput & { url: string }): Promise<RefreshPullRequestOutcome>;
   /** Serialize the repository's failed-only reopen, without admitting the run for dispatch. */
   reopenFailedRun(input: RecoverFailedRunInput, tenant: string): Promise<RecoverFailedRunResult>;
   /**
@@ -4813,6 +4824,42 @@ export class DefaultOrchestrator implements Orchestrator {
     return binding !== null && await this.#pullRequestOpenDependencies?.publicationGit?.workspaceHeld?.(binding.workspace) === true;
   }
 
+  async #pullRequestRunBusy(run: Run, allowSettledRepair = false): Promise<boolean> {
+    const scope = { runId: run.id, tenant: run.tenant };
+    if (this.#dispatchReservations.has(this.#mutationKey(scope)) ||
+        this.#dispatchQueue.hasWorkForRun(run.id) || await this.workspaceHeld(scope)) return true;
+    if (this.#runSteps) {
+      const history = await this.#runSteps.listByRun(run.id);
+      const latest = [...history].sort((a, b) => b.occurrence.index - a.occurrence.index)
+        .map(verificationCheckpoint).find(checkpoint => checkpoint?.activity.kind === 'project_verification');
+      // A cancel/restart may leave a recorded owner even when the process queue is empty.
+      if (latest?.workspaceHold || latest?.activity.executorCleanup === 'inspection_required' ||
+          latest?.activity.outcome === 'running' && (latest.nativeIntent?.phase === 'executing' ||
+            latest.activity.executor?.kind === 'local_ubuntu_vm')) return true;
+    }
+    const deps = this.#pullRequestOpenDependencies;
+    const lane = await deps?.repairLane?.store.active(run.id);
+    if (lane && (!allowSettledRepair || !await this.#repairLaneSettled(run, lane))) return true;
+    const legacy = findCurrentRepair(await deps?.repair?.repository.listByRun(run.id, run.tenant) ?? []);
+    if (!legacy) return false;
+    if (!allowSettledRepair) return true;
+    if (legacy.state === 'awaiting_human' && legacy.ownerEpoch === null) return false;
+    if (legacy.state !== 'publishing' || !deps || (await this.#openRunStep(run))?.id !== legacy.currentStepId) return true;
+    const pr = await deps.pullRequests.findByRun(run.id);
+    return !pr || pr.id !== legacy.pullRequestId || !matchesRepairReceipt(legacy.pushReceipt, pr, legacy.publishHeadSha);
+  }
+
+  async #repairLaneSettled(run: Run, lane: RepairAttempt): Promise<boolean> {
+    if (lane.state === 'awaiting_human' && lane.ownerEpoch === null) return true;
+    if (lane.state !== 'publishing' || lane.evidence.pr?.draft || !lane.evidence.pr) return false;
+    // Publication can be idle while it awaits host confirmation of an already verified push.
+    // A publishing state or an empty dispatch queue alone is not evidence of a finished write.
+    const step = await this.#openRunStep(run);
+    const receipt = publicationPushReceiptSchema.safeParse(checkpointFields(step?.checkpointResult)['receipt']);
+    return step?.id === lane.stepId && receipt.success && receipt.data.runId === run.id &&
+      receipt.data.repository === lane.evidence.pr.repository && receipt.data.branch === lane.evidence.pr.branch;
+  }
+
   #pullRequestLifecycleDependencies(): RefreshPullRequestDependencies {
     const deps = this.#pullRequestOpenDependencies;
     if (deps === undefined) {
@@ -4821,10 +4868,14 @@ export class DefaultOrchestrator implements Orchestrator {
     const { repair, repairLane: lane, ...lifecycleDeps } = deps;
     return {
       ...lifecycleDeps,
-      reconcileRecovery: (run, pr, deadline, allowance) => this.#reconcileRepairRecovery(run, pr, deadline, allowance),
-      reconcileDraft: (run, pr, deadline, admit, allowance) => this.#reconcileDraft(run, pr, deadline, admit, allowance),
-      refreshDraft: async (run, pr) => { await this.#observeDraft(run, pr, Date.now() + 15_000); },
-      ...(lane ? { batchCursor: this.#batchCursor, repairLane: {
+      reconcileRecovery: (run, pr, deadline, allowance, source) => this.#reconcileRepairRecovery(run, pr, deadline, allowance, source),
+      reconcileDraft: (run, pr, deadline, admit, allowance, source) => this.#reconcileDraft(run, pr, deadline, admit, allowance, source),
+      batchCursor: this.#batchCursor,
+      busy: (run, allowSettledRepair) => this.#pullRequestRunBusy(run, allowSettledRepair),
+      onComplete: async (prior, result) => this.#publishEvent({
+        ...result, runId: prior.id, tenant: prior.tenant, fromStep: prior.currentStep, toStep: 'done', directive: 'advance'
+      }),
+      ...(lane ? { repairLane: {
         nextReadGeneration: gate => this.#nextCiReadGeneration(publishedCiGeneration(gate)),
         accept: (run, pr, gate, observation, generation, deadlineMs, allowance) =>
           this.#acceptPublishedCi(run, pr, gate, observation, generation, deadlineMs, allowance),
@@ -4852,16 +4903,13 @@ export class DefaultOrchestrator implements Orchestrator {
         diagnosticsMeasured: fields => this.#logger?.info?.('CI job diagnostics enrichment finished.', {
           event: 'repair_ci_job_enrichment', ...fields
         }),
-        terminal: async (run, pr, state) => {
+        terminal: async (run, pr, facts, source, sourceStepId) => {
           const current = await this.#runs.findById(run.id);
           const attempt = await lane.store.active(run.id);
-          if (!current || attempt?.evidence.pr?.id !== pr.id) return false;
-          await this.#moveLane(current, { attempt, state: 'superseded', terminalPr: state,
-            nextStep: state === 'merged' ? 'done' : 'failed',
-            ...(state === 'closed' ? { failure: { reason: 'pull_request_closed_without_merge' } } : {}),
-            ...(attempt.state === 'claimed' || current.currentStep === 'repair' ? { hold: true } : {}) }, state === 'merged' ? 'advance' : 'fail');
-          this.#signalCommittedCancellation({ tenant: run.tenant, runId: run.id });
-          this.#scheduleLaneDrain(current);
+          if (!current || !attempt || attempt.stepId !== sourceStepId || attempt.evidence.pr?.id !== pr.id ||
+              attempt.evidence.pr.draft || !await this.#repairLaneSettled(current, attempt)) return false;
+          const initial = trackedMergeCheckpoint(run, sourceStepId, facts, this.#repairClock(), source);
+          await this.#moveLane(current, { attempt, state: 'superseded', terminalPr: 'merged', nextStep: 'done', initial }, 'advance');
           return true;
         },
         wakePublication: async (run, observation) => this.#withRunMutation({ runId: run.id, tenant: run.tenant }, async (_apply, admit) => {
@@ -4872,7 +4920,7 @@ export class DefaultOrchestrator implements Orchestrator {
               await this.#dispatchSourceMatches({ run, runStep: step })) await admit({ run, runStep: step }, true);
         })
       } } : {}),
-      ...(repair !== undefined ? { batchCursor: this.#batchCursor, repair: {
+      ...(repair !== undefined ? { repair: {
         ...repair,
         wake: (run: Run) => this.#wakeRepair(run),
         diagnostic: (event: string, fields: Record<string, unknown>) => this.#logger?.warn('CI repair observation.', { event, ...fields }),
@@ -5243,7 +5291,8 @@ export class DefaultOrchestrator implements Orchestrator {
   }
 
   async #observeDraft(run: Run, pr: PullRequest, deadlineMs: number, approve?: { stepId: string; sha: string },
-    admitRepair = false, allowance?: { remainingMs: number }): Promise<DraftApprovalProof | undefined> {
+    admitRepair = false, allowance?: { remainingMs: number }, source: TrackedSource = 'refresh'
+  ): Promise<{ proof?: DraftApprovalProof | undefined; outcome?: PerOutcome } | undefined> {
     const step = await this.#openRunStep(run);
     const gate = draftReview(step);
     if (!step || !gate || pr.tenant !== run.tenant || pr.id !== gate.pullRequestId ||
@@ -5266,7 +5315,7 @@ export class DefaultOrchestrator implements Orchestrator {
       const observed = await port.observeCi({ target: binding.target, credential: binding.credential, number: pr.number, deadlineMs,
         draftCheckNames: names, allChecks: true, checkNames: names.filter(name => !filter || filter.includes(name)) });
       if (!matchesDraftIdentity(observed.facts, binding, pr)) return { kind: 'mismatch' as const };
-      if (observed.facts.state !== 'open') return { kind: 'terminal' as const, state: observed.facts.state };
+      if (observed.facts.state !== 'open') return { kind: 'terminal' as const, facts: observed.facts };
       if (observed.facts.draft !== true || await git.readSource(binding.workspace) !== gate.candidateSha) return { kind: 'mismatch' as const };
       // The provider can briefly return an older head after a confirmed update.
       // That read is not evidence about this candidate, even if its checks pass.
@@ -5280,28 +5329,35 @@ export class DefaultOrchestrator implements Orchestrator {
       return { kind: 'checked' as const, state: checkedDraftState(checks, names), checks, observed };
     })().catch(() => null) : null;
     const accepted = await this.#withRunMutation({ runId: run.id, tenant: run.tenant }, async (apply, admit) => {
-      if (!await this.#dispatchSourceMatches({ run, runStep: step })) return;
+      if (!await this.#dispatchSourceMatches({ run, runStep: step })) {
+        return { outcome: prConflict(await this.#pullRequestRunBusy(run) ? 'run_busy' : 'binding_changed') };
+      }
       const current = await this.#openRunStep(run);
       const latest = draftReview(current);
       const livePr = await this.#pullRequestOpenDependencies?.pullRequests.findByRun(run.id);
       if (!current || !latest || latest.generation !== gate.generation || generation <= (latest.ci?.generation ?? 0) ||
-          livePr?.id !== pr.id || livePr.publicationStage !== 'draft' || livePr.state !== 'open' ||
-          livePr.draft?.headSha !== gate.candidateSha) return;
+          !livePr || !samePullRequest(livePr, pr) || livePr.publicationStage !== 'draft' ||
+          livePr.draft?.headSha !== gate.candidateSha) return { outcome: prConflict('binding_changed') };
+      if (outcome?.kind === 'terminal' && transport) {
+        if (Date.now() >= deadlineMs) return { outcome: unavailablePullRequest };
+        const project = await resolvePublicationProject(run, transport.deps);
+        if (!sameDraftPolicy(run, project)) return { outcome: prConflict('binding_changed') };
+        return { outcome: await this.#commitDraftTerminal(run, pr, current.id, transport.binding.project, outcome.facts, source) };
+      }
+      if (await this.#pullRequestRunBusy(run)) return { outcome: prConflict('run_busy') };
+      if (pr.state !== 'open') return { outcome: pr.state === 'merged' ? unavailablePullRequest : { kind: 'closed' } as const };
       const liveBinding = transport && await this.#ownsDraftOperation({ run, runStep: step }, transport);
       if (liveBinding && outcome?.kind === 'drift') {
         const moved = await this.#refreshDraftTarget(run, current, gate.candidateSha, apply);
         await admit(moved);
         return;
       }
-      if (liveBinding && (outcome?.kind === 'terminal' || outcome?.kind === 'mismatch')) {
-        if (outcome.kind === 'terminal') await transport!.deps.pullRequests.updateState({
-          runId: run.id, tenant: run.tenant, state: outcome.state, expectedState: 'open', updatedAt: this.#repairClock()
-        });
-        const code = outcome.kind === 'terminal' ? 'draft_no_longer_open' : 'draft_binding_changed';
+      if (liveBinding && outcome?.kind === 'mismatch') {
+        const code = 'draft_binding_changed';
         await apply({ runId: run.id, tenant: run.tenant, expectedStepId: current.id, origin: 'system', directive: 'fail',
           reason: code, checkpointResult: { ...checkpointFields(current.checkpointResult), kind: 'draft_stop', code,
             draftSource: gate.candidateSha, timestamp: this.#repairClock() } }, { run, runStep: current });
-        return;
+        return { outcome: prConflict('binding_changed') };
       }
       const checked = liveBinding && outcome?.kind === 'checked' ? outcome : null;
       const lane = this.#pullRequestOpenDependencies?.repairLane;
@@ -5354,7 +5410,7 @@ export class DefaultOrchestrator implements Orchestrator {
       const rerunObservation = checked && checked.state !== 'unavailable' ? checked.observed : { failures: null };
       return { proof, admission: { plan, observed: rerunObservation, eligible: eligible ?? [], livePr, binding, filter, savedReview } };
     });
-    if (!accepted?.admission || !transport) return accepted?.proof;
+    if (!accepted?.admission || !transport) return accepted;
     const { plan, observed, eligible, livePr, binding, filter, savedReview } = accepted.admission;
     const decision = await this.#reconcileCiRerun({
       run, pr: livePr, gate: savedReview, bound: binding, generation, deadlineMs,
@@ -5371,7 +5427,7 @@ export class DefaultOrchestrator implements Orchestrator {
         await transport.git.readTarget(transport.binding.workspace) === gate.targetSha &&
         !await transport.git.workspaceHeld?.(transport.binding.workspace)
     });
-    if (!decision?.admit || !('facts' in observed)) return accepted.proof;
+    if (!decision?.admit || !('facts' in observed)) return { proof: accepted.proof };
     const diagnostics = decision.availability === 'eligible' && allowance && eligible.length
       ? decision.diagnostics ?? await enrichCiFailure({ ...observed, kind: 'observed', repository: binding.repository,
         requiredPending: observed.requiredPending === true }, eligible, allowance, deadlineMs, this.#pullRequestLifecycleDependencies(), decision.maxEnrichmentMs) : undefined;
@@ -5403,7 +5459,7 @@ export class DefaultOrchestrator implements Orchestrator {
         await this.#invalidateRepairActivity(run);
       }
     });
-    return accepted.proof;
+    return { proof: accepted.proof };
   }
 
   async #matchesRepairFilter(run: Run, observed: readonly string[] | undefined): Promise<boolean> {
@@ -5411,12 +5467,12 @@ export class DefaultOrchestrator implements Orchestrator {
     return !!live && JSON.stringify(live.repairCheckNames ?? null) === JSON.stringify(observed ?? null);
   }
 
-  async #reconcileRepairRecovery(run: Run, pr: PullRequest, deadlineMs: number, allowance: { remainingMs: number }) {
+  async #reconcileRepairRecovery(run: Run, pr: PullRequest, deadlineMs: number, allowance: { remainingMs: number }, source: TrackedSource) {
     if (run.currentStep !== 'implementation.awaiting_input') return;
     const gate = await this.#openRunStep(run);
     const pause = readRepairRecovery(gate);
     if (!gate || !pause) return;
-    if (pause.pr?.id !== pr.id) return { kind: 'open' } as const;
+    if (pause.pr?.id !== pr.id) return prConflict('binding_changed');
     const pin = pause.pr;
     const deps = this.#pullRequestOpenDependencies!;
     const store = deps.repairLane?.store;
@@ -5432,12 +5488,12 @@ export class DefaultOrchestrator implements Orchestrator {
     const record = pending && latestCiReruns(history).get(pending.key);
     const generation = pending ? this.#nextCiReadGeneration(Math.max(record?.generation ?? 0, pending.generation)) : 0;
     const observation = await readPullRequest(run, pr, this.#pullRequestLifecycleDependencies(), true, deadlineMs,
-      !!pending, pending ? originalNames : undefined, draft?.requiredCheckNames);
+      source === 'reconcile' && !!pending, pending ? originalNames : undefined, draft?.requiredCheckNames);
     const exact = observation.kind === 'observed' && this.#matchesRecoveryObservation(pr, pin, observation);
     const samePause = async () => {
       const live = await this.#runs.findById(run.id);
       const current = live && !live.terminal && live.currentStep === gate.step ? await this.#openRunStep(live) : null;
-      return current?.id === gate.id && readRepairRecovery(current) ? current : undefined;
+      return current?.id === gate.id && JSON.stringify(readRepairRecovery(current)?.pr) === JSON.stringify(pin) ? current : undefined;
     };
     // A terminal state concerns the bound PR, not approval of the local
     // candidate or success on the previously published head.
@@ -5446,24 +5502,50 @@ export class DefaultOrchestrator implements Orchestrator {
       exactRepairBinding(observation.facts, pr, pin.repository) &&
       (!pin.draft || observation.facts.branch === pin.branch && observation.facts.baseBranch === pin.base &&
         observation.facts.headRepository?.toLowerCase() === pin.repository.toLowerCase());
-    if (terminalIdentity && observation.facts.state !== 'open') {
-      const terminalPr = observation.facts.state;
-      const terminal = await this.#withRunMutation(pr, async () => {
-        const current = await samePause();
-        if (!current) return;
-        const lane = await store?.active(run.id);
-        const nextStep = pin.draft || terminalPr === 'closed' ? 'failed' : 'done';
-        const reason = pin.draft ? 'draft_no_longer_open' : 'pull_request_closed_without_merge';
-        const moved = lane ? await this.#moveLane(run, { attempt: lane, expectedRecovery: current, state: 'superseded', terminalPr, nextStep,
-          ...(pending ? { checkpoint: closeCiReruns(current.checkpointResult, 'run_ended') } : {}),
-          ...(nextStep === 'failed' ? { failure: { reason } } : {}) }, nextStep === 'failed' ? 'fail' : 'advance')
-          : await store?.moveRecovery?.({ run, source: current, nextStep, terminalPr, pr: pin, now: this.#repairClock(), reason });
-        if (!lane && moved) await this.#publishLaneMove(run, moved, nextStep === 'failed' ? 'fail' : 'advance');
-        if (moved) this.#signalCommittedCancellation(pr);
-        return !!moved;
+    if (observation.kind === 'observed' && pr.state === 'merged' && observation.facts.state !== 'merged') return unavailablePullRequest;
+    if (observation.kind === 'observed' && observation.facts.state !== 'open') {
+      if (observation.facts.state === 'merged' && !validMergeTime(observation.facts.mergedAt)) return unavailablePullRequest;
+      if (!terminalIdentity || !observation.project) return prConflict('binding_changed');
+      const { facts, project } = observation;
+      if (facts.state === 'closed') return this.#withRunMutation(pr, async () => {
+        if (Date.now() >= deadlineMs) return unavailablePullRequest;
+        if (!await samePause() || !samePullRequest(await deps.pullRequests.findByRun(run.id), pr) ||
+            !await pullRequestTargetCurrent(run, project, deps)) return prConflict('binding_changed');
+        if (await this.#pullRequestRunBusy(run, true)) return prConflict('run_busy');
+        if (pr.state === 'open') await deps.pullRequests.updateState({
+          runId: run.id, tenant: run.tenant, expectedState: 'open', state: 'closed', updatedAt: this.#repairClock()
+        });
+        return { kind: 'closed' } as const;
       });
-      return { kind: terminal ? terminalPr : 'open' } as const;
+      return this.#withRunMutation(pr, async () => {
+        if (Date.now() >= deadlineMs) return unavailablePullRequest;
+        const current = await samePause();
+        if (!current || !samePullRequest(await deps.pullRequests.findByRun(run.id), pr) ||
+            !await pullRequestTargetCurrent(run, project, deps)) return prConflict('binding_changed');
+        if (await this.#pullRequestRunBusy(run, true)) return prConflict('run_busy');
+        const lane = await store?.active(run.id);
+        if (pin.draft) {
+          if (lane && (lane.stepId !== current.id || lane.evidence.pr?.id !== pr.id)) return prConflict('binding_changed');
+          const completed = await completeKnownMerge({
+            run, expectedPullRequest: pr, sourceStepId: current.id, project, facts, source,
+            ...(lane ? { parkedRepairId: lane.laneId } : {})
+          }, this.#pullRequestLifecycleDependencies());
+          return completed.kind === 'refreshed' ? { kind: 'merged' } as const
+            : completed.kind === 'not_found' ? { kind: 'internal_failure' } as const : completed;
+        }
+        if (lane && (lane.stepId !== current.id || lane.evidence.pr?.id !== pr.id)) return prConflict('binding_changed');
+        const now = this.#repairClock();
+        const initial = trackedMergeCheckpoint(run, current.id, facts, now, source);
+        const moved = lane ? await this.#moveLane(run, { attempt: lane, expectedRecovery: current, state: 'superseded',
+          terminalPr: 'merged', nextStep: 'done', initial,
+          ...(pending ? { checkpoint: closeCiReruns(current.checkpointResult, 'run_ended') } : {}) }, 'advance')
+          : await store?.moveRecovery?.({ run, source: current, nextStep: 'done', terminalPr: 'merged', pr: pin, initial,
+            now, reason: 'pull_request_merged' });
+        if (!lane && moved) await this.#publishLaneMove(run, moved, 'advance');
+        return moved ? { kind: 'merged' } as const : prConflict('binding_changed');
+      });
     }
+    if (source === 'refresh' || pr.state === 'closed') return observation.kind === 'observed' ? { kind: 'open' } as const : observation;
     if (!pending || !pause.ci) return observation.kind === 'observed' ? { kind: 'open' } as const : observation;
     const lane = await store?.active(run.id);
     const steps = this.#runSteps;
@@ -5559,39 +5641,58 @@ export class DefaultOrchestrator implements Orchestrator {
     return { kind: 'open' } as const;
   }
 
-  async #reconcileDraft(run: Run, pr: PullRequest, deadline: number, admitRepair: boolean, allowance: { remainingMs: number }) {
-    if (run.currentStep === 'implementation.human_review') {
-      await this.#observeDraft(run, pr, deadline, undefined, admitRepair, allowance);
-      return { kind: (await this.#pullRequestOpenDependencies?.pullRequests.findByRun(run.id))?.state ?? 'open' } as const;
+  /** Lock held; draft identity is checked by the caller against its publication binding. */
+  async #commitDraftTerminal(run: Run, pr: PullRequest, sourceStepId: string | null, project: Project,
+    facts: CodeHostPullRequestFacts, source: TrackedSource): Promise<PerOutcome> {
+    if (!await pullRequestTargetCurrent(run, project, this.#pullRequestOpenDependencies!)) return prConflict('binding_changed');
+    if (await this.#pullRequestRunBusy(run)) return prConflict('run_busy');
+    if (facts.state === 'merged') {
+      const result = await completeKnownMerge({
+        run, expectedPullRequest: pr, project, facts, sourceStepId, source, expectedBranch: pr.branch
+      }, this.#pullRequestLifecycleDependencies());
+      return result.kind === 'refreshed' ? { kind: 'merged' } : result.kind === 'not_found' ? { kind: 'internal_failure' } : result;
+    }
+    if (facts.state !== 'closed' || pr.state === 'merged') return unavailablePullRequest;
+    if (pr.state === 'open') await this.#pullRequestOpenDependencies!.pullRequests.updateState({
+      runId: run.id, tenant: run.tenant, expectedState: 'open', state: 'closed', updatedAt: this.#repairClock()
+    });
+    return { kind: 'closed' };
+  }
+
+  async #reconcileDraft(run: Run, pr: PullRequest, deadline: number, admitRepair: boolean, allowance: { remainingMs: number },
+    source: TrackedSource): Promise<PerOutcome> {
+    if (run.currentStep === 'implementation.human_review' && draftReview(await this.#openRunStep(run))) {
+      const checked = await this.#observeDraft(run, pr, deadline, undefined, admitRepair, allowance, source);
+      return checked?.outcome ?? { kind: 'open' };
     }
     const step = await this.#openRunStep(run);
     const transport = await this.#draftTransport(run, false).catch(() => null);
-    if (!step || !transport || !pr.draft) return { kind: 'internal_failure' } as const;
+    if (!transport || !pr.draft) return { kind: 'internal_failure' };
     const { deps, binding, port, repository } = transport;
     const facts = await port.read({ target: binding.target, credential: binding.credential, number: pr.number, deadlineMs: deadline }).catch(() => null);
-    if (!facts || facts.provider !== pr.provider || facts.number !== pr.number || facts.url !== pr.url) {
-      return { kind: 'read_failed', reason: 'provider_unavailable' } as const;
-    }
+    if (!facts || !exactRepairBinding(facts, pr, binding.workspace.repository) || Date.now() >= deadline) return unavailablePullRequest;
     return this.#withRunMutation(pr, async (apply, admit) => {
       const current = await deps.pullRequests.findByRun(run.id);
-      if (!await this.#dispatchSourceMatches({ run, runStep: step }) || current?.id !== pr.id ||
-          current.publicationStage !== 'draft' || current.state !== 'open' || current.draft?.headSha !== pr.draft!.headSha) return { kind: 'open' } as const;
-      const active = await deps.repairLane?.store.active(run.id);
-      if (facts.state !== 'open' && matchesDraftIdentity(facts, binding, pr)) {
-        if (active) {
-          const hold = active.state === 'claimed' || run.currentStep === 'repair';
-          await this.#moveLane(run, { attempt: active, state: 'superseded', terminalPr: facts.state,
-            nextStep: 'failed', failure: { reason: 'draft_no_longer_open' }, ...(hold ? { hold: true } : {}) }, 'fail');
-          this.#signalCommittedCancellation(pr);
-          if (hold) this.#scheduleLaneDrain(run);
-        } else {
-          await deps.pullRequests.updateState({ runId: run.id, tenant: run.tenant, state: facts.state, expectedState: 'open', updatedAt: this.#repairClock() });
-          await apply({ runId: run.id, tenant: run.tenant, expectedStepId: step.id, origin: 'system', directive: 'fail',
-            reason: 'draft_no_longer_open' }, { run, runStep: step });
-          this.#signalCommittedCancellation(pr);
-        }
-        return { kind: facts.state } as const;
+      const live = await this.#runs.findById(run.id);
+      if (!live || live.tenant !== run.tenant || live.currentStep !== run.currentStep || live.terminal !== run.terminal ||
+          (await this.#openRunStep(live))?.id !== step?.id || !current || !samePullRequest(current, pr) ||
+          !await pullRequestTargetCurrent(run, binding.project, deps)) {
+        return prConflict(live?.tenant === run.tenant && await this.#pullRequestRunBusy(live) ? 'run_busy' : 'binding_changed');
       }
+      const draftIdentity = matchesDraftIdentity(facts, binding, pr) &&
+        pr.draft?.repository.toLowerCase() === binding.workspace.repository.toLowerCase() && pr.draft.base === binding.workspace.base;
+      if (facts.state !== 'open') {
+        if (Date.now() >= deadline) return unavailablePullRequest;
+        if (draftIdentity) return this.#commitDraftTerminal(run, pr, step?.id ?? null, binding.project, facts, source);
+        if (await this.#pullRequestRunBusy(run)) return prConflict('run_busy');
+        if (!step || run.terminal || pr.state !== 'open') return prConflict('binding_changed');
+        await apply({ runId: run.id, tenant: run.tenant, expectedStepId: step.id, origin: 'system', directive: 'fail',
+          reason: 'draft_binding_changed' }, { run, runStep: step });
+        return prConflict('binding_changed');
+      }
+      if (pr.state === 'merged') return unavailablePullRequest;
+      if (!step || run.terminal || pr.state !== 'open') return { kind: 'open' };
+      const active = await deps.repairLane?.store.active(run.id);
       const operation = run.currentStep === 'implementation.testing_guide' || run.currentStep === 'pr.open'
         ? latestDraftOperation(await repository.listByRun(run.id), run.currentStep === 'pr.open' ? 'promote' : 'sync', run) : undefined;
       const readyIntended = operation?.phase === 'ready_intent' && operation.head === facts.headSha;
@@ -5611,8 +5712,8 @@ export class DefaultOrchestrator implements Orchestrator {
           if (hold) this.#scheduleLaneDrain(run);
         } else await apply(move, { run, runStep: step });
         this.#signalCommittedCancellation(pr);
-      } else if ((operation?.phase === 'pushed' && operation.head === facts.headSha && facts.draft === true) ||
-          (readyIntended && facts.draft === false)) {
+      } else if (source === 'reconcile' && ((operation?.phase === 'pushed' && operation.head === facts.headSha && facts.draft === true) ||
+          (readyIntended && facts.draft === false))) {
         await admit({ run, runStep: step }, true);
       }
       return { kind: 'open' } as const;
@@ -5621,6 +5722,10 @@ export class DefaultOrchestrator implements Orchestrator {
 
   async refreshRunPullRequest(input: DispatchRunInput): Promise<RefreshPullRequestOutcome> {
     return refreshPullRequest(input, this.#pullRequestLifecycleDependencies());
+  }
+
+  async linkRunPullRequest(input: DispatchRunInput & { url: string }): Promise<RefreshPullRequestOutcome> {
+    return linkMergedPullRequest(input, this.#pullRequestLifecycleDependencies(), this.#runWorkspaceMetadata);
   }
 
   /** On continuation, close an unverified occurrence without carrying any operator decision. */
@@ -6371,7 +6476,7 @@ export class DefaultOrchestrator implements Orchestrator {
       if (pr?.publicationStage === 'draft') {
         const { implementationReviewStepId, candidateSha } = input.request;
         if (!implementationReviewStepId || !candidateSha || input.principal.kind !== 'human') throw this.#draftConflict();
-        draftProof = await this.#observeDraft(before, pr, Date.now() + 15_000, { stepId: implementationReviewStepId, sha: candidateSha });
+        draftProof = (await this.#observeDraft(before, pr, Date.now() + 15_000, { stepId: implementationReviewStepId, sha: candidateSha }))?.proof;
         if (draftProof?.review.ci?.state !== 'passed') throw this.#draftConflict();
         const workflow = await this.#requireWorkflow({ kind: 'existing_run', run: before });
         if (workflow.variant === 'docs_v1') {

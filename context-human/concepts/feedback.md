@@ -113,6 +113,8 @@ nothing `open`, and nothing still `addressed` and unconfirmed. The gate is per-t
 be dispositioned (ADR-018), so a run cannot leave the gate, or reach `done`, while an item for that
 review is still open or sitting unconfirmed in `addressed`.
 
+A merged pull request can end a run while feedback is still open. That feedback keeps its status.
+
 Approving the gate confirms the approver's own `addressed` items, moving them to `resolved` in the same
 action; the approval is the originator's acceptance of the items they raised. A model therefore cannot
 carry a run past a gate by marking everything `wont_fix`: the person still has to approve, and before

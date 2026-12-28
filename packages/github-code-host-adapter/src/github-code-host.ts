@@ -51,6 +51,7 @@ interface GitHubPullRequestResponse {
   readonly state: string;
   readonly headRefName: string;
   readonly mergedAt?: string | null;
+  readonly closingIssuesReferences?: unknown;
   readonly headRefOid?: unknown;
   readonly baseRefOid?: unknown;
   readonly mergeable?: unknown;
@@ -192,7 +193,8 @@ class GitHubCodeHostAdapter implements CodeHostPort {
     const args = [
       'pr', 'view', String(input.number),
       '--repo', repo,
-      '--json', PR_JSON_FIELDS + (observeConflict ? ',baseRefOid,mergeable' : '') + (input.withContent ? ',title,body' : '')
+      '--json', PR_JSON_FIELDS + (observeConflict ? ',baseRefOid,mergeable' : '') + (input.withContent ? ',title,body' : '') +
+        (input.withClosingIssues ? ',closingIssuesReferences' : '')
     ];
 
     const stdout = await this.runGh(args, input.credential.token, {
@@ -412,6 +414,11 @@ class GitHubCodeHostAdapter implements CodeHostPort {
       url: response.url,
       state,
       branch: response.headRefName,
+      ...(typeof response.mergedAt === 'string' ? { mergedAt: response.mergedAt } : {}),
+      ...(Array.isArray(response.closingIssuesReferences) ? {
+        closingIssueUrls: response.closingIssuesReferences.flatMap((issue: unknown) =>
+          issue && typeof issue === 'object' && 'url' in issue && typeof issue.url === 'string' ? [issue.url] : [])
+      } : {}),
       ...('isDraft' in response && typeof response.isDraft === 'boolean' ? { draft: response.isDraft } : {}),
       ...('title' in response && typeof response.title === 'string' && 'body' in response && typeof response.body === 'string'
         ? { content: { title: response.title, body: response.body } } : {}),

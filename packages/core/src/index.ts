@@ -424,3 +424,5 @@ export { ExactCandidateDecisionConflictError, type ExactCandidateCas } from './d
 export { ciRerunBinding, ciRerunRecords } from './ci-repair-rerun.js';
 
 export { readRepairRecovery } from './repair-recovery.js';
+
+export { PullRequestCompletionConflictError, type CompletePullRequestInput, type CompletePullRequestResult } from './domain-repositories.js';

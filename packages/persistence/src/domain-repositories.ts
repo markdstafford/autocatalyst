@@ -1,4 +1,4 @@
-import { ExactCandidateDecisionConflictError } from '@autocatalyst/core';
+import { ExactCandidateDecisionConflictError, PullRequestCompletionConflictError } from '@autocatalyst/core';
 import { docsGateSchema, docsProducerSchema, docsPublicationSchema, type DocDiffProposal, type DocsGitOperation,
   type DocsOperationInput, type DocsScope, type DocsStore, type DocsTransition } from '@autocatalyst/core';
 import { docsActivitySchema, type DocsActivity, type DocsReviewReference } from '@autocatalyst/api-contract';
@@ -96,6 +96,8 @@ import {
   trackedIssueSchema
 } from '@autocatalyst/api-contract';
 import type {
+  CompletePullRequestInput,
+  CompletePullRequestResult,
   ArtifactRepository,
   ConversationIngressRepository,
   ConversationRepository,
@@ -158,6 +160,7 @@ import {
   projects,
   publications,
   pullRequests,
+  prCiRepairHeads,
   runSteps,
   runWorkspaceMetadata,
   runs,
@@ -1132,6 +1135,7 @@ export class DrizzleRunRepository implements RunRepository {
             facts.runId !== run.id || facts.tenant !== run.tenant || facts.state !== 'open') {
           throw new Error('Invalid draft transition.');
         }
+        requireAvailablePullRequest(tx, run.tenant, run.id, facts.url);
         tx.insert(pullRequests).values({
           id: `pr_${randomUUID()}`, runId: run.id, tenant: run.tenant, ownerJson: stringifyJsonValue(nonModelPrincipalSchema, run.owner),
           provider: facts.provider, number: facts.number, url: facts.url, branch: facts.branch, state: 'open',
@@ -1167,6 +1171,98 @@ export class DrizzleRunRepository implements RunRepository {
       }
       const runStep = buildRunStepInsideTransaction(tx, run.id, input.runStep, input.destinationCheckpointResult);
       return { run, runStep };
+    }, { behavior: 'immediate' });
+  }
+
+  async completePullRequest(input: CompletePullRequestInput): Promise<CompletePullRequestResult> {
+    const { run, expectedPullRequest, facts, observedAt, mergedAt, project } = input;
+    const conflict = () => new PullRequestCompletionConflictError('binding_changed');
+    const busy = () => new PullRequestCompletionConflictError('run_busy');
+    z.string().datetime({ offset: true }).parse(mergedAt);
+    z.string().datetime().parse(observedAt);
+    return this.#database.drizzle.transaction(tx => {
+      const live = tx.select().from(runs).where(and(eq(runs.id, run.id), eq(runs.tenant, run.tenant))).get();
+      if (!live || live.currentStep === 'done' || live.currentStep !== run.currentStep || live.terminal !== run.terminal ||
+          live.topicId !== run.topicId || live.failureReason !== (run.failureReason ?? null) ||
+          (live.terminal && !['failed', 'canceled'].includes(live.currentStep)) ||
+          (input.source === 'link' && !live.terminal)) throw conflict();
+
+      const source = tx.select().from(runSteps)
+        .where(and(eq(runSteps.runId, run.id), eq(runSteps.step, run.currentStep), isNull(runSteps.endedAt)))
+        .orderBy(desc(runSteps.startedAt), desc(runSteps.id)).get();
+      if ((source?.id ?? null) !== input.sourceStepId) throw conflict();
+
+      const current = tx.select().from(pullRequests).where(eq(pullRequests.runId, run.id)).get();
+      const previous = current ? rowToPullRequestEntity(current) : null;
+      if ((current && current.tenant !== run.tenant) || JSON.stringify(previous) !== JSON.stringify(expectedPullRequest)) throw conflict();
+
+      const target = tx.select({ id: projects.id, host: projects.hostRepositoryJson, credential: projects.codeHostSettingJson })
+        .from(projects).innerJoin(conversations, eq(conversations.projectId, projects.id))
+        .innerJoin(topics, eq(topics.conversationId, conversations.id))
+        .where(and(eq(topics.id, run.topicId), eq(topics.tenant, run.tenant), eq(conversations.tenant, run.tenant),
+          eq(projects.tenant, run.tenant))).get();
+      if (!target || target.id !== project.id ||
+          JSON.stringify(parseJsonValue(hostRepositorySchema, target.host)) !== JSON.stringify(project.hostRepository) ||
+          JSON.stringify(parseNullableJsonValue(projectSettingReferenceSchema, target.credential)) !== JSON.stringify(project.codeHostSetting) ||
+          facts.provider !== project.hostRepository.provider ||
+          facts.url.toLowerCase() !== `https://github.com/${project.hostRepository.owner}/${project.hostRepository.name}/pull/${facts.number}`.toLowerCase()) throw conflict();
+
+      if (input.expectedBranch !== undefined && tx.select({ branch: runWorkspaceMetadata.workspaceHandle }).from(runWorkspaceMetadata)
+          .where(eq(runWorkspaceMetadata.runId, run.id)).get()?.branch !== input.expectedBranch) throw conflict();
+      if (input.source === 'link' && JSON.stringify(parseNullableJsonValue(trackedIssueSchema, live.trackedIssueJson)) !==
+          JSON.stringify(run.trackedIssue ?? null)) throw conflict();
+      if (pendingDocs(tx, { runId: run.id, tenant: run.tenant })) throw busy();
+
+      if (current && tx.select({ id: prCiRepairHeads.pullRequestId }).from(prCiRepairHeads)
+          .where(and(eq(prCiRepairHeads.pullRequestId, current.id), or(eq(prCiRepairHeads.workspaceHold, true),
+            inArray(prCiRepairHeads.state, ['queued', 'running', 'awaiting_human', 'publishing'])))).get()) throw busy();
+      const active = tx.all<{ lane_id: string; current_step_id: string; state: string; workspace_hold: number; owner_epoch: string | null; pull_request_id: string | null }>(sql`
+        SELECT lane_id, current_step_id, state, workspace_hold, owner_epoch, pull_request_id FROM repair_attempts
+        WHERE run_id=${run.id} AND (workspace_hold=1 OR state IN ('queued','claimed','awaiting_human','publishing'))`);
+      if (input.parkedRepairId === undefined ? active.length !== 0 :
+          active.length !== 1 || active[0]?.lane_id !== input.parkedRepairId || active[0].state !== 'awaiting_human' ||
+          active[0].current_step_id !== source?.id || active[0].owner_epoch !== null || active[0].workspace_hold ||
+          active[0].pull_request_id !== current?.id) throw busy();
+
+      requireAvailablePullRequest(tx, run.tenant, run.id, facts.url);
+      const samePr = previous !== null && previous.provider === facts.provider &&
+        previous.number === facts.number && previous.url.toLowerCase() === facts.url.toLowerCase();
+      if (!samePr && (input.source !== 'link' || previous?.state === 'merged')) throw conflict();
+
+      const checkpoint = {
+        kind: 'pull_request_merged', provider: facts.provider, number: facts.number, url: facts.url, mergedAt, observedAt,
+        sourceStep: run.currentStep, sourceStepId: input.sourceStepId, source: input.source,
+        ...(!samePr && previous ? { previousPullRequest: { number: previous.number, url: previous.url } } : {}),
+        ...(previous?.state === 'closed' ? { closedPullRequest: {
+          number: previous.number, url: previous.url, timestamp: previous.updatedAt
+        } } : {})
+      };
+      if (source) {
+        const duration = Date.parse(observedAt) - Date.parse(source.startedAt);
+        const prior = parseNullableJsonValue(jsonValueSchema, source.checkpointResultJson);
+        tx.update(runSteps).set({ endedAt: observedAt, durationMs: duration >= 0 ? duration : null,
+          ...(source.step === 'pr.human_review' ? { checkpointResultJson: stringifyJsonValue(jsonValueSchema, {
+            ...(prior && typeof prior === 'object' && !Array.isArray(prior) ? prior : {}), ...checkpoint
+          }) } : {})
+        }).where(eq(runSteps.id, source.id)).run();
+      }
+      const row = current
+        ? tx.update(pullRequests).set({ state: 'merged', updatedAt: observedAt,
+          ...(!samePr ? { ...facts, publicationStage: null, draftJson: null, autocatalystHeadSha: null } : {})
+        }).where(eq(pullRequests.id, current.id)).returning().get()
+        : tx.insert(pullRequests).values({ ...facts, id: `pr_${randomUUID()}`, runId: run.id, ownerJson: live.ownerJson,
+          tenant: run.tenant, state: 'merged', createdAt: observedAt, updatedAt: observedAt }).returning().get();
+      const updated = tx.update(runs).set({ currentStep: 'done', terminal: true, updatedAt: observedAt })
+        .where(eq(runs.id, run.id)).returning().get();
+      const runStep = buildRunStepInsideTransaction(tx, run.id, {
+        phase: null, role: 'none', step: 'done', startedAt: observedAt, endedAt: null, durationMs: null
+      }, checkpoint);
+      if (input.parkedRepairId !== undefined) {
+        tx.run(sql`UPDATE repair_attempts SET state='superseded', current_step_id=${runStep.id}, updated_at=${observedAt}
+          WHERE lane_id=${input.parkedRepairId} AND current_step_id=${source!.id}`);
+        tx.run(sql`UPDATE repair_lanes SET state='superseded', updated_at=${observedAt} WHERE id=${input.parkedRepairId}`);
+      }
+      return { run: this.#rowToRun(updated), runStep, pullRequest: rowToPullRequestEntity(row) };
     }, { behavior: 'immediate' });
   }
 
@@ -1665,6 +1761,13 @@ export class DrizzlePublicationRepository implements PublicationRepository {
 // Pull Requests
 // ---------------------------------------------------------------------------
 
+function requireAvailablePullRequest(db: DrizzleDb | DrizzleTx, tenant: string, runId: string, url: string): void {
+  if (db.select({ id: pullRequests.id }).from(pullRequests).where(and(eq(pullRequests.tenant, tenant),
+    sql`${pullRequests.runId} <> ${runId} AND lower(${pullRequests.url}) = lower(${url})`)).get()) {
+    throw new PullRequestCompletionConflictError('pr_owned_by_another_run');
+  }
+}
+
 export class DrizzlePullRequestRepository implements PullRequestRepository {
   readonly #database;
 
@@ -1698,21 +1801,24 @@ export class DrizzlePullRequestRepository implements PullRequestRepository {
       updatedAt: now
     });
 
-    this.#database.drizzle.insert(pullRequests).values({
-      id: entity.id,
-      runId: entity.runId,
-      ownerJson: stringifyJsonValue(nonModelPrincipalSchema, entity.owner),
-      tenant: entity.tenant,
-      provider: entity.provider,
-      number: entity.number,
-      url: entity.url,
-      state: entity.state,
-      branch: entity.branch,
-      draftJson: nullableJsonForRow(draftPullRequestBindingSchema, entity.draft),
-      publicationStage: entity.publicationStage ?? null,
-      createdAt: entity.createdAt,
-      updatedAt: entity.updatedAt
-    }).run();
+    this.#database.drizzle.transaction(tx => {
+      requireAvailablePullRequest(tx, entity.tenant, entity.runId, entity.url);
+      tx.insert(pullRequests).values({
+          id: entity.id,
+          runId: entity.runId,
+          ownerJson: stringifyJsonValue(nonModelPrincipalSchema, entity.owner),
+          tenant: entity.tenant,
+          provider: entity.provider,
+          number: entity.number,
+          url: entity.url,
+          state: entity.state,
+          branch: entity.branch,
+          draftJson: nullableJsonForRow(draftPullRequestBindingSchema, entity.draft),
+          publicationStage: entity.publicationStage ?? null,
+          createdAt: entity.createdAt,
+          updatedAt: entity.updatedAt
+      }).run();
+    }, { behavior: 'immediate' });
 
     return entity;
   }
@@ -1720,7 +1826,7 @@ export class DrizzlePullRequestRepository implements PullRequestRepository {
   async findById(id: string): Promise<PullRequest | null> {
     const rows = this.#database.drizzle.select().from(pullRequests).where(eq(pullRequests.id, id)).limit(1).all();
     const row = rows[0];
-    return row === undefined ? null : this.#rowToPullRequest(row);
+    return row === undefined ? null : rowToPullRequestEntity(row);
   }
 
   async findCanonicalOwner(tenant: string, url: string): Promise<string | null> {
@@ -1731,7 +1837,7 @@ export class DrizzlePullRequestRepository implements PullRequestRepository {
   async findByRun(runId: string): Promise<PullRequest | null> {
     const rows = this.#database.drizzle.select().from(pullRequests).where(eq(pullRequests.runId, runId)).limit(1).all();
     const row = rows[0];
-    return row === undefined ? null : this.#rowToPullRequest(row);
+    return row === undefined ? null : rowToPullRequestEntity(row);
   }
 
   async updateState(input: UpdatePullRequestStateInput): Promise<PullRequest> {
@@ -1761,40 +1867,42 @@ export class DrizzlePullRequestRepository implements PullRequestRepository {
       if (updated === undefined) {
         throw new Error(`PullRequest '${current.id}' does not exist after update.`);
       }
-      return this.#rowToPullRequest(updated);
+      return rowToPullRequestEntity(updated);
     });
   }
 
   async listOpen(input: ListOpenPullRequestsInput): Promise<readonly PullRequest[]> {
     const rows = this.#database.drizzle
-      .select()
+      .select({ pr: pullRequests })
       .from(pullRequests)
-      .where(and(eq(pullRequests.tenant, input.tenant), eq(pullRequests.state, 'open'),
+      .innerJoin(runs, and(eq(pullRequests.runId, runs.id), eq(pullRequests.tenant, runs.tenant)))
+      .where(and(eq(pullRequests.tenant, input.tenant), inArray(pullRequests.state, ['open', 'merged']),
+        or(eq(runs.terminal, false), inArray(runs.currentStep, ['failed', 'canceled'])),
         input.after === undefined ? undefined : or(gt(pullRequests.createdAt, input.after.createdAt),
           and(eq(pullRequests.createdAt, input.after.createdAt), gt(pullRequests.id, input.after.id)))))
       .orderBy(asc(pullRequests.createdAt), asc(pullRequests.id))
       .limit(input.limit)
       .all();
-    return rows.map((row) => this.#rowToPullRequest(row));
+    return rows.map(row => rowToPullRequestEntity(row.pr));
   }
+}
 
-  #rowToPullRequest(row: typeof pullRequests.$inferSelect): PullRequest {
-    return validateEntity(pullRequestSchema, {
-      id: row.id,
-      runId: row.runId,
-      owner: parseJsonValue(nonModelPrincipalSchema, row.ownerJson),
-      tenant: row.tenant,
-      provider: row.provider,
-      number: row.number,
-      url: row.url,
-      state: row.state,
-      branch: row.branch,
-      ...(row.draftJson !== null ? { draft: parseJsonValue(draftPullRequestBindingSchema, row.draftJson) } : {}),
-      ...(row.publicationStage !== null ? { publicationStage: row.publicationStage } : {}),
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt
-    });
-  }
+function rowToPullRequestEntity(row: typeof pullRequests.$inferSelect): PullRequest {
+  return validateEntity(pullRequestSchema, {
+    id: row.id,
+    runId: row.runId,
+    owner: parseJsonValue(nonModelPrincipalSchema, row.ownerJson),
+    tenant: row.tenant,
+    provider: row.provider,
+    number: row.number,
+    url: row.url,
+    state: row.state,
+    branch: row.branch,
+    ...(row.draftJson !== null ? { draft: parseJsonValue(draftPullRequestBindingSchema, row.draftJson) } : {}),
+    ...(row.publicationStage !== null ? { publicationStage: row.publicationStage } : {}),
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt
+  });
 }
 
 // ---------------------------------------------------------------------------

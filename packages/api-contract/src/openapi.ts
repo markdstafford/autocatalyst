@@ -1,3 +1,4 @@
+import { linkRunPullRequestRequestSchema, linkRunPullRequestConflictResponseSchema, runPullRequestLinkPath, linkRunPullRequestSuccessStatusCode } from './pull-request.js';
 import { verificationLogParamsSchema, verificationLogQuerySchema } from './verification-activity.js';
 import { docsNotReadyResponseSchema, runDocDiffProposalPath, runDocDiffProposalSchema } from './docs-review.js';
 import {
@@ -278,6 +279,8 @@ export function generateOpenApiDocument(): OpenApiDocument {
   const RunRecoveryParams = registry.register('RunRecoveryParams', z.object({ id: z.string().min(1) }).strict());
   const PullRequestReconciliationResponse = registry.register('PullRequestReconciliationResponse', pullRequestReconciliationResponseSchema);
   const RunPullRequestResponse = registry.register('RunPullRequestResponse', runPullRequestResponseSchema);
+  const LinkRunPullRequestRequest = registry.register('LinkRunPullRequestRequest', linkRunPullRequestRequestSchema);
+  const LinkRunPullRequestConflict = registry.register('LinkRunPullRequestConflict', linkRunPullRequestConflictResponseSchema);
   const RunPullRequestRefreshRequest = registry.register('RunPullRequestRefreshRequest', runPullRequestRefreshRequestSchema);
   const RunPullRequestRefreshResponse = registry.register('RunPullRequestRefreshResponse', runPullRequestRefreshResponseSchema);
   const PullRequestCheckFailedResponse = registry.register('PullRequestCheckFailedResponse', pullRequestCheckFailedResponseSchema);
@@ -975,6 +978,27 @@ export function generateOpenApiDocument(): OpenApiDocument {
       415: jsonResponse(ErrorResponse, 'Unsupported request media type.'),
       500: jsonResponse(ErrorResponse, 'Internal server error.'),
       502: jsonResponse(PullRequestCheckFailedResponse, 'The pull request could not be read; no state was written.')
+    }
+  });
+
+  registry.registerPath({
+    method: 'post',
+    path: runPullRequestLinkPath.replace(':id', '{id}'),
+    tags: ['runs'],
+    security: [{ bearerAuth: [] }],
+    request: {
+      params: RunIdParams,
+      body: { required: true, content: { 'application/json': { schema: LinkRunPullRequestRequest } } }
+    },
+    responses: {
+      [linkRunPullRequestSuccessStatusCode]: jsonResponse(RunPullRequestRefreshResponse, 'Merged pull request and completed run.'),
+      400: jsonResponse(ErrorResponse, 'Invalid input or unsupported pull request URL.'),
+      401: jsonResponse(ErrorResponse, 'Unauthorized.'),
+      403: jsonResponse(ErrorResponse, 'Forbidden.'),
+      404: jsonResponse(ErrorResponse, 'Run not found.'),
+      409: jsonResponse(LinkRunPullRequestConflict, 'The merged pull request cannot be linked to this run.'),
+      500: jsonResponse(ErrorResponse, 'Internal server error.'),
+      502: jsonResponse(PullRequestCheckFailedResponse, 'Pull request evidence could not be read or was incomplete.')
     }
   });
 

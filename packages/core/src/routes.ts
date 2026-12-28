@@ -1,3 +1,4 @@
+import { linkRunPullRequestRequestSchema, linkRunPullRequestSuccessStatusCode, runPullRequestLinkPath } from '@autocatalyst/api-contract';
 import { docsNotReadyResponseSchema, runDocDiffProposalPath, runDocDiffProposalSchema } from '@autocatalyst/api-contract';
 import {
   runTestingGuideResultsPath, runTestResultsPath, runTestResultsResponseSchema, saveTestingGuideResultsRequestSchema,
@@ -444,56 +445,63 @@ export async function registerControlPlaneRoutes(
   await app.register(async (protectedApp) => {
     await registerBearerAuthHook(protectedApp, dependencies.auth, 'onRequest');
 
-    protectedApp.post(runPullRequestRefreshPath, {
-      onRequest: async (request, reply) => {
-        const mediaType = request.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase();
-        if (mediaType !== undefined && mediaType !== 'application/json') {
-          await reply.status(415).send(errorResponse('unsupported_media_type', 'Expected an application/json body.'));
-        }
-      },
-      preHandler: authorizePreHandler(dependencies.policy, 'run_pull_request.refresh', (request) => ({
-        kind: 'run_pull_request_refresh',
-        id: (request.params as RunIdParams).id,
-        path: runPullRequestRefreshPath
-      })),
-      errorHandler: async (error, request, reply) => {
-        if (error.code === 'FST_ERR_CTP_INVALID_MEDIA_TYPE') {
-          await reply.status(415).send(errorResponse('unsupported_media_type', 'Expected an application/json body.'));
-          return;
-        }
-        if (error instanceof ZodError || error.code === 'FST_ERR_CTP_INVALID_JSON_BODY' ||
-            error.code === 'FST_ERR_CTP_EMPTY_JSON_BODY' || error.code === 'FST_ERR_CTP_BODY_TOO_LARGE' ||
-            error.code === 'FST_ERR_CTP_INVALID_CONTENT_LENGTH') {
-          await sendValidationError(reply, undefined);
-          return;
-        }
-        // Do not pass arbitrary provider, wiring, or parser exceptions to request logs.
-        logServerFault(request, 500, undefined, 'internal_error');
-        await reply.status(500).send(errorResponse('internal_error', 'An internal server error occurred.'));
-      }
-    }, async (request, reply) => {
-      const principal = requirePrincipalFromRequest(request);
-      if (principal.kind === 'model') {
-        await reply.status(403).send(errorResponse(forbiddenErrorCode, 'Forbidden.'));
+    protectedApp.setErrorHandler(async (error, request, reply) => {
+      const code = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : undefined;
+      if (code === 'FST_ERR_CTP_INVALID_MEDIA_TYPE' && request.routeOptions.url === runPullRequestRefreshPath) {
+        await reply.status(415).send(errorResponse('unsupported_media_type', 'Expected an application/json body.'));
         return;
       }
-      const { id } = runIdParamsSchema.parse(request.params);
-      runPullRequestRefreshRequestSchema.parse(request.body);
-      let result;
-      try {
-        result = await dependencies.controlPlane.refreshRunPullRequest({ principal, runId: id });
-      } catch (error) {
-        if (error instanceof ControlPlaneServiceError && error.code !== 'persistence_failed') {
-          await handleControlPlaneServiceError(request, reply, error);
+      if (error instanceof ZodError || code === 'FST_ERR_CTP_INVALID_JSON_BODY' ||
+          code === 'FST_ERR_CTP_EMPTY_JSON_BODY' || code === 'FST_ERR_CTP_BODY_TOO_LARGE' ||
+          code === 'FST_ERR_CTP_INVALID_CONTENT_LENGTH' || code === 'FST_ERR_CTP_INVALID_MEDIA_TYPE') {
+        await sendValidationError(reply, undefined);
+        return;
+      }
+      // Do not pass arbitrary provider, wiring, or parser exceptions to request logs.
+      logServerFault(request, 500, undefined, 'internal_error');
+      await reply.status(500).send(errorResponse('internal_error', 'An internal server error occurred.'));
+    });
+
+    for (const link of [false, true]) {
+      const path = link ? runPullRequestLinkPath : runPullRequestRefreshPath;
+      protectedApp.post(path, {
+        onRequest: async (request, reply) => {
+          const mediaType = request.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase();
+          if (mediaType !== undefined && mediaType !== 'application/json') {
+            if (link) await sendValidationError(reply, undefined);
+            else await reply.status(415).send(errorResponse('unsupported_media_type', 'Expected an application/json body.'));
+          }
+        },
+        preHandler: authorizePreHandler(dependencies.policy, link ? 'run_pull_request.link' : 'run_pull_request.refresh', (request) => {
+          const id = (request.params as RunIdParams).id;
+          return link ? { kind: 'run_pull_request_link', id, path: runPullRequestLinkPath }
+            : { kind: 'run_pull_request_refresh', id, path: runPullRequestRefreshPath };
+        })
+      }, async (request, reply) => {
+        const principal = requirePrincipalFromRequest(request);
+        if (link ? principal.kind !== 'human' : principal.kind === 'model') {
+          await reply.status(403).send(errorResponse(forbiddenErrorCode, 'Forbidden.'));
           return;
         }
-        // Wrap even a Zod error raised by local wiring; it is not invalid caller input.
-        throw new Error('Failed to refresh run pull request.');
-      }
-      const parsed = runPullRequestRefreshResponseSchema.safeParse(result);
-      if (!parsed.success) throw new Error('Invalid refresh response.');
-      await reply.status(refreshRunPullRequestSuccessStatusCode).send(parsed.data);
-    });
+        const { id } = runIdParamsSchema.parse(request.params);
+        if (!link) runPullRequestRefreshRequestSchema.parse(request.body);
+        const body = link ? linkRunPullRequestRequestSchema.parse(request.body) : undefined;
+        let result;
+        try {
+          result = body ? await dependencies.controlPlane.linkRunPullRequest({ principal, runId: id, url: body.url })
+            : await dependencies.controlPlane.refreshRunPullRequest({ principal, runId: id });
+        } catch (error) {
+          if (error instanceof ControlPlaneServiceError && error.code !== 'persistence_failed') {
+            await handleControlPlaneServiceError(request, reply, error);
+            return;
+          }
+          throw new Error('Failed to check run pull request.');
+        }
+        const parsed = runPullRequestRefreshResponseSchema.safeParse(result);
+        if (!parsed.success) throw new Error('Invalid pull request response.');
+        await reply.status(link ? linkRunPullRequestSuccessStatusCode : refreshRunPullRequestSuccessStatusCode).send(parsed.data);
+      });
+    }
   });
 
   // PROTECTED: All /v1 routes

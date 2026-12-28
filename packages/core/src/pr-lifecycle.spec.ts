@@ -10,7 +10,6 @@ import type { CodeHostRegistry } from './code-host-registry.js';
 import { DefaultOrchestrator, type ApplyOrchestratedDirectiveInput, type OrchestratedRunResult } from './orchestrator.js';
 import { InMemoryRetainedRunEventStore } from './run-events.js';
 import { RunDispatchQueue } from './run-dispatch-queue.js';
-import { RunLifecycleError } from './run-lifecycle.js';
 import { PullRequestStateConflictError } from './domain-repositories.js';
 import type {
   ConversationRepository,
@@ -23,6 +22,7 @@ import type {
 const owner: NonModelPrincipal = { id: 'user_1', kind: 'human', tenantId: 'tenant_1', displayName: 'Ada' };
 const timestamp = '2026-06-17T00:00:00.000Z';
 const tenant = 'tenant_1';
+const hostMergedAt = '2026-06-15T00:00:00.000Z';
 
 describe('CI diagnostics enrichment budget', () => {
   const head = 'a'.repeat(40);
@@ -45,7 +45,7 @@ describe('CI diagnostics enrichment budget', () => {
     const observeCi = vi.fn<NonNullable<CodeHostPort['observeCi']>>(async ({ number }) => {
       time += input.observationMs ?? 0;
       const pr = prs[number - 1]!;
-      return { facts: { number: pr.number, provider: pr.provider, url: pr.url, branch: pr.branch, state: input.terminal ? 'merged' : 'open', headSha: head,
+      return { facts: { number: pr.number, provider: pr.provider, url: pr.url, branch: pr.branch, state: input.terminal ? 'merged' : 'open', mergedAt: hostMergedAt, headSha: head,
           baseBranch: 'main', headRepository: 'example/demo', ...(input.conflict ? { conflictingTargetSha: 'c'.repeat(40) } : {}) },
         failures: checks, repairPending: false, collectJobDiagnostics };
     });
@@ -150,6 +150,8 @@ function makeProject(overrides: Partial<Project> = {}): Project {
     repoUrl: 'https://github.com/example/demo',
     hostRepository: { provider: 'github', owner: 'example', name: 'demo', url: 'https://github.com/example/demo' },
     workspaceRootOverride: null,
+    nativeVerificationConcurrency: 1,
+    allowUnsandboxedHostVerification: false,
     issueTrackerSetting: null,
     codeHostSetting: { provider: 'github', credentialRef: { id: 'cred_1', purpose: 'code_host' } },
     credentialRefs: [],
@@ -167,7 +169,7 @@ function makePullRequest(overrides: Partial<PullRequest> = {}): PullRequest {
     tenant,
     provider: 'github',
     number: 42,
-    url: 'https://github.com/example/demo/pull/42',
+    url: `https://github.com/example/demo/pull/${overrides.number ?? 42}`,
     state: 'open',
     branch: 'feature/run_1',
     createdAt: timestamp,
@@ -198,11 +200,11 @@ function makeDeps(opts: {
   const runsMap = opts.runs ?? new Map<string, Run>(prs.map((p) => [p.runId, makeRun({ id: p.runId })]));
 
   const listOpen = vi.fn().mockResolvedValue(prs);
-  const updateState = vi.fn().mockImplementation(async () => makePullRequest());
+  const updateState = vi.fn<PullRequestRepository['updateState']>(async input => makePullRequest({ ...prs.find(pr => pr.runId === input.runId), state: input.state }));
   const pullRequests: PullRequestRepository = {
     create: vi.fn(),
     findById: vi.fn(),
-    findByRun: vi.fn(),
+    findByRun: vi.fn(async (id: string) => prs.find(pr => pr.runId === id) ?? null),
     updateState,
     listOpen
   };
@@ -242,7 +244,7 @@ function makeDeps(opts: {
   const read = vi.fn().mockImplementation(
     opts.readBehavior ?? (async (input: { number: number }) => {
       if (typeof opts.facts === 'function') return opts.facts({ number: input.number });
-      return opts.facts ?? defaultFacts;
+      return opts.facts ?? { ...defaultFacts, number: input.number, url: `https://github.com/example/demo/pull/${input.number}` };
     })
   );
   const codeHostPort: CodeHostPort = {
@@ -306,37 +308,22 @@ describe('detectPullRequestMerges', () => {
     expect(applyDirective).not.toHaveBeenCalled();
   });
 
-  it('updates state to merged and advances the run when provider says merged', async () => {
-    const facts: CodeHostPullRequestFacts = {
-      provider: 'github',
-      number: 42,
-      url: 'https://github.com/example/demo/pull/42',
-      state: 'merged',
-      branch: 'feature/run_1'
-    };
-    const { deps, updateState, applyDirective } = makeDeps({ facts });
-
-    const result = await detectPullRequestMerges({ tenant, maxCount: 50, timeoutMs: 30_000 }, deps);
-
-    expect(result).toEqual({ checked: 0, merged: 1, closed: 0, failed: 0, timedOut: false });
-    expect(updateState).toHaveBeenCalledWith({
-      runId: 'run_1',
-      tenant,
-      state: 'merged',
-      updatedAt: timestamp,
-      expectedState: 'open'
+  it.each(['implementation.human_review', 'failed', 'canceled'])('commits a verified merge from %s without a directive', async currentStep => {
+    const run = makeRun({ currentStep, terminal: currentStep !== 'implementation.human_review' });
+    const { deps, updateState, applyDirective } = makeDeps({ facts: mergedFacts, runs: new Map([[run.id, run]]) });
+    const complete = vi.fn<NonNullable<RunRepository['completePullRequest']>>().mockResolvedValue({
+      run: { ...run, currentStep: 'done', terminal: true }, runStep: {} as RunStep,
+      pullRequest: makePullRequest({ state: 'merged' })
     });
-    expect(applyDirective).toHaveBeenCalledTimes(1);
-    const call = applyDirective.mock.calls[0]?.[0] as ApplyOrchestratedDirectiveInput;
-    expect(call.directive).toBe('advance');
-    expect(call.origin).toBe('system');
-    expect(call.runId).toBe('run_1');
-    expect(call.tenant).toBe(tenant);
-    const checkpoint = call.checkpointResult as { kind: string; provider: string; number: number; url: string; mergedAt: string };
-    expect(checkpoint.kind).toBe('pull_request_merged');
-    expect(checkpoint.number).toBe(42);
-    expect(checkpoint.url).toBe('https://github.com/example/demo/pull/42');
-    expect(checkpoint.mergedAt).toBe(timestamp);
+    const notify = vi.fn();
+    expect(await detectPullRequestMerges({ tenant, maxCount: 50, timeoutMs: 30_000 }, {
+      ...deps, runs: { ...deps.runs, completePullRequest: complete }, onComplete: notify
+    })).toMatchObject({ merged: 1, failed: 0 });
+    expect(complete).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ run, mergedAt: hostMergedAt,
+      observedAt: timestamp, source: 'reconcile' }));
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(updateState).not.toHaveBeenCalled();
+    expect(applyDirective).not.toHaveBeenCalled();
   });
 
   it('updates state to closed, fails the run with pull_request_closed_without_merge, and does NOT advance it', async () => {
@@ -415,10 +402,9 @@ describe('detectPullRequestMerges', () => {
       ['run_b', makeRun({ id: 'run_b' })],
       ['run_c', makeRun({ id: 'run_c' })]
     ]);
-    // First call: t=0 (start). Each loop iteration calls now() once more.
-    // start=0; iter1 sees 0 (proceed); iter2 sees 999 (proceed); iter3 sees 1500 (stop).
+    // Check the deadline before and after each read.
     let tick = 0;
-    const samples = [0, 0, 999, 1500];
+    const samples = [0, 0, 0, 999, 999, 1500];
     const now = vi.fn(() => {
       const s = samples[Math.min(tick, samples.length - 1)] ?? 1500;
       tick += 1;
@@ -469,23 +455,15 @@ describe('detectPullRequestMerges', () => {
     expect(result).toEqual({ checked: 0, merged: 0, closed: 0, failed: 1, timedOut: false });
   });
 
-  it('counts an applyDirective failure as failed without crashing the batch', async () => {
-    const facts: CodeHostPullRequestFacts = {
-      provider: 'github',
-      number: 42,
-      url: 'https://github.com/example/demo/pull/42',
-      state: 'merged',
-      branch: 'feature/run_1'
-    };
-    const applyDirectiveBehavior = async (): Promise<OrchestratedRunResult> => {
-      throw new Error('apply failed');
-    };
-    const { deps, updateState } = makeDeps({ facts, applyDirectiveBehavior });
-
-    const result = await detectPullRequestMerges({ tenant, maxCount: 50, timeoutMs: 30_000 }, deps);
-
-    expect(result).toEqual({ checked: 0, merged: 0, closed: 0, failed: 1, timedOut: false });
-    expect(updateState).toHaveBeenCalled();
+  it('counts a transaction failure without notifying or splitting the merge writes', async () => {
+    const { deps, updateState } = makeDeps({ facts: mergedFacts });
+    const onComplete = vi.fn();
+    const result = await detectPullRequestMerges({ tenant, maxCount: 50, timeoutMs: 30_000 }, {
+      ...deps, onComplete, runs: { ...deps.runs, completePullRequest: vi.fn().mockRejectedValue(new Error('write failed')) }
+    });
+    expect(result).toMatchObject({ merged: 0, failed: 1 });
+    expect(updateState).not.toHaveBeenCalled();
+    expect(onComplete).not.toHaveBeenCalled();
   });
 });
 
@@ -494,7 +472,7 @@ const storedTime = '2026-06-16T00:00:00.000Z';
 const secretSentinel = 'SECRET_SENTINEL_raw_provider_response';
 const mergedFacts = {
   provider: 'github', number: 42, url: 'https://github.com/example/demo/pull/42',
-  state: 'merged', branch: 'feature/run_1'
+  state: 'merged', branch: 'feature/run_1', mergedAt: hostMergedAt
 } as const;
 
 function deferred<T>() {
@@ -536,10 +514,19 @@ function refreshHarness(opts: Parameters<typeof makeDeps>[0] = {}) {
     activeStep = runStep;
     return { run, runStep };
   });
+  const complete = vi.fn<NonNullable<RunRepository['completePullRequest']>>(async input => {
+    if (!pr) throw new Error('No PR');
+    pr = { ...pr, state: 'merged', updatedAt: input.observedAt };
+    run = { ...run, currentStep: 'done', terminal: true };
+    const runStep: RunStep = { ...gate, id: 'done', step: 'done', phase: null, startedAt: input.observedAt };
+    activeStep = runStep;
+    return { run, runStep, pullRequest: pr };
+  });
   const findById = vi.fn<RunRepository['findById']>(async () => run);
   const runs: RunRepository = {
     ...deps.runs,
     findById,
+    completePullRequest: complete,
     findLatestOpenRunStep: async () => activeStep,
     recordRunStepTransition: transition
   };
@@ -551,13 +538,15 @@ function refreshHarness(opts: Parameters<typeof makeDeps>[0] = {}) {
     autoDispatch: { enabled: false },
     dispatchQueue: queue,
     pullRequestOpenDependencies: {
-      ...deps,
-      pullRequests: { ...deps.pullRequests, findByRun: async () => pr, updateState: update }
+      conversations: deps.conversations, topics: deps.topics, projects: deps.projects,
+      codeHosts: deps.codeHosts, resolveCredential: deps.resolveCredential,
+      pullRequests: { ...deps.pullRequests, findByRun: async () => pr, updateState: update,
+        listOpen: async () => pr && pr.state !== 'closed' && run.currentStep !== 'done' ? [pr] : [] }
     }
   });
 
   return {
-    deps, read, update, transition, findById, orchestrator, queue,
+    deps, read, update, transition, complete, findById, orchestrator, queue,
     refresh: () => orchestrator.refreshRunPullRequest(key),
     batch: () => orchestrator.detectMerges(tenant),
     getEvents: () => events.replayAfter({ ...key, replay: 'retained' }),
@@ -572,7 +561,8 @@ describe('targeted pull request refresh', () => {
     const h = refreshHarness();
     expect(await h.refresh()).toEqual({ kind: 'refreshed', run: makeRun(), pullRequest: makePullRequest() });
     expect(h.read).toHaveBeenCalledExactlyOnceWith({
-      number: 42, target: { provider: 'github', owner: 'example', name: 'demo' }, credential: { token: 'TOKEN_FOR_TEST' }
+      number: 42, target: { provider: 'github', owner: 'example', name: 'demo' }, credential: { token: 'TOKEN_FOR_TEST' },
+      deadlineMs: expect.any(Number)
     });
     expect(h.update).not.toHaveBeenCalled();
     expect(h.transition).not.toHaveBeenCalled();
@@ -583,52 +573,46 @@ describe('targeted pull request refresh', () => {
     { currentStep: 'pr.finalize', terminal: false },
     { currentStep: 'failed', terminal: true },
     { currentStep: 'canceled', terminal: true }
-  ])('does not read an open PR for a run at $currentStep', async (state) => {
+  ])('checks an open PR without changing a run at $currentStep', async state => {
     const h = refreshHarness();
     h.setRun(state);
-    expect(await h.refresh()).toEqual({ kind: 'conflict', message: 'Run is not waiting at the pull request gate.' });
-    expect(h.read).not.toHaveBeenCalled();
+    expect(await h.refresh()).toMatchObject({ kind: 'refreshed', run: state, pullRequest: { state: 'open' } });
+    expect(h.read).toHaveBeenCalledTimes(1);
+    expect(h.complete).not.toHaveBeenCalled();
     expect(h.update).not.toHaveBeenCalled();
   });
 
-  it.each([
-    { prState: 'merged', runStep: 'failed', failureReason: 'runner_failed' },
-    { prState: 'closed', runStep: 'failed', failureReason: 'runner_failed' },
-    { prState: 'closed', runStep: 'done', failureReason: undefined }
-  ] as const)('conflicts for $prState PR and incompatible $runStep run', async ({ prState, runStep, failureReason }) => {
+  it('does not read an incompatible done pair', async () => {
     const h = refreshHarness();
-    h.setRun({ currentStep: runStep, terminal: true, ...(failureReason !== undefined ? { failureReason } : {}) });
-    h.setPr({ state: prState });
-    expect(await h.refresh()).toEqual({ kind: 'conflict', message: 'The stored pull request outcome does not match the run state.' });
+    h.setRun({ currentStep: 'done', terminal: true });
+    h.setPr({ state: 'closed' });
+    expect(await h.refresh()).toEqual({ kind: 'conflict', reason: 'run_ineligible' });
     expect(h.read).not.toHaveBeenCalled();
-    expect(h.transition).not.toHaveBeenCalled();
   });
 
-  it.each(['merged', 'closed'] as const)('repairs and replays a stored %s PR', async (state) => {
-    const h = refreshHarness();
-    const pr = { state, updatedAt: storedTime };
-    h.setPr(pr);
+  it.each([undefined, '', 'yesterday', '2026-02-30T12:00:00Z'])('requires a valid host merge time (%s)', async mergedAt => {
+    const h = refreshHarness({ facts: { ...mergedFacts, mergedAt } });
+    h.setPr({ state: 'merged', updatedAt: storedTime });
+    expect(await h.refresh()).toEqual({ kind: 'read_failed', reason: 'provider_unavailable' });
+    expect(h.complete).not.toHaveBeenCalled();
+  });
+
+  it('checks legacy merged rows for real host time and replays a completed pair', async () => {
+    const h = refreshHarness({ facts: mergedFacts });
+    h.setPr({ state: 'merged', updatedAt: storedTime });
     const result = await h.refresh();
-    expect(result).toMatchObject({
-      kind: 'refreshed', pullRequest: makePullRequest(pr),
-      run: state === 'merged'
-        ? { currentStep: 'done', terminal: true }
-        : { currentStep: 'failed', terminal: true, failureReason: 'pull_request_closed_without_merge' }
-    });
-    if (state === 'merged') {
-      expect(h.transition).toHaveBeenCalledWith(expect.objectContaining({
-        checkpointResult: { kind: 'pull_request_merged', provider: 'github', number: 42, url: mergedFacts.url, mergedAt: storedTime }
-      }));
-    }
+    expect(result).toMatchObject({ kind: 'refreshed', run: { currentStep: 'done' }, pullRequest: { state: 'merged' } });
+    expect(h.complete).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ mergedAt: hostMergedAt, observedAt: timestamp }));
     expect(await h.refresh()).toEqual(result);
-    expect(h.read).not.toHaveBeenCalled();
+    expect(await h.batch()).toMatchObject({ checked: 0, merged: 0, failed: 0 });
+    expect(h.read).toHaveBeenCalledTimes(1);
     expect(h.update).not.toHaveBeenCalled();
-    expect(h.transition).toHaveBeenCalledTimes(1);
+    expect(h.transition).not.toHaveBeenCalled();
     expect(await h.getEvents()).toMatchObject({ status: 'ok', events: [{ type: 'run_state_transition' }] });
   });
 
-  it('masks missing and foreign records and faults on a missing open gate occurrence', async () => {
-    const h = refreshHarness();
+  it('masks missing and foreign records and can complete a run with no open occurrence', async () => {
+    const h = refreshHarness({ facts: mergedFacts });
     h.findById.mockResolvedValueOnce(null);
     expect(await h.refresh()).toEqual({ kind: 'not_found', resource: 'run' });
     h.setRun({ tenant: 'other' });
@@ -640,9 +624,8 @@ describe('targeted pull request refresh', () => {
     expect(await h.refresh()).toEqual({ kind: 'not_found', resource: 'pull_request' });
     h.setPr({});
     h.setGate(null);
-    expect(await h.refresh()).toEqual({ kind: 'internal_failure' });
-    expect(h.read).not.toHaveBeenCalled();
-    expect(h.update).not.toHaveBeenCalled();
+    expect(await h.refresh()).toMatchObject({ kind: 'refreshed', run: { currentStep: 'done' } });
+    expect(h.complete).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sourceStepId: null }));
   });
 
   it.each([
@@ -686,52 +669,15 @@ describe('targeted pull request refresh', () => {
     expect(h.transition).not.toHaveBeenCalled();
   });
 
-  it('re-reads a typed write conflict, but treats an ordinary write fault as internal', async () => {
+  it('releases the lock after a completion transaction fault without publishing an event', async () => {
     const h = refreshHarness({ facts: mergedFacts });
-    h.update.mockRejectedValueOnce(new Error('PullRequest state mismatch. ' + secretSentinel));
-    expect(await h.refresh()).toEqual({ kind: 'internal_failure' });
-    h.update.mockRejectedValueOnce(new PullRequestStateConflictError());
-    expect(await h.refresh()).toEqual({ kind: 'internal_failure' });
-    h.update.mockImplementationOnce(async () => {
-      h.setPr(null);
-      throw new PullRequestStateConflictError();
-    });
-    expect(await h.refresh()).toEqual({ kind: 'not_found', resource: 'pull_request' });
-    expect(h.transition).not.toHaveBeenCalled();
-    h.setPr({});
-    h.update.mockImplementationOnce(async () => {
-      h.setPr({ state: 'closed' });
-      throw new PullRequestStateConflictError();
-    });
-    expect(await h.refresh()).toMatchObject({
-      kind: 'refreshed', pullRequest: { state: 'closed' }, run: { currentStep: 'failed' }
-    });
-  });
-
-  it('releases the lock after a directive fault; a later request repairs without another host read', async () => {
-    const h = refreshHarness({ facts: mergedFacts });
-    h.transition.mockRejectedValueOnce(new Error(secretSentinel));
+    h.complete.mockRejectedValueOnce(new Error(secretSentinel));
     expect(await h.refresh()).toEqual({ kind: 'internal_failure' });
     expect(await h.getEvents()).toEqual({ status: 'ok', events: [] });
     expect(await h.refresh()).toMatchObject({ kind: 'refreshed', pullRequest: { state: 'merged' }, run: { currentStep: 'done' } });
-    expect(h.read).toHaveBeenCalledTimes(1);
-    expect(h.update).toHaveBeenCalledTimes(1);
+    expect(h.read).toHaveBeenCalledTimes(2);
+    expect(h.update).not.toHaveBeenCalled();
     expect(await h.getEvents()).toMatchObject({ events: [{ type: 'run_state_transition' }] });
-  });
-
-  it.each([
-    ['terminal_run', 'done', 'refreshed'],
-    ['terminal_run', 'canceled', 'conflict'],
-    ['invalid_transition', 'pr.finalize', 'conflict'],
-    ['invalid_transition', 'pr.human_review', 'internal_failure']
-  ] as const)('re-reads after %s and handles persisted %s without retry', async (code, step, kind) => {
-    const h = refreshHarness({ facts: mergedFacts });
-    h.transition.mockImplementationOnce(async () => {
-      h.setRun({ currentStep: step, terminal: step === 'done' || step === 'canceled' });
-      throw new RunLifecycleError(code, secretSentinel);
-    });
-    expect(await h.refresh()).toMatchObject({ kind });
-    expect(h.transition).toHaveBeenCalledTimes(1);
   });
 
   it.each(['cancel', 'revise', 'reenter', 'replace'] as const)('rejects an observation made before %s', async (change) => {
@@ -765,8 +711,58 @@ describe('targeted pull request refresh', () => {
     expect(await h.refresh()).toMatchObject({ kind: 'refreshed', run: { currentStep: 'done' } });
     blocked.reject(new CodeHostError('provider_unavailable', secretSentinel));
     expect(await refreshing).toEqual({ kind: 'read_failed', reason: 'provider_unavailable' });
-    expect(h.update).toHaveBeenCalledTimes(1);
-    expect(h.transition).toHaveBeenCalledTimes(1);
+    expect(h.complete).toHaveBeenCalledTimes(1);
+    expect(h.update).not.toHaveBeenCalled();
+  });
+
+  it.each(['implementation.build', 'implementation.verify', 'repair'])('defers while dispatch owns %s', async currentStep => {
+    const h = refreshHarness({ facts: mergedFacts });
+    h.setRun({ currentStep });
+    const release = deferred<void>();
+    const work = h.queue.enqueueForRun(key.runId, () => release.promise);
+    try {
+      expect(await h.refresh()).toEqual({ kind: 'conflict', reason: 'run_busy' });
+      expect(await h.batch()).toMatchObject({ merged: 0, closed: 0 });
+      expect(h.complete).not.toHaveBeenCalled();
+      expect(h.update).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      await work;
+    }
+    expect(await h.refresh()).toMatchObject({ kind: 'refreshed', run: { currentStep: 'done' } });
+  });
+
+  it('defers after a same-occurrence dispatch takes custody during the host read', async () => {
+    const h = refreshHarness({ facts: mergedFacts });
+    h.setRun({ currentStep: 'implementation.human_review' });
+    const reading = deferred<void>(), merge = deferred<typeof mergedFacts>(), release = deferred<void>();
+    h.read.mockImplementationOnce(() => { reading.resolve(); return merge.promise; });
+    const refresh = h.refresh();
+    await reading.promise;
+    const work = h.queue.enqueueForRun(key.runId, () => release.promise);
+    try {
+      merge.resolve(mergedFacts);
+      expect(await refresh).toEqual({ kind: 'conflict', reason: 'run_busy' });
+      expect(h.complete).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      await work;
+    }
+    expect(await h.refresh()).toMatchObject({ kind: 'refreshed', run: { currentStep: 'done' } });
+    await expect(h.orchestrator.applyDirective({ ...key, origin: 'human', directive: 'advance' }))
+      .rejects.toMatchObject({ code: 'terminal_run' });
+    expect(h.transition).not.toHaveBeenCalled();
+  });
+
+  it('keeps an unresolved workspace hold even if the dispatch queue is empty', async () => {
+    const h = refreshHarness({ facts: mergedFacts });
+    const held = vi.spyOn(h.orchestrator, 'workspaceHeld').mockResolvedValue(true);
+    expect(h.queue.activeCount).toBe(0);
+    expect(await h.batch()).toMatchObject({ merged: 0, closed: 0 });
+    expect(await h.refresh()).toEqual({ kind: 'conflict', reason: 'run_busy' });
+    expect(h.complete).not.toHaveBeenCalled();
+    held.mockResolvedValue(false);
+    expect(await h.refresh()).toMatchObject({ kind: 'refreshed', run: { currentStep: 'done' } });
   });
 
   it('refreshes under dispatch saturation while sharing the batch commit lock', async () => {
@@ -778,8 +774,8 @@ describe('targeted pull request refresh', () => {
     const betweenWrites = deferred<void>();
     const finishTransition = deferred<void>();
     h.read.mockImplementationOnce(() => { readEntered.resolve(); return finishRead.promise; });
-    const commit = h.transition.getMockImplementation()!;
-    h.transition.mockImplementationOnce(async (input) => {
+    const commit = h.complete.getMockImplementation()!;
+    h.complete.mockImplementationOnce(async (input) => {
       betweenWrites.resolve();
       await finishTransition.promise;
       return commit(input);
@@ -794,10 +790,10 @@ describe('targeted pull request refresh', () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(h.findById).toHaveBeenCalledTimes(findCalls);
       finishTransition.resolve();
-      expect(await batch).toEqual({ checked: 0, merged: 1, closed: 0, failed: 0, timedOut: false });
+      expect(await batch).toMatchObject({ merged: 1, failed: 0 });
       expect(await refreshing).toMatchObject({ kind: 'refreshed', pullRequest: { state: 'merged' }, run: { currentStep: 'done' } });
       expect(h.queue.activeCount).toBe(1);
-      expect(h.update).toHaveBeenCalledTimes(1);
+      expect(h.complete).toHaveBeenCalledTimes(1);
       expect(await h.getEvents()).toMatchObject({ events: [{ type: 'run_state_transition' }] });
     } finally {
       dispatch.resolve();

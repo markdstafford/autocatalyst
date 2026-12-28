@@ -46,6 +46,23 @@ export function createPrActivityReader(input: {
     };
     const indexed = new Map(steps.map(step => [step.id, step]));
     const [pr, durable] = await Promise.all([input.pullRequests.findByRun(run.id), input.repairs.listByRun(run.id, run.tenant)]);
+    // Use the done occurrence as the single merge event. The PR review checkpoint also
+    // carries the outcome for compatibility, but is never a second Activity entry.
+    const done = steps.find(step => step.step === 'done' && obj(step.checkpointResult)['kind'] === 'pull_request_merged');
+    const merge = obj(done?.checkpointResult);
+    if (done) add(done.id, {
+      kind: 'pull_request_merged', key: `${done.id}:pr-merge`, number: merge['number'], url: merge['url'],
+      timestamp: merge['mergedAt'], sourceStep: merge['sourceStep'], source: merge['source'],
+      ...(merge['previousPullRequest'] ? { previousPullRequest: merge['previousPullRequest'] } : {})
+    });
+    const close = pr?.tenant === run.tenant && pr.state === 'closed'
+      ? { number: pr.number, url: pr.url, timestamp: pr.updatedAt } : obj(merge['closedPullRequest']);
+    const closeTime = close['timestamp'];
+    if (typeof closeTime === 'string') {
+      const anchor = [...steps].sort((a, b) => b.occurrence.index - a.occurrence.index)
+        .find(step => step.startedAt <= closeTime) ?? steps.at(-1);
+      if (anchor) add(anchor.id, { ...close, kind: 'pull_request_closed', key: `${run.id}:pr-close` });
+    }
     const rows = pr?.tenant === run.tenant ? durable : [];
     const prUrl = pr?.tenant === run.tenant && /^https:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/pull\/[1-9]\d*$/iu.test(pr.url) ? pr.url : undefined;
     for (const row of rows) {
@@ -62,6 +79,7 @@ export function createPrActivityReader(input: {
       });
       if (row.outcomeStepId !== null) {
         const outcome = row.state === 'pushed' ? 'repair_pushed' : row.stopCode;
+        if (done && outcome === 'repair_pr_merged') continue;
         const checkpoint = obj(indexed.get(row.outcomeStepId)?.checkpointResult);
         const findings = Array.isArray(checkpoint['findings']) ? checkpoint['findings'].slice(0, 20).flatMap(raw => {
           const finding = obj(raw);

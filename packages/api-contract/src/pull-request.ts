@@ -76,3 +76,32 @@ export const pullRequestCheckFailedResponseSchema = z.object({
     details: z.object({ reason: pullRequestCheckFailureReasonSchema }).strict()
   }).strict()
 }).strict();
+
+
+export const runPullRequestLinkPath = '/v1/runs/:id/pull-request/link' as const;
+export const linkRunPullRequestSuccessStatusCode = 200 as const;
+export const githubPullRequestUrlPattern = /^https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]*)$/u;
+export function parseGitHubPullRequestUrl(url: string): { repository: string; number: number } | null {
+  const match = githubPullRequestUrlPattern.exec(url);
+  const number = Number(match?.[3]);
+  if (!match || match[0] !== url || !Number.isSafeInteger(number) || match[2] === '.' || match[2] === '..') return null;
+  return { repository: `${match[1]}/${match[2]}`.toLowerCase(), number };
+}
+
+export const linkRunPullRequestRequestSchema = z.object({
+  url: z.string().max(512).regex(githubPullRequestUrlPattern).refine(url => parseGitHubPullRequestUrl(url) !== null)
+}).strict();
+export const linkRunPullRequestResponseSchema = runPullRequestRefreshResponseSchema;
+export const linkRunPullRequestConflictReasonSchema = z.enum([
+  'run_ineligible', 'run_busy', 'binding_changed', 'wrong_repository', 'wrong_base_branch',
+  'pr_not_merged', 'work_not_proven', 'previous_pr_merged', 'pr_owned_by_another_run'
+]);
+export const linkRunPullRequestConflictResponseSchema = z.object({
+  error: z.object({
+    code: z.literal('conflict'), message: z.string(),
+    details: z.object({ reason: linkRunPullRequestConflictReasonSchema }).strict()
+  }).strict()
+}).strict();
+export type LinkRunPullRequestRequest = z.infer<typeof linkRunPullRequestRequestSchema>;
+export type LinkRunPullRequestResponse = z.infer<typeof linkRunPullRequestResponseSchema>;
+export type LinkRunPullRequestConflictReason = z.infer<typeof linkRunPullRequestConflictReasonSchema>;

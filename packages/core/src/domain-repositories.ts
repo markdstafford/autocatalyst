@@ -278,7 +278,30 @@ export interface ListRunsByTenantResult {
   readonly nextCursor?: RunListCursor;
 }
 
+export interface CompletePullRequestInput {
+  readonly run: Run;
+  readonly sourceStepId: string | null;
+  readonly expectedPullRequest: PullRequest | null;
+  readonly project: Pick<Project, 'id' | 'hostRepository' | 'codeHostSetting'>;
+  readonly facts: Pick<PullRequest, 'provider' | 'number' | 'url' | 'branch'>;
+  readonly mergedAt: string;
+  readonly observedAt: string;
+  readonly source: 'reconcile' | 'refresh' | 'link';
+  readonly expectedBranch?: string;
+  readonly parkedRepairId?: string;
+}
+
+export type CompletePullRequestResult = RecordRunStepTransitionResult & { readonly pullRequest: PullRequest };
+
+export class PullRequestCompletionConflictError extends Error {
+  constructor(readonly reason: 'binding_changed' | 'run_busy' | 'pr_owned_by_another_run') {
+    super('Pull request completion inputs changed.');
+    this.name = 'PullRequestCompletionConflictError';
+  }
+}
+
 export interface RunRepository {
+  completePullRequest?(input: CompletePullRequestInput): Promise<CompletePullRequestResult>;
   findWorkflowVariant?(id: string): Promise<RunWorkflowVariant | null>;
   setArchived?(runId: string, tenant: string, archivedAt: string | null): Promise<Run | null>;
   resolveRunContext?(runId: string): Promise<RunReadContext | null>;

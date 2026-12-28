@@ -250,6 +250,11 @@ export async function handlePullRequestOpen(
     );
   }
 
+  const existingPullRequest = await deps.pullRequests.findByRun(runId);
+  if (deps.publicationGit === undefined && existingPullRequest?.state === 'closed') {
+    throw new PullRequestOpenHandlerError('pull_request_recovery_pr_not_open', 'The recorded pull request closed without merging.');
+  }
+
   // 2. Resolve project chain (needed for both idempotency refresh path and create path).
   const topic = await deps.topics.findById(run.topicId);
   if (topic === null || topic.tenant !== tenant) {
@@ -314,7 +319,6 @@ export async function handlePullRequestOpen(
   });
 
   // 3. Idempotency: if a local PR is already recorded, refresh state from the provider.
-  const existingPullRequest = await deps.pullRequests.findByRun(runId);
   if (deps.publicationGit === undefined && existingPullRequest?.publicationStage === 'draft') {
     throw new PullRequestOpenHandlerError('invalid_step', 'Draft publication requires a guarded workspace.');
   }

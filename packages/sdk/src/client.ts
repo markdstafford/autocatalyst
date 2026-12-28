@@ -1,3 +1,4 @@
+import { linkRunPullRequestRequestSchema, linkRunPullRequestResponseSchema, linkRunPullRequestSuccessStatusCode, runPullRequestLinkPath, type LinkRunPullRequestRequest, type LinkRunPullRequestResponse } from '@autocatalyst/api-contract';
 import { candidateRefusalDetailsSchema, type CandidateRefusalDetails } from '@autocatalyst/api-contract';
 export type { CandidateRefusalDetails } from '@autocatalyst/api-contract';
 import { runDocDiffProposalPath, runDocDiffProposalSchema, type RunDocDiffProposal } from '@autocatalyst/api-contract';
@@ -181,6 +182,7 @@ export interface ControlPlaneClient {
   listRunSteps(id: string): Promise<RunStepListResponse>;
   readVerificationLog(id: string, stepId: string, commandIndex: number, phase?: 'setup' | 'check', attempt?: number): Promise<Blob>;
   refreshRunPullRequest(id: string): Promise<RunPullRequestRefreshResponse>;
+  linkRunPullRequest(runId: string, input: LinkRunPullRequestRequest): Promise<LinkRunPullRequestResponse>;
   getRunPullRequest(id: string): Promise<RunPullRequestResponse>;
   /** Cost is in integer nano-dollars at API list price. Use usage, not compatibility
    * tokens or cost.tokens, for disjoint counts: compatibility zeros may be placeholders. */
@@ -560,6 +562,19 @@ export function createControlPlaneClient(options: ControlPlaneClientOptions): Co
       });
       await throwForError(response);
       return response.blob();
+    },
+
+    async linkRunPullRequest(runId, input) {
+      const response = await fetchImplementation(
+        urlFor(baseUrl, runPullRequestLinkPath.replace(':id', encodeURIComponent(runId))),
+        { method: 'POST', headers: protectedHeaders(bearerToken, { 'content-type': 'application/json' }),
+          body: JSON.stringify(linkRunPullRequestRequestSchema.parse(input)) }
+      );
+      await throwForError(response);
+      if (response.status !== linkRunPullRequestSuccessStatusCode) {
+        throw new Error(`Expected ${linkRunPullRequestSuccessStatusCode} from linkRunPullRequest, received ${response.status}.`);
+      }
+      return linkRunPullRequestResponseSchema.parse(await parseJson(response));
     },
 
     async refreshRunPullRequest(id) {

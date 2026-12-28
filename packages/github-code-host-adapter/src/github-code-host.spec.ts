@@ -206,7 +206,17 @@ describe('GitHubCodeHostAdapter.read', () => {
     const { fn } = makeFakeExecuteGh({ responses: [{ stdout: prMergedJson, truncated: false }] });
     const adapter = createGitHubCodeHostAdapter({ executeGh: fn, git: makeGit() });
     const result = await adapter.read({ target: makeTarget(), number: 73, credential: makeCredential() });
-    expect(result.state).toBe('merged');
+    expect(result).toMatchObject({ state: 'merged', mergedAt: '2026-01-01T00:00:00Z' });
+  });
+
+  it('reads host closing issues only when requested', async () => {
+    const url = 'https://github.com/myorg/myrepo/issues/42';
+    const stdout = JSON.stringify({ ...JSON.parse(prMergedJson), closingIssuesReferences: [{ url }, { number: 17 }] });
+    const { fn, calls } = makeFakeExecuteGh({ responses: [{ stdout, truncated: false }] });
+    const adapter = createGitHubCodeHostAdapter({ executeGh: fn, git: makeGit() });
+    await expect(adapter.read({ target: makeTarget(), number: 73, credential: makeCredential(), withClosingIssues: true }))
+      .resolves.toMatchObject({ closingIssueUrls: [url], mergedAt: '2026-01-01T00:00:00Z' });
+    expect(calls[0]?.args.at(-1)).toContain('closingIssuesReferences');
   });
 
   it('maps GitHub CLOSED with no mergedAt → closed', async () => {
