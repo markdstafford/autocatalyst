@@ -477,7 +477,11 @@ export class CodexAppServerClient {
     // A supervised deadline still requires the host's writer release receipt.
     // Local bridge exit cannot prove release of the supervised descendant group.
     if (deadline && this.#recoverTimeout && this.#supervised) return observed;
-    if (!await this.drain() || (deadline && !this.#group && !this.#supervised && this.#child.pid !== undefined)) {
+    const drained = await this.drain();
+    // Codex runs each command in its own process group and stops them only when it exits by
+    // itself. After a forced kill, a command can still be writing to the workspace.
+    const forced = deadline && this.#recoverTimeout && this.#exit.signal === 'SIGKILL';
+    if (!drained || forced || (deadline && !this.#group && !this.#supervised && this.#child.pid !== undefined)) {
       return new CodexSessionError('runner_close_failed', this.stage, 'stop_unproved', this.#exit, deadline);
     }
     return observed instanceof CodexSessionError

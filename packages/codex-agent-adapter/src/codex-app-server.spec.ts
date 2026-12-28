@@ -97,7 +97,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   if (selected && (v.permissions !== selected || v.sandboxPolicy)) process.exit(16);
   if (process.env.AC_CAPTURE === 'yes') fs.writeFileSync('turn-start-wire', JSON.stringify(v));
   fs.writeFileSync('turn-started','yes');
-  if (process.env.AC_MODE==='hang' || (accountReads > 1 && process.env.AC_MODE==='post-submit-timeout')) return;
+  if (process.env.AC_MODE==='forced-kill') process.on('SIGTERM', () => {});
+  if (process.env.AC_MODE==='forced-kill' || process.env.AC_MODE==='hang' || (accountReads > 1 && process.env.AC_MODE==='post-submit-timeout')) return;
   if (process.env.AC_MODE==='active-close') {
    respond({turn:{id:'turn_fixture'}});
    send({method:'item/started',params:{threadId:v.threadId,turnId:'turn_fixture',item:{type:'commandExecution'}}});
@@ -629,6 +630,19 @@ describe('Codex startup and turn loss evidence', () => {
       expect(onSessionTimeout).toHaveBeenCalledExactlyOnceWith({ lastActivity: 'waiting_for_model', lastActivityAgeMs: expect.any(Number) });
     });
   });
+
+  it.runIf(process.platform === 'darwin' || process.platform === 'linux')(
+    'does not prove a deadline stop when Codex had to be force-killed', async () => {
+      await withCli(async (binary, cwd) => {
+        const attempt = (async () => {
+          for await (const event of codexSessionLaunch(binary)({ ...launchOptions(cwd, 'forced-kill'),
+            recoverTimeout: true, timeoutMs: 500 })) void event;
+        })();
+        await expect(attempt).rejects.toMatchObject({ code: 'runner_close_failed', kind: 'stop_unproved',
+          sessionTimedOut: true, observation: { signal: 'SIGKILL' } });
+      });
+    }
+  );
 
   it('keeps proved runtime, account, and requested sandbox refusals permanent', async () => {
     await withCli(async (binary, cwd) => {
