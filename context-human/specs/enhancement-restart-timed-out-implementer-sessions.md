@@ -71,12 +71,17 @@ Use only accepted current-thread/current-turn notifications. Ignore duplicate no
 
 **Failure and restart.** If a full timeout has no restart left and stop is proved, fail with `timeout`. Failed-run retention keeps the workspace. Explicit `resume` uses `keep` on the run branch and returns to the stopped step; the default Recover action can still choose Start over. The wait and counters are in memory. A service restart during the delay does not resume that pending author or build dispatch. Startup reconciliation leaves a present workspace alone and may reconstruct a missing one from the run branch, but cannot restore uncommitted files from a missing workspace. Leave startup and operator recovery behavior unchanged. No saved wait, new pause, API change, setting, or database change is required. Early warnings, same-conversation resume, per-step limits, and changes to verification, CI, Git, or VM deadlines are out of scope.
 
-### Contract wording for owner approval
+### Approved contract wording
 
-Only these contract passages change. The owner must approve the wording before build.
+The owner approved these passages. Copy each one exactly. Change no other `context-human/` contract.
 
-- `context-human/adrs/adr-022-addendum-codex-app-server-transport.md`, **Process lifecycle**: Replace the last two sentences with: “Autocatalyst, not the adapter, starts any replacement session. It first confirms that the previous process and its writers have stopped. The replacement counts against the existing relaunch limit. A reviewed Codex spec author or ordinary build implementer can restart once after a timeout. The new session keeps the workspace edits. The repair lane still restores its baseline before relaunching a failed edit session.”
-- `context-human/concepts/run.md`, **Resume and recovery policy**: Replace “If the run fails because of a timeout or an interruption, Resume verifies the same commit again without an AI edit.” with: “If native verification fails because of a timeout or interruption, Resume verifies the same commit again without an AI edit. After an AI author or build timeout fails the run, explicit Resume returns to the stopped step and keeps the existing workspace.”
+In `context-human/adrs/adr-022-addendum-codex-app-server-transport.md`, under **Process lifecycle**, replace the last two sentences with:
+
+> Autocatalyst starts any new session, not the adapter. The existing relaunch limit applies. Autocatalyst first confirms that the old process has stopped. If an implementer session reaches its time limit while writing a spec or building, Autocatalyst restarts it once and keeps its edits. Before Autocatalyst restarts a repair session, it rolls back any uncommitted edits.
+
+In `context-human/concepts/run.md`, under **Resume and recovery policy**, replace "If the run fails because of a timeout or an interruption, Resume verifies the same commit again without an AI edit." with:
+
+> If verification times out or is interrupted and the run fails, Resume verifies the same commit again without an AI edit. If a spec or build session reaches its time limit and the run fails, Resume returns to that step and keeps the files in the workspace.
 
 ## Task list
 
